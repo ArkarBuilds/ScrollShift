@@ -1,0 +1,25 @@
+
+{
+  "manifest_version": 3,
+  "name": "Unified Digital Self-Control",
+  "version": "0.1.0",
+  "description": "A digital self-control system for technical skill acquisition.",
+
+
+"background": {
+"service_worker": "background.js"
+},
+
+"content_scripts": [
+{
+"matches": [
+"https://*.youtube.com/*",
+"https://*.tiktok.com/*",
+"https://*.instagram.com/*",
+"https://*.reddit.com/*"
+],
+"js": ["content.js"],
+"run_at": "document_idle"
+}
+]
+}
