@@ -5,6 +5,8 @@
   "version": "0.1.0",
   "description": "A digital self-control system for technical skill acquisition.",
 
+  "permissions": ["storage"],
+
 
 "background": {
 "service_worker": "background.js"

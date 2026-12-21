@@ -43,17 +43,57 @@ function detectTargetFeed(urlString){
 
 const OVERLAY_HOST_ID = "unified-self-control-overlay";
 
+function pauseElement(mediaEl) {
+    if (mediaEl && typeof mediaEl.pause === "function" && !mediaEl.paused) {
+        try {
+            mediaEl.pause();
+        } catch (err) {
+            console.warn("[Digital Self-Control] Unable to pause media element:", err);
+        }
+    }
+}
+
+function handleActiveMediaPlay(event) {
+    if (!document.getElementById(OVERLAY_HOST_ID)) {
+        return;
+    }
+
+    const target = event.target;
+    if (target instanceof HTMLMediaElement) {
+        pauseElement(target);
+    }
+}
+
+function pauseBackgroundMedia() {
+    document.querySelectorAll("video, audio").forEach(pauseElement);
+    document.addEventListener("play", handleActiveMediaPlay, true);
+}
+
+function resumeMediaListeners() {
+    document.removeEventListener("play", handleActiveMediaPlay, true);
+}
+
 function removeInterventionOverlay() {
     const existingHost = document.getElementById(OVERLAY_HOST_ID);
 
     if (existingHost) {
         existingHost.remove();
     }
+
+    resumeMediaListeners();
 }
 
-function showInterventionOverlay(feedType) {
+function isValidMicroTask(task) {
+    return Boolean(
+        task &&
+        typeof task === "object" &&
+        typeof task.prompt === "string" &&
+        task.prompt.trim().length > 0
+    );
+}
 
-    // Prevent duplicate overlays
+function showInterventionOverlay(feedType, microTask = null) {
+    // Prevent duplicate overlays for the same feed
     const existingHost = document.getElementById(OVERLAY_HOST_ID);
 
     if (existingHost && existingHost.dataset.feedType === feedType) {
@@ -63,6 +103,9 @@ function showInterventionOverlay(feedType) {
     if (existingHost) {
         existingHost.remove();
     }
+
+    // Pause any playing or auto-playing background media (FR-06 / TC-03)
+    pauseBackgroundMedia();
 
     // Create the Shadow DOM host
     const host = document.createElement("div");
@@ -95,42 +138,164 @@ function showInterventionOverlay(feedType) {
             display: grid;
             place-items: center;
             padding: 20px;
-            background: rgba(0, 0, 0, 0.65);
-            font-family: Arial, sans-serif;
+            background: rgba(0, 0, 0, 0.72);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
         }
 
         .modal {
-            width: min(440px, 100%);
-            padding: 30px;
+            width: min(500px, 100%);
+            padding: 28px;
             border-radius: 18px;
             background: #f1faf3;
-            color: #234b35;
-            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            color: #1c3b2a;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
         }
 
-        .modal h2 {
-            margin: 0 0 14px;
-            font-size: 25px;
+        .meta-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 14px;
+            flex-wrap: wrap;
         }
 
-        .modal p {
-            font-size: 15px;
-            line-height: 1.6;
+        .badge {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: #d7f0df;
+            color: #1d6b42;
+            font-size: 12px;
+            font-weight: 600;
         }
 
         .platform {
             color: #268653;
-            font-weight: bold;
+            font-size: 12px;
+            font-weight: 600;
+            text-transform: capitalize;
         }
 
-        .modal button {
-            padding: 12px 20px;
-            border: none;
+        .modal h2 {
+            margin: 0 0 12px;
+            font-size: 20px;
+            line-height: 1.35;
+        }
+
+        .modal p {
+            margin: 0 0 14px;
+            font-size: 14px;
+            line-height: 1.55;
+        }
+
+        .code-block {
+            margin: 0 0 16px;
+            padding: 12px 14px;
+            border-radius: 10px;
+            background: #17241d;
+            color: #e6f4ea;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 13px;
+            line-height: 1.5;
+            overflow-x: auto;
+            white-space: pre-wrap;
+        }
+
+        .choices {
+            display: grid;
+            gap: 8px;
+            margin-bottom: 16px;
+        }
+
+        .choice-btn {
+            width: 100%;
+            text-align: left;
+            padding: 10px 14px;
+            border: 1.5px solid #b8dfc6;
             border-radius: 8px;
-            background: #278653;
-            color: white;
+            background: #ffffff;
+            color: #1c3b2a;
             font-size: 14px;
             cursor: pointer;
+            transition: border-color 0.15s, background-color 0.15s;
+        }
+
+        .choice-btn:hover {
+            border-color: #278653;
+            background: #e9f7ee;
+        }
+
+        .choice-btn.selected {
+            border-color: #278653;
+            background: #d7f0df;
+            font-weight: 600;
+        }
+
+        .answer-input {
+            width: 100%;
+            padding: 10px 12px;
+            margin-bottom: 16px;
+            border: 1.5px solid #b8dfc6;
+            border-radius: 8px;
+            background: #ffffff;
+            color: #1c3b2a;
+            font-size: 14px;
+        }
+
+        .answer-input:focus {
+            outline: none;
+            border-color: #278653;
+        }
+
+        .feedback {
+            margin-bottom: 14px;
+            padding: 10px 12px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 500;
+            display: none;
+        }
+
+        .feedback.visible {
+            display: block;
+        }
+
+        .feedback.success {
+            background: #d7f0df;
+            color: #175c37;
+        }
+
+        .feedback.error {
+            background: #fde8e8;
+            color: #8b1e1e;
+        }
+
+        .actions {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .btn-primary,
+        .btn-secondary {
+            padding: 11px 18px;
+            border: none;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        .btn-primary {
+            background: #278653;
+            color: #ffffff;
+        }
+
+        .btn-secondary {
+            background: transparent;
+            color: #234b35;
+            border: 1.5px solid #b8dfc6;
         }
     `;
 
@@ -140,32 +305,168 @@ function showInterventionOverlay(feedType) {
 
     const modal = document.createElement("section");
     modal.className = "modal";
-
     modal.setAttribute("role", "dialog");
     modal.setAttribute("aria-modal", "true");
     modal.setAttribute("aria-labelledby", "dsc-overlay-title");
 
-    const title = document.createElement("h2");
-    title.id = "dsc-overlay-title";
-    title.textContent = "Take a moment to refocus.";
+    const metaRow = document.createElement("div");
+    metaRow.className = "meta-row";
 
-    const message = document.createElement("p");
-    message.textContent =
-        "You've entered a potentially distracting feed. " +
-        "Let's take a short break and work on your technical skills.";
-
-    const platform = document.createElement("p");
+    const platform = document.createElement("span");
     platform.className = "platform";
-    platform.textContent =
-        "Detected: " + feedType.replace(/_/g, " ").toLowerCase();
+    platform.textContent = "Detected: " + feedType.replace(/_/g, " ").toLowerCase();
 
-    const closeButton = document.createElement("button");
-    closeButton.textContent = "Close preview";
+    if (isValidMicroTask(microTask)) {
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        const domain = microTask.target_domain || "Technical Practice";
+        const duration = microTask.estimated_duration_sec
+            ? ` • ${microTask.estimated_duration_sec}s`
+            : "";
+        badge.textContent = `${domain}${duration}`;
+        metaRow.append(badge, platform);
 
-    closeButton.addEventListener("click", removeInterventionOverlay);
+        const title = document.createElement("h2");
+        title.id = "dsc-overlay-title";
+        title.textContent = microTask.prompt;
 
-    // Assemble modal
-    modal.append(title, message, platform, closeButton);
+        modal.append(metaRow, title);
+
+        if (typeof microTask.code_snippet === "string" && microTask.code_snippet.trim().length > 0) {
+            const codeBlock = document.createElement("pre");
+            codeBlock.className = "code-block";
+            const codeEl = document.createElement("code");
+            codeEl.textContent = microTask.code_snippet;
+            codeBlock.appendChild(codeEl);
+            modal.appendChild(codeBlock);
+        }
+
+        let selectedAnswer = "";
+        let answerInput = null;
+
+        if (Array.isArray(microTask.options) && microTask.options.length > 0) {
+            const choicesContainer = document.createElement("div");
+            choicesContainer.className = "choices";
+
+            microTask.options.forEach((optionText) => {
+                const choiceBtn = document.createElement("button");
+                choiceBtn.type = "button";
+                choiceBtn.className = "choice-btn";
+                choiceBtn.textContent = optionText;
+
+                choiceBtn.addEventListener("click", () => {
+                    choicesContainer.querySelectorAll(".choice-btn").forEach((btn) => {
+                        btn.classList.remove("selected");
+                    });
+                    choiceBtn.classList.add("selected");
+                    selectedAnswer = optionText;
+                });
+
+                choicesContainer.appendChild(choiceBtn);
+            });
+
+            modal.appendChild(choicesContainer);
+        } else {
+            answerInput = document.createElement("input");
+            answerInput.type = "text";
+            answerInput.className = "answer-input";
+            answerInput.placeholder = "Enter your answer...";
+            modal.appendChild(answerInput);
+        }
+
+        const feedback = document.createElement("div");
+        feedback.className = "feedback";
+        modal.appendChild(feedback);
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+
+        const submitButton = document.createElement("button");
+        submitButton.type = "button";
+        submitButton.className = "btn-primary";
+        submitButton.textContent = "Submit Answer";
+
+        const dismissButton = document.createElement("button");
+        dismissButton.type = "button";
+        dismissButton.className = "btn-secondary";
+        dismissButton.textContent = "Dismiss";
+        // [Session Mgmt] Record dismissal as its own outcome (never as a completion).
+        dismissButton.addEventListener("click", () => {
+            reportTaskOutcome("TASK_DISMISSED");
+            removeInterventionOverlay();
+        });
+
+        let isCompleted = false;
+
+        const handleSubmit = () => {
+            if (isCompleted) {
+                removeInterventionOverlay();
+                return;
+            }
+
+            const userAnswer = answerInput ? answerInput.value.trim() : selectedAnswer.trim();
+
+            if (!userAnswer) {
+                feedback.className = "feedback visible error";
+                feedback.textContent = "Please select or enter an answer first.";
+                return;
+            }
+
+            const expected = typeof microTask.expected_answer === "string"
+                ? microTask.expected_answer.trim()
+                : "";
+
+            if (!expected || userAnswer.toLowerCase() === expected.toLowerCase()) {
+                isCompleted = true;
+                // [Session Mgmt] Record completion as soon as the answer is correct.
+                reportTaskOutcome("TASK_COMPLETED");
+                feedback.className = "feedback visible success";
+                feedback.textContent = "Correct! Micro-task completed.";
+                submitButton.textContent = "Continue Browsing";
+            } else {
+                feedback.className = "feedback visible error";
+                feedback.textContent = "Not quite — try again or dismiss to continue.";
+            }
+        };
+
+        submitButton.addEventListener("click", handleSubmit);
+
+        if (answerInput) {
+            answerInput.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") {
+                    handleSubmit();
+                }
+            });
+        }
+
+        actions.append(submitButton, dismissButton);
+        modal.appendChild(actions);
+    } else {
+        // Safe fallback: never lock the page if no valid micro-task is available
+        metaRow.append(platform);
+
+        const title = document.createElement("h2");
+        title.id = "dsc-overlay-title";
+        title.textContent = "Take a moment to refocus.";
+
+        const message = document.createElement("p");
+        message.textContent =
+            "No cached micro-task is available right now. " +
+            "You can continue browsing or return to your coding workspace.";
+
+        const continueButton = document.createElement("button");
+        continueButton.type = "button";
+        continueButton.className = "btn-primary";
+        continueButton.textContent = "Continue browsing";
+        // [Session Mgmt] No task was answered, so this resolves the intervention as dismissed.
+        continueButton.addEventListener("click", () => {
+            reportTaskOutcome("TASK_DISMISSED");
+            removeInterventionOverlay();
+        });
+
+        modal.append(metaRow, title, message, continueButton);
+    }
+
     backdrop.appendChild(modal);
 
     // Attach styles and modal to Shadow DOM
@@ -175,6 +476,189 @@ function showInterventionOverlay(feedType) {
     document.documentElement.appendChild(host);
 }
 
+
+// ---------------------------------------------------------------------------
+// [Session Mgmt] Targeted feed engagement sessions (content-script side)
+//
+// This tab only reports facts to the service worker:
+//   FEED_ENTERED   - this tab visibly entered a feed (load, reload, SPA entry, tab shown)
+//   FEED_HEARTBEAT - this tab is still visibly on a feed (every 30 s, visible tabs only)
+//   FEED_EXITED    - this tab left the feed, was hidden, or is unloading
+// The service worker owns the session state and decides whether to show an overlay.
+// ---------------------------------------------------------------------------
+
+const FEED_HEARTBEAT_INTERVAL_MS = 30 * 1000; // matches SESSION_CONFIG.HEARTBEAT_INTERVAL_MS
+
+let isRegisteredOnFeed = false;   // this tab has told the service worker it is visibly on a feed
+let registeredFeedType = null;
+let feedHeartbeatTimer = null;
+let activeIntervention = null;    // { sessionId, taskId } of the overlay shown in this tab
+
+function sendSessionMessage(message, onResponse) {
+    try {
+        chrome.runtime.sendMessage(message, (response) => {
+            if (chrome.runtime.lastError) {
+                console.warn(
+                    "[Digital Self-Control] Session message failed:",
+                    message.type,
+                    chrome.runtime.lastError.message
+                );
+                if (onResponse) onResponse(null);
+                return;
+            }
+
+            if (onResponse) onResponse(response);
+        });
+    } catch (err) {
+        // The extension was reloaded or updated and this content script is orphaned.
+        console.warn("[Digital Self-Control] Extension context unavailable:", err);
+        stopFeedHeartbeat();
+        if (onResponse) onResponse(null);
+    }
+}
+
+function startFeedHeartbeat() {
+    if (feedHeartbeatTimer !== null) {
+        return;
+    }
+
+    feedHeartbeatTimer = setInterval(() => {
+        if (!isRegisteredOnFeed) {
+            return;
+        }
+
+        sendSessionMessage({ type: "FEED_HEARTBEAT", feedType: registeredFeedType }, (response) => {
+            // The service worker no longer knows this tab (e.g. pruned after the computer slept).
+            // Re-announce it as an entry so the inactivity / max-duration rules are applied.
+            if (response && response.registered === false && isRegisteredOnFeed) {
+                announceFeedEntry(registeredFeedType);
+            }
+        });
+    }, FEED_HEARTBEAT_INTERVAL_MS);
+}
+
+function stopFeedHeartbeat() {
+    if (feedHeartbeatTimer !== null) {
+        clearInterval(feedHeartbeatTimer);
+        feedHeartbeatTimer = null;
+    }
+}
+
+function announceFeedEntry(feedType) {
+    sendSessionMessage(
+        {
+            type: "FEED_ENTERED",
+            feedType
+        },
+        (decision) => applyInterventionDecision(feedType, decision)
+    );
+}
+
+function applyInterventionDecision(feedType, decision) {
+    // Fail safe: if the service worker could not answer, preserve normal browsing.
+    if (!decision || decision.error) {
+        return;
+    }
+
+    // Ignore late answers if the user already left the feed or hid the tab.
+    if (!isRegisteredOnFeed || detectTargetFeed(window.location.href) !== feedType) {
+        return;
+    }
+
+    if (!decision.showIntervention) {
+        // Nothing is pending in the current session: clear any obsolete overlay in this tab.
+        activeIntervention = null;
+        removeInterventionOverlay();
+        return;
+    }
+
+    if (activeIntervention && activeIntervention.sessionId !== decision.sessionId) {
+        // The overlay on screen belongs to an expired session.
+        removeInterventionOverlay();
+    }
+
+    activeIntervention = {
+        sessionId: decision.sessionId,
+        taskId: decision.task ? decision.task.task_id || null : null
+    };
+
+    console.log(
+        "[Digital Self-Control] Showing intervention:",
+        decision.resumed ? "resumed pending task" : "new session",
+        decision.sessionId
+    );
+
+    // A null task renders the existing safe fallback (never locks the page).
+    showInterventionOverlay(feedType, decision.task);
+}
+
+function reportTaskOutcome(type) {
+    if (!activeIntervention) {
+        return;
+    }
+
+    const { sessionId, taskId } = activeIntervention;
+    activeIntervention = null; // report each intervention outcome once
+
+    sendSessionMessage({ type, sessionId, taskId });
+}
+
+function reportFeedExit() {
+    if (!isRegisteredOnFeed) {
+        return;
+    }
+
+    isRegisteredOnFeed = false;
+    registeredFeedType = null;
+    stopFeedHeartbeat();
+    sendSessionMessage({ type: "FEED_EXITED" });
+}
+
+// Reconcile this tab's feed presence with the service worker.
+function syncFeedPresence(feedType = detectTargetFeed(window.location.href)) {
+    const isVisible = document.visibilityState === "visible";
+
+    if (feedType && isVisible) {
+        if (!isRegisteredOnFeed) {
+            isRegisteredOnFeed = true;
+            registeredFeedType = feedType;
+            startFeedHeartbeat();
+            announceFeedEntry(feedType);
+        } else {
+            // Moving between Shorts / Reels / videos / posts is activity, not a new entry.
+            registeredFeedType = feedType;
+        }
+        return;
+    }
+
+    reportFeedExit();
+}
+
+// Hidden tab = away from the feed; shown again = a new feed entry (session rules decide).
+document.addEventListener("visibilitychange", () => syncFeedPresence());
+
+// Unloading (reload, closing, navigating to another site) counts as leaving the feed.
+window.addEventListener("pagehide", reportFeedExit);
+
+// Restored from the back/forward cache: re-announce presence.
+window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+        syncFeedPresence();
+    }
+});
+
+// The intervention was completed or dismissed in another tab: close it here too.
+chrome.runtime.onMessage.addListener((message) => {
+    if (
+        message &&
+        message.type === "INTERVENTION_RESOLVED" &&
+        activeIntervention &&
+        activeIntervention.sessionId === message.sessionId
+    ) {
+        activeIntervention = null;
+        removeInterventionOverlay();
+    }
+});
 
 function checkCurrentPage(){
 
@@ -189,19 +673,19 @@ function checkCurrentPage(){
             feedType
         );
 
-        chrome.runtime.sendMessage({
-            type: "TARGET_FEED_DETECTED",
-            feedType: feedType,
-            url: currentURL
-        })
-
     } else {
 
         console.log (
             "[Digital Self-Control] No targeted feed detected: ",
             currentURL
         );
+
+        removeInterventionOverlay();
     }
+
+    // [Session Mgmt] Whether an overlay appears is now decided by the service worker
+    // (replaces the unconditional showInterventionOverlay + TARGET_FEED_DETECTED message).
+    syncFeedPresence(feedType);
 }
 
 let lastKnownURL = window.location.href;
@@ -224,25 +708,45 @@ function handleURLChange() {
     checkCurrentPage();
 }
 
-window.addEventListener("popstate", (event) => {
-
+window.addEventListener("popstate", () => {
     console.log(
         "[Digital Self-Control] POPSTATE EVENT:",
         window.location.href
     );
 
     handleURLChange();
-
 });
 
-// Detect DOM changes caused by SPA navigation
-const pageObserver = new MutationObserver(() =>{
-    handleURLChange();
-})
+window.addEventListener("hashchange", handleURLChange);
 
-pageObserver.observe(document.documentElement, {
-    childList: true,
-    subtree: true
-})
+function setupSPANavigationListener() {
+    // Prefer Chromium's Navigation API to avoid expensive DOM MutationObservers
+    if (window.navigation && typeof window.navigation.addEventListener === "function") {
+        window.navigation.addEventListener("currententrychange", () => {
+            handleURLChange();
+        });
+        return;
+    }
+
+    // Fallback for environments without Navigation API: throttled MutationObserver
+    let mutationThrottleTimer = null;
+    const pageObserver = new MutationObserver(() => {
+        if (mutationThrottleTimer !== null) {
+            return;
+        }
+
+        mutationThrottleTimer = setTimeout(() => {
+            mutationThrottleTimer = null;
+            handleURLChange();
+        }, 250);
+    });
+
+    pageObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true
+    });
+}
+
+setupSPANavigationListener();
 
 checkCurrentPage();

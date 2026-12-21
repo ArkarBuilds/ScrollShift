@@ -1,0 +1,334 @@
+// [Session Mgmt] Unit tests for the pure session rules.
+// Run with: node --test tests/session-manager.test.js
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+    SESSION_CONFIG,
+    createEmptySessionState,
+    evaluateFeedEntry,
+    recordFeedHeartbeat,
+    recordFeedExit,
+    resolveIntervention
+} = require("../session-manager.js");
+
+const MIN = 60 * 1000;
+const TASK = { task_id: "task_1", prompt: "What is typeof null?", expected_answer: "\"object\"" };
+
+// Small simulator that threads state through the pure functions like background.js does.
+function createSimulator() {
+    let state = createEmptySessionState();
+    let sessionCounter = 0;
+    const events = [];
+
+    return {
+        enter(tabId, feedType, now) {
+            const result = evaluateFeedEntry(state, {
+                tabId,
+                feedType,
+                now,
+                candidateTask: TASK,
+                newSessionId: `session_${++sessionCounter}`
+            });
+            state = result.state;
+            events.push(...result.events);
+            return result.decision;
+        },
+        heartbeat(tabId, feedType, now) {
+            const result = recordFeedHeartbeat(state, { tabId, feedType, now });
+            state = result.state;
+            return result.registered;
+        },
+        // Heartbeats every 30 s from `from` (exclusive) to `to` (inclusive).
+        browse(tabId, feedType, from, to) {
+            for (let t = from + SESSION_CONFIG.HEARTBEAT_INTERVAL_MS; t <= to; t += SESSION_CONFIG.HEARTBEAT_INTERVAL_MS) {
+                assert.equal(this.heartbeat(tabId, feedType, t), true, `heartbeat at ${t / MIN} min should be registered`);
+            }
+        },
+        exit(tabId, now) {
+            state = recordFeedExit(state, { tabId, now }).state;
+        },
+        resolve(outcome, now) {
+            const session = state.session;
+            const result = resolveIntervention(state, {
+                sessionId: session.sessionId,
+                taskId: session.intervention.taskId,
+                outcome,
+                now
+            });
+            state = result.state;
+            events.push(...result.events);
+            return result.accepted;
+        },
+        get state() { return state; },
+        get events() { return events; }
+    };
+}
+
+test("first entry starts a session and shows an intervention", () => {
+    const sim = createSimulator();
+    const decision = sim.enter(1, "YOUTUBE_SHORTS", 0);
+
+    assert.equal(decision.showIntervention, true);
+    assert.equal(decision.isNewSession, true);
+    assert.equal(decision.sessionId, "session_1");
+    assert.deepEqual(decision.task, TASK);
+    assert.deepEqual(sim.events.map((e) => e.type), ["SESSION_STARTED", "INTERVENTION_PRESENTED"]);
+});
+
+test("navigating between Shorts only sends heartbeats and never re-prompts", () => {
+    const sim = createSimulator();
+    sim.enter(1, "YOUTUBE_SHORTS", 0);
+    sim.resolve("completed", 15 * 1000);
+
+    // 30 minutes of swiping: the content script only sends heartbeats while registered.
+    sim.browse(1, "YOUTUBE_SHORTS", 0, 30 * MIN);
+
+    assert.equal(sim.state.session.sessionId, "session_1");
+    assert.equal(sim.events.filter((e) => e.type === "INTERVENTION_PRESENTED").length, 1);
+});
+
+test("reload after completing does not create a new session or intervention", () => {
+    const sim = createSimulator();
+    sim.enter(1, "YOUTUBE_SHORTS", 0);
+    sim.resolve("completed", 10 * 1000);
+    sim.browse(1, "YOUTUBE_SHORTS", 0, 5 * MIN);
+
+    // Reload: pagehide exit, then a fresh content script enters again.
+    sim.exit(1, 5 * MIN + 1000);
+    const decision = sim.enter(1, "YOUTUBE_SHORTS", 5 * MIN + 3000);
+
+    assert.equal(decision.showIntervention, false);
+    assert.equal(decision.sessionId, "session_1");
+});
+
+test("reload while the task is pending shows the SAME task without a new presentation", () => {
+    const sim = createSimulator();
+    sim.enter(1, "INSTAGRAM_REELS", 0);
+
+    sim.exit(1, 5 * 1000);
+    const decision = sim.enter(1, "INSTAGRAM_REELS", 7 * 1000);
+
+    assert.equal(decision.showIntervention, true);
+    assert.equal(decision.resumed, true);
+    assert.equal(decision.sessionId, "session_1");
+    assert.deepEqual(decision.task, TASK);
+    assert.equal(sim.events.filter((e) => e.type === "INTERVENTION_PRESENTED").length, 1);
+    assert.equal(sim.events.filter((e) => e.type === "INTERVENTION_RESUMED").length, 1);
+});
+
+test("reload with a lost exit message (same tab id) still keeps the session", () => {
+    const sim = createSimulator();
+    sim.enter(1, "TIKTOK_FEED", 0);
+    sim.resolve("dismissed", 5 * 1000);
+    sim.browse(1, "TIKTOK_FEED", 0, 2 * MIN);
+
+    const decision = sim.enter(1, "TIKTOK_FEED", 2 * MIN + 2000);
+
+    assert.equal(decision.showIntervention, false);
+    assert.equal(decision.sessionId, "session_1");
+});
+
+test("completed and dismissed tasks never reappear in the same session", () => {
+    for (const outcome of ["completed", "dismissed"]) {
+        const sim = createSimulator();
+        sim.enter(1, "REDDIT_FEED", 0);
+        assert.equal(sim.resolve(outcome, 20 * 1000), true);
+
+        sim.exit(1, 1 * MIN);
+        const decision = sim.enter(1, "REDDIT_FEED", 4 * MIN);
+
+        assert.equal(decision.showIntervention, false, `${outcome} task must not reappear`);
+        // A second outcome for the same intervention is rejected.
+        assert.equal(sim.resolve("completed", 5 * MIN), false);
+    }
+});
+
+test("dismissal is recorded separately and never as a completion", () => {
+    const sim = createSimulator();
+    sim.enter(1, "YOUTUBE_SHORTS", 0);
+    sim.resolve("dismissed", 4000);
+
+    const types = sim.events.map((e) => e.type);
+    assert.ok(types.includes("TASK_DISMISSED"));
+    assert.ok(!types.includes("TASK_COMPLETED"));
+    assert.equal(sim.state.session.intervention.status, "dismissed");
+});
+
+test("leaving briefly and returning within 10 minutes keeps the session", () => {
+    const sim = createSimulator();
+    sim.enter(1, "YOUTUBE_SHORTS", 0);
+    sim.resolve("completed", 15 * 1000);
+    sim.exit(1, 2 * MIN);
+
+    const decision = sim.enter(1, "YOUTUBE_SHORTS", 11 * MIN); // 9 minutes away
+
+    assert.equal(decision.showIntervention, false);
+    assert.equal(decision.sessionId, "session_1");
+});
+
+test("exactly 10 minutes away keeps the session; just over 10 minutes starts a new one", () => {
+    const atLimit = createSimulator();
+    atLimit.enter(1, "YOUTUBE_SHORTS", 0);
+    atLimit.resolve("completed", 1000);
+    atLimit.exit(1, 1 * MIN);
+    assert.equal(atLimit.enter(1, "YOUTUBE_SHORTS", 11 * MIN).isNewSession, false);
+
+    const overLimit = createSimulator();
+    overLimit.enter(1, "YOUTUBE_SHORTS", 0);
+    overLimit.resolve("completed", 1000);
+    overLimit.exit(1, 1 * MIN);
+    const decision = overLimit.enter(1, "YOUTUBE_SHORTS", 11 * MIN + 1);
+    assert.equal(decision.isNewSession, true);
+    assert.equal(decision.showIntervention, true);
+    assert.equal(overLimit.events.at(-2).reason, "inactivity");
+});
+
+test("returning to a tab that was hidden for more than 10 minutes is a new session", () => {
+    const sim = createSimulator();
+    sim.enter(1, "INSTAGRAM_REELS", 0);
+    sim.resolve("completed", 1000);
+    sim.exit(1, 3 * MIN); // visibilitychange -> hidden
+
+    const decision = sim.enter(1, "INSTAGRAM_REELS", 14 * MIN); // shown again 11 min later
+
+    assert.equal(decision.isNewSession, true);
+    assert.equal(decision.showIntervention, true);
+});
+
+test("9-minute repeated returns cannot keep a session alive past 60 minutes", () => {
+    const sim = createSimulator();
+    const firstDecision = sim.enter(1, "YOUTUBE_SHORTS", 0);
+    assert.equal(firstDecision.isNewSession, true);
+    sim.resolve("completed", 15 * 1000);
+
+    // Pattern: watch 1 minute, leave for 9 minutes, come back. Repeat.
+    let t = 0;
+    const returns = [];
+    while (t < 70 * MIN) {
+        sim.exit(1, t + 1 * MIN);
+        t += 10 * MIN;
+        const decision = sim.enter(1, "YOUTUBE_SHORTS", t);
+        returns.push({ minute: t / MIN, isNewSession: decision.isNewSession, show: decision.showIntervention });
+        if (!decision.isNewSession) {
+            continue;
+        }
+        sim.resolve("completed", t + 15 * 1000);
+    }
+
+    // Returns at 10..50 min stay in session 1; the return at 60 min hits the max duration.
+    for (const r of returns.filter((r) => r.minute < 60)) {
+        assert.equal(r.isNewSession, false, `return at ${r.minute} min should keep the session`);
+        assert.equal(r.show, false);
+    }
+    const at60 = returns.find((r) => r.minute === 60);
+    assert.equal(at60.isNewSession, true, "return at 60 min must start a new session");
+    assert.equal(at60.show, true);
+    assert.equal(sim.events.filter((e) => e.type === "SESSION_STARTED").at(-1).reason, "max_duration");
+
+    // The new session restarts the 60-minute clock: the 70-minute return stays in session 2.
+    const at70 = returns.find((r) => r.minute === 70);
+    assert.equal(at70.isNewSession, false);
+});
+
+test("continuous browsing past 60 minutes never triggers an overlay; the next entry does", () => {
+    const sim = createSimulator();
+    sim.enter(1, "TIKTOK_FEED", 0);
+    sim.resolve("completed", 15 * 1000);
+
+    // 90 minutes of uninterrupted browsing: heartbeats only, no decisions are made.
+    sim.browse(1, "TIKTOK_FEED", 0, 90 * MIN);
+    assert.equal(sim.state.session.sessionId, "session_1");
+    assert.equal(sim.state.session.startedAt, 0, "heartbeats must not reset startedAt");
+
+    // Next qualifying entry (e.g. a reload) after the 60-minute limit starts a new session.
+    sim.exit(1, 90 * MIN + 500);
+    const decision = sim.enter(1, "TIKTOK_FEED", 90 * MIN + 2000);
+    assert.equal(decision.isNewSession, true);
+    assert.equal(decision.showIntervention, true);
+});
+
+test("multi-tab: one tab leaving does not mark the user away while another feed tab is visible", () => {
+    const sim = createSimulator();
+    sim.enter("A", "YOUTUBE_SHORTS", 0);
+    sim.resolve("completed", 15 * 1000);
+    sim.enter("B", "INSTAGRAM_REELS", 1 * MIN);
+
+    // Tab A leaves Shorts. Tab B keeps showing Reels for 20 minutes.
+    sim.exit("A", 2 * MIN);
+    assert.deepEqual(Object.keys(sim.state.activeTabs), ["B"]);
+    sim.browse("B", "INSTAGRAM_REELS", 2 * MIN, 22 * MIN);
+
+    // Tab A returns 20 minutes after leaving: still the same session.
+    const decision = sim.enter("A", "YOUTUBE_SHORTS", 22 * MIN);
+    assert.equal(decision.isNewSession, false);
+    assert.equal(decision.showIntervention, false);
+});
+
+test("multi-tab: away time is measured from when the LAST feed tab left", () => {
+    const makeSim = () => {
+        const sim = createSimulator();
+        sim.enter("A", "YOUTUBE_SHORTS", 0);
+        sim.resolve("completed", 15 * 1000);
+        sim.enter("B", "INSTAGRAM_REELS", 30 * 1000);
+        sim.exit("A", 1 * MIN);
+        sim.browse("B", "INSTAGRAM_REELS", 30 * 1000, 20 * MIN);
+        sim.exit("B", 20 * MIN);
+        return sim;
+    };
+
+    // 5 minutes after the last tab left -> same session.
+    assert.equal(makeSim().enter("A", "YOUTUBE_SHORTS", 25 * MIN).isNewSession, false);
+    // 11 minutes after the last tab left -> new session.
+    assert.equal(makeSim().enter("A", "YOUTUBE_SHORTS", 31 * MIN).isNewSession, true);
+});
+
+test("multi-tab: a pending intervention is shown again when a second feed tab opens", () => {
+    const sim = createSimulator();
+    sim.enter("A", "YOUTUBE_SHORTS", 0);
+    const decision = sim.enter("B", "REDDIT_FEED", 1 * MIN);
+
+    assert.equal(decision.showIntervention, true);
+    assert.equal(decision.resumed, true);
+    assert.equal(decision.sessionId, "session_1");
+});
+
+test("a crashed tab that stops reporting is pruned and does not keep the user active", () => {
+    const sim = createSimulator();
+    sim.enter("A", "YOUTUBE_SHORTS", 0);
+    sim.resolve("completed", 15 * 1000);
+    // Tab A crashes at minute 0: no heartbeats, no exit message.
+
+    const decision = sim.enter("B", "TIKTOK_FEED", 30 * MIN);
+
+    assert.equal(decision.isNewSession, true);
+    assert.deepEqual(Object.keys(sim.state.activeTabs), ["B"]);
+});
+
+test("heartbeat from an unknown or pruned tab asks the tab to re-enter", () => {
+    const sim = createSimulator();
+    assert.equal(sim.heartbeat("X", "YOUTUBE_SHORTS", 0), false);
+
+    sim.enter("A", "YOUTUBE_SHORTS", 0);
+    sim.resolve("completed", 1000);
+    // Computer slept for 2 hours: the first heartbeat afterwards is rejected...
+    assert.equal(sim.heartbeat("A", "YOUTUBE_SHORTS", 2 * 60 * MIN), false);
+    // ...so the content script re-announces the entry, which starts a new session.
+    assert.equal(sim.enter("A", "YOUTUBE_SHORTS", 2 * 60 * MIN + 100).isNewSession, true);
+});
+
+test("outcomes for an old session are rejected", () => {
+    const sim = createSimulator();
+    sim.enter(1, "YOUTUBE_SHORTS", 0);
+    const oldSessionId = sim.state.session.sessionId;
+    sim.exit(1, 1 * MIN);
+    sim.enter(1, "YOUTUBE_SHORTS", 20 * MIN); // new session
+
+    const result = resolveIntervention(sim.state, {
+        sessionId: oldSessionId,
+        taskId: TASK.task_id,
+        outcome: "completed",
+        now: 21 * MIN
+    });
+    assert.equal(result.accepted, false);
+});
