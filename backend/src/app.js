@@ -2,6 +2,10 @@ import cors from "cors";
 import express from "express";
 import { createApiRouter } from "./routes/index.js";
 import { createErrorHandler, notFoundHandler } from "./middleware/error.middleware.js";
+import { createGoogleOAuthService } from "./services/google-oauth.service.js";
+import { createTokenService } from "./services/token.service.js";
+import { createCalendarService } from "./services/calendar.service.js";
+import { createScheduleSyncService } from "./services/schedule-sync.service.js";
 import { AppError } from "./utils/app-error.js";
 
 function buildCorsOptions(corsOrigins = []) {
@@ -27,24 +31,77 @@ function buildCorsOptions(corsOrigins = []) {
 
 /**
  * Creates a configured Express application instance.
- * Dependencies (`db`, `corsOrigins`, `nodeEnv`) are injected so the app can be
- * tested cleanly without side effects.
+ * Dependencies (`db`, `env`, `fetchImpl`, `services`) are injected so the app can be
+ * tested cleanly without hitting external Google APIs.
  */
-export function createApp({ db, corsOrigins = [], nodeEnv = "development", extraRoutes = null } = {}) {
+export function createApp({
+    db,
+    env = {},
+    corsOrigins,
+    nodeEnv,
+    fetchImpl,
+    nowFn,
+    services = {},
+    extraRoutes = null
+} = {}) {
+    const resolvedCorsOrigins = corsOrigins ?? env.CORS_ORIGINS ?? [];
+    const resolvedNodeEnv = nodeEnv ?? env.NODE_ENV ?? "development";
+    const resolvedTimezone = env.DEFAULT_TIMEZONE || "Asia/Kuala_Lumpur";
+
+    const googleOAuthService =
+        services.googleOAuthService ||
+        createGoogleOAuthService({
+            env,
+            fetchImpl,
+            nowFn
+        });
+
+    const tokenService =
+        services.tokenService ||
+        createTokenService({
+            env,
+            googleOAuthService,
+            nowFn
+        });
+
+    const calendarService =
+        services.calendarService ||
+        createCalendarService({
+            tokenService,
+            fetchImpl,
+            defaultTimezone: resolvedTimezone,
+            nowFn: nowFn ? () => new Date(nowFn()) : undefined
+        });
+
+    const scheduleSyncService =
+        services.scheduleSyncService ||
+        createScheduleSyncService({
+            calendarService,
+            defaultTimezone: resolvedTimezone
+        });
+
     const app = express();
 
     app.disable("x-powered-by");
-    app.use(cors(buildCorsOptions(corsOrigins)));
+    app.use(cors(buildCorsOptions(resolvedCorsOrigins)));
     app.use(express.json({ limit: "1mb" }));
 
-    app.use("/api", createApiRouter({ db }));
+    app.use(
+        "/api",
+        createApiRouter({
+            db,
+            googleOAuthService,
+            tokenService,
+            scheduleSyncService
+        })
+    );
 
     if (typeof extraRoutes === "function") {
         extraRoutes(app);
     }
 
     app.use(notFoundHandler);
-    app.use(createErrorHandler({ nodeEnv }));
+    app.use(createErrorHandler({ nodeEnv: resolvedNodeEnv }));
 
     return app;
 }

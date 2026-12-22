@@ -21,10 +21,15 @@ export function createDatabasePool(env) {
 }
 
 /**
- * Executes a callback inside a PostgreSQL transaction using a checked-out pool client.
+ * Executes a callback inside a PostgreSQL transaction using a checked-out pool client
+ * (or a custom test adapter exposing `runInTransaction`).
  * Rolls back automatically if the callback throws.
  */
 export async function withTransaction(pool, work) {
+    if (pool && typeof pool.runInTransaction === "function") {
+        return pool.runInTransaction(work);
+    }
+
     const client = await pool.connect();
 
     try {

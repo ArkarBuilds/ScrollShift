@@ -1,5 +1,20 @@
 import dotenv from "dotenv";
 import { z } from "zod";
+import { isValidEncryptionKey } from "../utils/encryption.js";
+
+function isValidTimeZone(tz) {
+    try {
+        new Intl.DateTimeFormat("en-US", { timeZone: tz });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+const optionalNonEmptyString = z.preprocess(
+    (val) => (typeof val === "string" && val.trim() === "" ? undefined : val),
+    z.string().trim().min(1).optional()
+);
 
 const envSchema = z.object({
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -15,7 +30,45 @@ const envSchema = z.object({
     PG_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
     PG_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30000),
     PG_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(500).default(5000),
-    CORS_ORIGIN: z.string().trim().default("http://localhost:5173")
+    CORS_ORIGIN: z.string().trim().default("http://localhost:5173"),
+
+    // WP2 Section C: Google Calendar OAuth 2.0 & AES-256-GCM encryption
+    GOOGLE_CLIENT_ID: optionalNonEmptyString,
+    GOOGLE_CLIENT_SECRET: optionalNonEmptyString,
+    GOOGLE_REDIRECT_URI: z.preprocess(
+        (val) => (typeof val === "string" && val.trim() === "" ? undefined : val),
+        z
+            .string()
+            .trim()
+            .url("GOOGLE_REDIRECT_URI must be a valid URL")
+            .refine(
+                (val) => val.startsWith("http://") || val.startsWith("https://"),
+                "GOOGLE_REDIRECT_URI must use http:// or https://"
+            )
+            .optional()
+    ),
+    TOKEN_ENCRYPTION_KEY: z.preprocess(
+        (val) => (typeof val === "string" && val.trim() === "" ? undefined : val),
+        z
+            .string()
+            .trim()
+            .refine(
+                (val) => isValidEncryptionKey(val),
+                "TOKEN_ENCRYPTION_KEY must be a 32-byte key (64 hex chars or valid base64)"
+            )
+            .optional()
+    ),
+    OAUTH_STATE_SECRET: z.preprocess(
+        (val) => (typeof val === "string" && val.trim() === "" ? undefined : val),
+        z.string().trim().min(32, "OAUTH_STATE_SECRET must be at least 32 characters").optional()
+    ),
+
+    // WP2 Section D: Default scheduling timezone
+    DEFAULT_TIMEZONE: z
+        .string()
+        .trim()
+        .default("Asia/Kuala_Lumpur")
+        .refine((val) => isValidTimeZone(val), "DEFAULT_TIMEZONE must be a valid IANA timezone")
 });
 
 export function parseCorsOrigins(rawOrigins) {
