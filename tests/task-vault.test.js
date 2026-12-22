@@ -788,3 +788,66 @@ test("background integration: IndexedDB failure fails safely without corrupting 
     assert.equal(outcome.accepted, true);
     assert.equal(sw.storageData.feedSessionState.session.intervention.status, "completed");
 });
+
+test("background integration: WP2 backend sync caches Gemini tasks, prefers them over seed tasks, and reports outcomes", async () => {
+    const geminiTaskId = "11111111-1111-4111-8111-111111111111";
+    const fetchCalls = [];
+    const fakeFetch = async (url, options = {}) => {
+        fetchCalls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+
+        if (url === "http://localhost:4000/api/tasks/sync") {
+            return {
+                ok: true,
+                status: 200,
+                async json() {
+                    return {
+                        tasks: [
+                            {
+                                task_id: geminiTaskId,
+                                user_id: "22222222-2222-4222-8222-222222222222",
+                                target_domain: "Python Programming",
+                                skill_tier: "Week_1_Recall_beginner",
+                                task_type: "multiple_choice",
+                                prompt: "What does `len([1, 2, 3])` return in Python?",
+                                code_snippet: "print(len([1, 2, 3]))",
+                                options: ["2", "3", "4", "Error"],
+                                expected_answer: "3",
+                                estimated_duration_sec: 15,
+                                explanation: "len() returns the item count."
+                            }
+                        ]
+                    };
+                }
+            };
+        }
+
+        return { ok: true, status: 200, async json() { return { status: "ok" }; } };
+    };
+
+    const sw = createServiceWorkerHarness({
+        storageData: {
+            syncConfig: {
+                backendUrl: "http://localhost:4000",
+                userId: "22222222-2222-4222-8222-222222222222"
+            }
+        }
+    });
+    sw.context.fetch = fakeFetch;
+    await sw.fireInstalled();
+
+    const syncResult = await sw.prefetch();
+    assert.equal(syncResult.status, "synced");
+    assert.equal(syncResult.inserted, 1);
+
+    // Next feed entry prefers the synced Gemini task over bundled fallback_js_001.
+    const d = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
+    assert.equal(d.task.task_id, geminiTaskId);
+    assert.equal(d.task.explanation, "len() returns the item count.");
+
+    // Completing the Gemini task syncs PATCH /api/tasks/:id/status and POST /api/telemetry/events.
+    await sw.sendMessage({ type: "TASK_COMPLETED", sessionId: d.sessionId, taskId: geminiTaskId }, 1);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.ok(fetchCalls.some((c) => c.url.endsWith(`/api/tasks/${geminiTaskId}/status`) && c.method === "PATCH"));
+    assert.ok(fetchCalls.some((c) => c.url.endsWith("/api/telemetry/events") && c.body.interactionStatus === "completed"));
+});

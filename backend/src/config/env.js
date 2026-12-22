@@ -68,7 +68,20 @@ const envSchema = z.object({
         .string()
         .trim()
         .default("Asia/Kuala_Lumpur")
-        .refine((val) => isValidTimeZone(val), "DEFAULT_TIMEZONE must be a valid IANA timezone")
+        .refine((val) => isValidTimeZone(val), "DEFAULT_TIMEZONE must be a valid IANA timezone"),
+
+    // WP2 Section E: Server-side Gemini API configuration
+    GEMINI_API_KEY: optionalNonEmptyString,
+    GEMINI_MODEL: z.string().trim().min(1).default("gemini-2.5-flash"),
+    GEMINI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(15000),
+    GEMINI_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
+
+    // WP2 Section F: React dashboard URL
+    DASHBOARD_URL: z
+        .string()
+        .trim()
+        .url("DASHBOARD_URL must be a valid URL")
+        .default("http://localhost:5173")
 });
 
 export function parseCorsOrigins(rawOrigins) {

@@ -1,0 +1,175 @@
+/**
+ * Database queries for micro-task persistence, inventory tracking, history, and extension sync.
+ * Every query is strictly scoped to `user_id` for user-level isolation.
+ */
+
+const TASK_COLUMNS = `
+    task_id, user_id, target_domain, skill_tier, task_type, prompt_text,
+    code_snippet, options, expected_answer, est_duration_sec, target_workspace_uri,
+    learning_objective, difficulty, shaping_week, explanation, reflection_prompt,
+    source, status, synced_at, created_at, updated_at
+`;
+
+export async function insertMicroTasks(db, userId, tasks) {
+    const inserted = [];
+
+    for (const task of tasks) {
+        const res = await db.query(
+            `INSERT INTO micro_tasks (
+                user_id, target_domain, skill_tier, task_type, prompt_text,
+                code_snippet, options, expected_answer, est_duration_sec, target_workspace_uri,
+                learning_objective, difficulty, shaping_week, explanation, reflection_prompt,
+                source, status
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7::jsonb, $8, $9, $10,
+                $11, $12, $13, $14, $15,
+                $16, 'available'
+            )
+            RETURNING ${TASK_COLUMNS}`,
+            [
+                userId,
+                task.target_domain,
+                task.skill_tier,
+                task.task_type,
+                task.prompt_text ?? task.prompt,
+                task.code_snippet ?? null,
+                Array.isArray(task.options) ? JSON.stringify(task.options) : null,
+                task.expected_answer,
+                task.est_duration_sec ?? task.estimated_duration_sec,
+                task.target_workspace_uri ?? "vscode://",
+                task.learning_objective ?? null,
+                task.difficulty ?? null,
+                task.shaping_week ?? null,
+                task.explanation ?? null,
+                task.reflection_prompt ?? null,
+                task.source ?? "gemini"
+            ]
+        );
+        inserted.push(res.rows[0]);
+    }
+
+    return inserted;
+}
+
+export async function getAvailableTasksForUser(db, { userId, limit = 20, targetDomain, taskType } = {}) {
+    const conditions = ["user_id = $1", "status = 'available'"];
+    const params = [userId];
+
+    if (targetDomain) {
+        params.push(targetDomain);
+        conditions.push(`target_domain = $${params.length}`);
+    }
+
+    if (taskType) {
+        params.push(taskType);
+        conditions.push(`task_type = $${params.length}`);
+    }
+
+    params.push(limit);
+
+    const result = await db.query(
+        `SELECT ${TASK_COLUMNS}
+         FROM micro_tasks
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY created_at ASC
+         LIMIT $${params.length}`,
+        params
+    );
+
+    return result.rows;
+}
+
+export async function getTaskHistoryForUser(db, { userId, limit = 50, status } = {}) {
+    const conditions = ["user_id = $1"];
+    const params = [userId];
+
+    if (status) {
+        params.push(status);
+        conditions.push(`status = $${params.length}`);
+    }
+
+    params.push(limit);
+
+    const result = await db.query(
+        `SELECT ${TASK_COLUMNS}
+         FROM micro_tasks
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY created_at DESC
+         LIMIT $${params.length}`,
+        params
+    );
+
+    return result.rows;
+}
+
+export async function getRecentPromptsForUser(db, userId, limit = 50) {
+    const result = await db.query(
+        `SELECT prompt_text
+         FROM micro_tasks
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT $2`,
+        [userId, limit]
+    );
+    return result.rows.map((row) => row.prompt_text);
+}
+
+export async function getTaskCountsForUser(db, userId) {
+    const result = await db.query(
+        `SELECT status, COUNT(*)::int AS count
+         FROM micro_tasks
+         WHERE user_id = $1
+         GROUP BY status`,
+        [userId]
+    );
+
+    const counts = {
+        available: 0,
+        consumed: 0,
+        completed: 0,
+        dismissed: 0,
+        total: 0
+    };
+
+    for (const row of result.rows) {
+        if (row.status in counts) {
+            counts[row.status] = Number(row.count) || 0;
+            counts.total += Number(row.count) || 0;
+        }
+    }
+
+    return counts;
+}
+
+export async function updateMicroTaskStatus(db, { userId, taskId, status }) {
+    const result = await db.query(
+        `UPDATE micro_tasks
+         SET status = $3,
+             updated_at = NOW()
+         WHERE user_id = $1
+           AND task_id = $2
+         RETURNING ${TASK_COLUMNS}`,
+        [userId, taskId, status]
+    );
+
+    return result.rows[0] || null;
+}
+
+export async function markTasksAsSynced(db, { userId, taskIds }) {
+    if (!Array.isArray(taskIds) || taskIds.length === 0) {
+        return [];
+    }
+
+    const result = await db.query(
+        `UPDATE micro_tasks
+         SET synced_at = NOW(),
+             updated_at = NOW()
+         WHERE user_id = $1
+           AND task_id = ANY($2::uuid[])
+         RETURNING ${TASK_COLUMNS}`,
+        [userId, taskIds]
+    );
+
+    return result.rows;
+}

@@ -6,7 +6,8 @@ export function createAuthController({ db, googleOAuthService, tokenService }) {
         async initiateGoogleOAuth(req, res, next) {
             try {
                 const { userId } = req.user;
-                const result = googleOAuthService.buildAuthorizationUrl({ userId });
+                const returnTo = req.query.returnTo || null;
+                const result = googleOAuthService.buildAuthorizationUrl({ userId, returnTo });
 
                 if (req.query.redirect === "true") {
                     return res.redirect(302, result.authorizationUrl);
@@ -37,7 +38,7 @@ export function createAuthController({ db, googleOAuthService, tokenService }) {
                 }
 
                 // 1. Validate signed CSRF state token and recover application userId.
-                const { userId } = googleOAuthService.verifyAndConsumeStateToken(state);
+                const { userId, returnTo } = googleOAuthService.verifyAndConsumeStateToken(state);
 
                 // 2. Verify the application user still exists before storing credentials.
                 const user = await findUserById(db, userId);
@@ -62,6 +63,12 @@ export function createAuthController({ db, googleOAuthService, tokenService }) {
                     scope: tokens.scope
                 });
 
+                if (returnTo) {
+                    const redirectUrl = new URL(returnTo);
+                    redirectUrl.searchParams.set("googleConnected", "true");
+                    return res.redirect(302, redirectUrl.toString());
+                }
+
                 return res.status(200).json({
                     status: "connected",
                     userId: stored.user_id,
@@ -79,6 +86,18 @@ export function createAuthController({ db, googleOAuthService, tokenService }) {
                 return res.status(200).json({
                     userId: req.user.userId,
                     ...status
+                });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async disconnectGoogleCalendar(req, res, next) {
+            try {
+                const result = await tokenService.disconnect(db, req.user.userId);
+                return res.status(200).json({
+                    status: "disconnected",
+                    ...result
                 });
             } catch (error) {
                 return next(error);

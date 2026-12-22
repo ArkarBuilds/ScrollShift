@@ -421,7 +421,15 @@ function showInterventionOverlay(feedType, microTask = null) {
                 // [Session Mgmt] Record completion as soon as the answer is correct.
                 reportTaskOutcome("TASK_COMPLETED");
                 feedback.className = "feedback visible success";
-                feedback.textContent = "Correct! Micro-task completed.";
+                const explanationText =
+                    typeof microTask.explanation === "string" && microTask.explanation.trim()
+                        ? ` ${microTask.explanation.trim()}`
+                        : "";
+                const reflectionText =
+                    typeof microTask.reflection_prompt === "string" && microTask.reflection_prompt.trim()
+                        ? `\nReflection: ${microTask.reflection_prompt.trim()}`
+                        : "";
+                feedback.textContent = `Correct! Micro-task completed.${explanationText}${reflectionText}`;
                 submitButton.textContent = "Continue Browsing";
             } else {
                 feedback.className = "feedback visible error";

@@ -6,7 +6,8 @@ import { validateRequest } from "../middleware/validation.middleware.js";
 
 const initiateQuerySchema = z.object({
     userId: z.string().uuid().optional(),
-    redirect: z.enum(["true", "false"]).optional()
+    redirect: z.enum(["true", "false"]).optional(),
+    returnTo: z.string().url().optional()
 });
 
 const callbackQuerySchema = z.object({
@@ -38,6 +39,12 @@ export function createAuthRoutes({ db, googleOAuthService, tokenService }) {
         "/google/status",
         requireUserForStatus,
         controller.getGoogleConnectionStatus
+    );
+
+    router.delete(
+        "/google",
+        requireUserForStatus,
+        controller.disconnectGoogleCalendar
     );
 
     return router;

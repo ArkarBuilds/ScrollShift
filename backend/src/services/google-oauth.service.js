@@ -76,19 +76,60 @@ export function createGoogleOAuthService({
         }
     }
 
-    function createStateToken(userId) {
+    function validateReturnToUrl(rawReturnTo) {
+        if (!rawReturnTo) {
+            return null;
+        }
+        let parsed;
+        try {
+            parsed = new URL(rawReturnTo);
+        } catch {
+            throw new AppError("Invalid returnTo redirect URL", {
+                statusCode: 400,
+                code: "INVALID_RETURN_URL"
+            });
+        }
+
+        const allowedOrigins = new Set();
+        if (env?.DASHBOARD_URL) {
+            try {
+                allowedOrigins.add(new URL(env.DASHBOARD_URL).origin);
+            } catch {
+                // ignore
+            }
+        }
+        for (const origin of env?.CORS_ORIGINS || []) {
+            if (origin !== "*") {
+                allowedOrigins.add(origin);
+            }
+        }
+
+        if (allowedOrigins.size > 0 && !allowedOrigins.has(parsed.origin)) {
+            throw new AppError("returnTo URL origin is not allowed", {
+                statusCode: 400,
+                code: "INVALID_RETURN_URL"
+            });
+        }
+
+        return parsed.toString();
+    }
+
+    function createStateToken(userId, { returnTo = null } = {}) {
         const key = deriveStateSigningKey(env);
         const now = nowFn();
         pruneExpiredNonces(now);
 
+        const safeReturnTo = validateReturnToUrl(returnTo);
         const nonce = crypto.randomBytes(16).toString("hex");
         const exp = now + stateTtlMs;
         pendingNonces.set(nonce, exp);
 
-        const payload = Buffer.from(
-            JSON.stringify({ uid: userId, nonce, iat: now, exp }),
-            "utf8"
-        ).toString("base64url");
+        const payloadObj = { uid: userId, nonce, iat: now, exp };
+        if (safeReturnTo) {
+            payloadObj.ret = safeReturnTo;
+        }
+
+        const payload = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
 
         const signature = crypto
             .createHmac("sha256", key)
@@ -169,12 +210,13 @@ export function createGoogleOAuthService({
 
         return {
             userId: decoded.uid,
+            returnTo: decoded.ret || null,
             issuedAt: decoded.iat,
             expiresAt: decoded.exp
         };
     }
 
-    function buildAuthorizationUrl({ userId, scopes = GOOGLE_CALENDAR_SCOPES }) {
+    function buildAuthorizationUrl({ userId, scopes = GOOGLE_CALENDAR_SCOPES, returnTo = null }) {
         assertOAuthConfigured(env);
 
         if (!userId) {
@@ -184,7 +226,7 @@ export function createGoogleOAuthService({
             });
         }
 
-        const { state, expiresAt } = createStateToken(userId);
+        const { state, expiresAt } = createStateToken(userId, { returnTo });
         const url = new URL(GOOGLE_AUTH_ENDPOINT);
 
         url.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);

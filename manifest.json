@@ -1,27 +1,32 @@
-
 {
   "manifest_version": 3,
   "name": "Unified Digital Self-Control",
   "version": "0.1.0",
   "description": "A digital self-control system for technical skill acquisition.",
-
-  "permissions": ["storage"],
-
-
-"background": {
-"service_worker": "background.js"
-},
-
-"content_scripts": [
-{
-"matches": [
-"https://*.youtube.com/*",
-"https://*.tiktok.com/*",
-"https://*.instagram.com/*",
-"https://*.reddit.com/*"
-],
-"js": ["content.js"],
-"run_at": "document_idle"
-}
-]
+  "permissions": ["storage", "alarms"],
+  "host_permissions": [
+    "http://localhost:4000/*",
+    "http://127.0.0.1:4000/*"
+  ],
+  "externally_connectable": {
+    "matches": [
+      "http://localhost:5173/*",
+      "http://127.0.0.1:5173/*"
+    ]
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://*.tiktok.com/*",
+        "https://*.instagram.com/*",
+        "https://*.reddit.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
 }

@@ -183,9 +183,18 @@ export function createTokenService({
         };
     }
 
+    async function disconnect(db, userId) {
+        const deleted = await deleteOAuthCredentialsByUserId(db, userId);
+        return {
+            disconnected: Boolean(deleted),
+            userId
+        };
+    }
+
     return {
         storeCredentials,
         getConnectionStatus,
-        getValidAccessToken
+        getValidAccessToken,
+        disconnect
     };
 }

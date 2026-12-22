@@ -44,7 +44,12 @@ const MICRO_TASK_FIELDS = Object.freeze([
     "options",
     "expected_answer",
     "estimated_duration_sec",
-    "target_workspace_uri"
+    "target_workspace_uri",
+    "learning_objective",
+    "difficulty",
+    "shaping_week",
+    "explanation",
+    "reflection_prompt"
 ]);
 
 // Local fallback seed tasks. The first one is the task previously hardcoded in content.js.
@@ -156,6 +161,8 @@ function normalizeMicroTask(raw) {
 
     const duration = Number(source.estimated_duration_sec ?? source.est_duration_sec);
 
+    const shapingWeek = Number(source.shaping_week);
+
     return {
         task_id: taskId.trim(),
         user_id: toOptionalString(source.user_id),
@@ -169,7 +176,12 @@ function normalizeMicroTask(raw) {
             : null,
         expected_answer: toOptionalString(source.expected_answer),
         estimated_duration_sec: Number.isFinite(duration) && duration > 0 ? duration : null,
-        target_workspace_uri: toOptionalString(source.target_workspace_uri)
+        target_workspace_uri: toOptionalString(source.target_workspace_uri),
+        learning_objective: toOptionalString(source.learning_objective),
+        difficulty: toOptionalString(source.difficulty),
+        shaping_week: Number.isInteger(shapingWeek) && shapingWeek >= 1 && shapingWeek <= 4 ? shapingWeek : null,
+        explanation: toOptionalString(source.explanation),
+        reflection_prompt: toOptionalString(source.reflection_prompt)
     };
 }
 
@@ -239,7 +251,11 @@ function selectAvailableTask(records, { targetDomain, skillTier, taskType } = {}
         (!taskType || record.task_type === taskType)
     );
 
+    // Prefer backend/Gemini-generated tasks over bundled fallback seed tasks.
+    const sourceRank = (record) => (record.source === TASK_SOURCE.BACKEND ? 0 : 1);
+
     candidates.sort((a, b) =>
+        sourceRank(a) - sourceRank(b) ||
         (a.cached_at ?? 0) - (b.cached_at ?? 0) ||
         String(a.task_id).localeCompare(String(b.task_id))
     );

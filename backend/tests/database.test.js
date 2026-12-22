@@ -76,7 +76,8 @@ describe("Database migrations, schema constraints, and relational integrity", ()
         const firstRun = await db.migrate();
         expect(firstRun.applied).toEqual([
             "001_initial_schema.sql",
-            "002_user_calendar_preferences.sql"
+            "002_user_calendar_preferences.sql",
+            "003_learning_profile_and_gemini_tasks.sql"
         ]);
         expect(firstRun.skipped).toEqual([]);
 
@@ -84,7 +85,8 @@ describe("Database migrations, schema constraints, and relational integrity", ()
         expect(secondRun.applied).toEqual([]);
         expect(secondRun.skipped).toEqual([
             "001_initial_schema.sql",
-            "002_user_calendar_preferences.sql"
+            "002_user_calendar_preferences.sql",
+            "003_learning_profile_and_gemini_tasks.sql"
         ]);
 
         const tablesResult = await db.query(

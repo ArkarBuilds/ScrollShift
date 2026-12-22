@@ -15,6 +15,11 @@
  * expected_answer      <-> expected_answer
  * est_duration_sec     <-> estimated_duration_sec
  * target_workspace_uri <-> target_workspace_uri
+ * learning_objective   <-> learning_objective
+ * difficulty           <-> difficulty
+ * shaping_week         <-> shaping_week
+ * explanation          <-> explanation
+ * reflection_prompt    <-> reflection_prompt
  */
 
 export function dbRowToExtensionTask(row) {
@@ -33,7 +38,14 @@ export function dbRowToExtensionTask(row) {
         options: Array.isArray(row.options) ? row.options : null,
         expected_answer: row.expected_answer,
         estimated_duration_sec: row.est_duration_sec,
-        target_workspace_uri: row.target_workspace_uri ?? "vscode://"
+        target_workspace_uri: row.target_workspace_uri ?? "vscode://",
+        learning_objective: row.learning_objective ?? null,
+        difficulty: row.difficulty ?? null,
+        shaping_week: row.shaping_week ?? null,
+        explanation: row.explanation ?? null,
+        reflection_prompt: row.reflection_prompt ?? null,
+        status: row.status ?? "available",
+        created_at: row.created_at ? new Date(row.created_at).toISOString() : null
     };
 }
 
@@ -53,6 +65,12 @@ export function extensionTaskToDbInput(task) {
         options: Array.isArray(task.options) ? task.options : null,
         expected_answer: task.expected_answer,
         est_duration_sec: task.estimated_duration_sec ?? task.est_duration_sec,
-        target_workspace_uri: task.target_workspace_uri ?? "vscode://"
+        target_workspace_uri: task.target_workspace_uri ?? "vscode://",
+        learning_objective: task.learning_objective ?? null,
+        difficulty: task.difficulty ?? null,
+        shaping_week: task.shaping_week ?? null,
+        explanation: task.explanation ?? null,
+        reflection_prompt: task.reflection_prompt ?? null,
+        source: task.source ?? "gemini"
     };
 }

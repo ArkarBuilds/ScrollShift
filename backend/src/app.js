@@ -6,6 +6,9 @@ import { createGoogleOAuthService } from "./services/google-oauth.service.js";
 import { createTokenService } from "./services/token.service.js";
 import { createCalendarService } from "./services/calendar.service.js";
 import { createScheduleSyncService } from "./services/schedule-sync.service.js";
+import { createGeminiService } from "./services/gemini.service.js";
+import { createTaskGenerationService } from "./services/task-generation.service.js";
+import { createAnalyticsService } from "./services/analytics.service.js";
 import { AppError } from "./utils/app-error.js";
 
 function buildCorsOptions(corsOrigins = []) {
@@ -32,7 +35,7 @@ function buildCorsOptions(corsOrigins = []) {
 /**
  * Creates a configured Express application instance.
  * Dependencies (`db`, `env`, `fetchImpl`, `services`) are injected so the app can be
- * tested cleanly without hitting external Google APIs.
+ * tested cleanly without hitting external Google or Gemini APIs.
  */
 export function createApp({
     db,
@@ -80,6 +83,22 @@ export function createApp({
             defaultTimezone: resolvedTimezone
         });
 
+    const geminiService =
+        services.geminiService ||
+        createGeminiService({
+            env,
+            fetchImpl
+        });
+
+    const taskGenerationService =
+        services.taskGenerationService ||
+        createTaskGenerationService({
+            geminiService,
+            nowFn: nowFn ? () => new Date(nowFn()) : undefined
+        });
+
+    const analyticsService = services.analyticsService || createAnalyticsService();
+
     const app = express();
 
     app.disable("x-powered-by");
@@ -92,7 +111,9 @@ export function createApp({
             db,
             googleOAuthService,
             tokenService,
-            scheduleSyncService
+            scheduleSyncService,
+            taskGenerationService,
+            analyticsService
         })
     );
 

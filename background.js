@@ -51,7 +51,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 const SESSION_STATE_KEY = "feedSessionState";
 const EVENT_LOG_KEY = "eventLog";
+const SYNC_CONFIG_KEY = "syncConfig";
+const TASK_PREFETCH_ALARM = "scrollshift_task_prefetch";
 const MAX_EVENT_LOG_ENTRIES = 500;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let sessionQueue = Promise.resolve();
 
@@ -140,21 +143,113 @@ async function syncResolvedTaskStatus(taskId, outcome, now) {
     }
 }
 
-// WP2 placeholder: no backend endpoint is configured yet, so the extension runs
-// completely offline with locally seeded tasks. Pass fetched tasks later to
-// insert/update them through the task vault.
+// ---------------------------------------------------------------------------
+// [Task Vault] Backend synchronization config & WP2 async pre-fetching
+// ---------------------------------------------------------------------------
+
+async function loadSyncConfig() {
+    const stored = await chrome.storage.local.get(SYNC_CONFIG_KEY);
+    const config = stored[SYNC_CONFIG_KEY];
+    if (!config || !config.backendUrl || !config.userId) {
+        return null;
+    }
+    return {
+        backendUrl: String(config.backendUrl).replace(/\/+$/, ""),
+        userId: String(config.userId).trim()
+    };
+}
+
+async function saveSyncConfig({ backendUrl, userId }) {
+    const normalized = {
+        backendUrl: String(backendUrl || "").trim().replace(/\/+$/, ""),
+        userId: String(userId || "").trim()
+    };
+    await chrome.storage.local.set({ [SYNC_CONFIG_KEY]: normalized });
+    return normalized;
+}
+
+// Fetches available Gemini-generated micro-tasks asynchronously from the WP2 backend
+// and caches them in IndexedDB. Never blocks live feed interception; fails safely offline.
 async function prefetchTasksFromBackend(fetchedTasks = null) {
     await initTaskVault();
 
-    if (!Array.isArray(fetchedTasks) || fetchedTasks.length === 0) {
-        // WP2 TODO: Fetch pre-generated micro-tasks from the Express backend
-        // and pass them to upsertTasks(tasks, { source: TASK_SOURCE.BACKEND }).
+    if (Array.isArray(fetchedTasks) && fetchedTasks.length > 0) {
+        const summary = await upsertTasks(fetchedTasks, { source: TASK_SOURCE.BACKEND });
+        console.log("[Background][TaskVault] Synced backend tasks:", summary);
+        return { status: "synced", ...summary };
+    }
+
+    const syncConfig = await loadSyncConfig();
+    if (!syncConfig || typeof fetch !== "function") {
         return { status: "not_configured", inserted: 0, updated: 0, skipped: 0 };
     }
 
-    const summary = await upsertTasks(fetchedTasks, { source: TASK_SOURCE.BACKEND });
-    console.log("[Background][TaskVault] Synced backend tasks:", summary);
-    return { status: "synced", ...summary };
+    try {
+        const response = await fetch(`${syncConfig.backendUrl}/api/tasks/sync`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-user-id": syncConfig.userId
+            },
+            body: JSON.stringify({ limit: 10 })
+        });
+
+        if (!response.ok) {
+            console.warn("[Background][TaskVault] Backend sync failed with HTTP", response.status);
+            return { status: "sync_failed", httpStatus: response.status, inserted: 0, updated: 0, skipped: 0 };
+        }
+
+        const data = await response.json();
+        const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+
+        if (tasks.length === 0) {
+            return { status: "synced", inserted: 0, updated: 0, skipped: 0 };
+        }
+
+        const summary = await upsertTasks(tasks, { source: TASK_SOURCE.BACKEND });
+        console.log("[Background][TaskVault] Prefetched tasks from backend:", summary);
+        return { status: "synced", ...summary };
+    } catch (error) {
+        console.warn("[Background][TaskVault] Offline or unreachable backend during prefetch:", error);
+        return { status: "offline", inserted: 0, updated: 0, skipped: 0 };
+    }
+}
+
+async function syncTaskOutcomeToBackend({ taskId, outcome, feedType, responseLatencyMs }) {
+    const syncConfig = await loadSyncConfig();
+    if (!syncConfig || typeof fetch !== "function") {
+        return;
+    }
+
+    const headers = {
+        "Content-Type": "application/json",
+        "x-user-id": syncConfig.userId
+    };
+
+    const isBackendUuid = typeof taskId === "string" && UUID_PATTERN.test(taskId);
+
+    try {
+        if (isBackendUuid) {
+            await fetch(`${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/status`, {
+                method: "PATCH",
+                headers,
+                body: JSON.stringify({ status: outcome })
+            });
+        }
+
+        await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                taskId: isBackendUuid ? taskId : null,
+                targetUrl: feedType || "TARGET_FEED",
+                interactionStatus: outcome,
+                responseLatencyMs: Number.isFinite(responseLatencyMs) ? Math.max(0, Math.round(responseLatencyMs)) : null
+            })
+        });
+    } catch (error) {
+        console.warn("[Background][TaskVault] Could not sync outcome to backend (offline safe):", error);
+    }
 }
 
 async function handleFeedEntered(message, tabId) {
@@ -252,6 +347,15 @@ async function handleTaskOutcome(message, senderTabId) {
         await appendEvents(result.events);
         await syncResolvedTaskStatus(message.taskId, outcome, now);
 
+        // Asynchronously report outcome to WP2 backend (fire-and-forget, offline safe).
+        const resolvedEvent = result.events[0] || {};
+        syncTaskOutcomeToBackend({
+            taskId: message.taskId,
+            outcome,
+            feedType: resolvedEvent.feedType,
+            responseLatencyMs: resolvedEvent.responseLatencyMs
+        }).catch(() => {});
+
         // Close the same pending overlay in any other visible feed tab.
         for (const tabId of Object.keys(result.state.activeTabs)) {
             if (tabId === String(senderTabId)) {
@@ -312,3 +416,73 @@ chrome.tabs.onRemoved.addListener((tabId) => {
         console.error("[Background][Session] Failed to handle tab removal", error);
     });
 });
+
+// Periodic asynchronous task pre-fetching via chrome.alarms (never blocks live interception).
+if (chrome.alarms) {
+    chrome.runtime.onInstalled.addListener(() => {
+        chrome.alarms.create(TASK_PREFETCH_ALARM, { periodInMinutes: 30 });
+    });
+
+    chrome.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name === TASK_PREFETCH_ALARM) {
+            prefetchTasksFromBackend().catch((error) => {
+                console.warn("[Background][TaskVault] Periodic prefetch error:", error);
+            });
+        }
+    });
+}
+
+// Allow the ScrollShift React dashboard to configure sync credentials and trigger task sync.
+if (chrome.runtime.onMessageExternal) {
+    chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
+        if (!message || typeof message.type !== "string") {
+            return false;
+        }
+
+        if (message.type === "CONFIGURE_SYNC") {
+            saveSyncConfig({
+                backendUrl: message.backendUrl,
+                userId: message.userId
+            })
+                .then(async (config) => {
+                    const syncResult = await prefetchTasksFromBackend();
+                    sendResponse({ ok: true, config, syncResult });
+                })
+                .catch((error) => sendResponse({ ok: false, error: String(error) }));
+            return true;
+        }
+
+        if (message.type === "SYNC_TASKS_NOW") {
+            prefetchTasksFromBackend()
+                .then(async (syncResult) => {
+                    const allTasks = await getAllTasks();
+                    const availableCount = allTasks.filter(
+                        (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+                    ).length;
+                    sendResponse({ ok: true, syncResult, availableCount });
+                })
+                .catch((error) => sendResponse({ ok: false, error: String(error) }));
+            return true;
+        }
+
+        if (message.type === "GET_EXTENSION_STATUS") {
+            Promise.all([loadSyncConfig(), initTaskVault().then(() => getAllTasks())])
+                .then(([syncConfig, allTasks]) => {
+                    const availableCount = allTasks.filter(
+                        (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+                    ).length;
+                    sendResponse({
+                        ok: true,
+                        connected: Boolean(syncConfig),
+                        syncConfig,
+                        availableCount,
+                        totalCached: allTasks.length
+                    });
+                })
+                .catch((error) => sendResponse({ ok: false, error: String(error) }));
+            return true;
+        }
+
+        return false;
+    });
+}

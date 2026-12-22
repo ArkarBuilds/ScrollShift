@@ -51,8 +51,13 @@ export function normalizeFreeBusyResponse({
             const startMs = Date.parse(item?.start);
             const endMs = Date.parse(item?.end);
 
-            if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+            if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
                 warnings.push(`Skipped malformed busy interval from calendar "${calendarId}"`);
+                continue;
+            }
+
+            // Silently ignore valid zero-duration point markers (e.g., 0-minute reminders).
+            if (endMs === startMs) {
                 continue;
             }
 
