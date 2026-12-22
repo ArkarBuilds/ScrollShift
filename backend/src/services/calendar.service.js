@@ -2,6 +2,8 @@ import { AppError } from "../utils/app-error.js";
 import { buildSevenDayWindow } from "../utils/timezone.js";
 
 const GOOGLE_FREEBUSY_ENDPOINT = "https://www.googleapis.com/calendar/v3/freeBusy";
+const GOOGLE_CALENDAR_LIST_ENDPOINT = "https://www.googleapis.com/calendar/v3/users/me/calendarList";
+const MAX_CALENDAR_LIST_PAGES = 20;
 
 async function parseJsonSafe(response) {
     try {
@@ -129,6 +131,131 @@ export function createCalendarService({
         return { response, data };
     }
 
+    async function requestCalendarListPage({ accessToken, pageToken }) {
+        const url = new URL(GOOGLE_CALENDAR_LIST_ENDPOINT);
+        url.searchParams.set("maxResults", "250");
+        if (pageToken) {
+            url.searchParams.set("pageToken", pageToken);
+        }
+
+        let response;
+        try {
+            response = await fetchImpl(url.toString(), {
+                method: "GET",
+                headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    Accept: "application/json"
+                }
+            });
+        } catch {
+            throw new AppError("Network error while fetching Google Calendar list", {
+                statusCode: 502,
+                code: "GOOGLE_API_NETWORK_ERROR"
+            });
+        }
+
+        const data = await parseJsonSafe(response);
+        return { response, data };
+    }
+
+    function mapGoogleApiError(response, data, fallbackMessage) {
+        if (response.status === 401) {
+            return new AppError(
+                "Google Calendar authorization failed. Please reconnect your Google account.",
+                {
+                    statusCode: 401,
+                    code: "GOOGLE_RECONNECT_REQUIRED"
+                }
+            );
+        }
+
+        if (response.status === 403) {
+            return new AppError(
+                "Google Calendar access was denied. Ensure calendar.readonly scope is granted.",
+                {
+                    statusCode: 403,
+                    code: "GOOGLE_CALENDAR_FORBIDDEN"
+                }
+            );
+        }
+
+        if (response.status === 429) {
+            return new AppError("Google Calendar API rate limit exceeded. Please retry shortly.", {
+                statusCode: 429,
+                code: "GOOGLE_API_RATE_LIMITED"
+            });
+        }
+
+        return new AppError(
+            data?.error?.message || fallbackMessage,
+            {
+                statusCode: response.status >= 500 ? 502 : response.status,
+                code: "GOOGLE_CALENDAR_API_ERROR"
+            }
+        );
+    }
+
+    /**
+     * Retrieves all accessible calendars via Google CalendarList API (handling pagination).
+     * Uses the existing `calendar.readonly` scope.
+     */
+    async function fetchCalendarList(db, { userId }) {
+        let tokenResult = await tokenService.getValidAccessToken(db, { userId });
+        const seenIds = new Set();
+        const calendars = [];
+        let pageToken = null;
+
+        for (let page = 0; page < MAX_CALENDAR_LIST_PAGES; page += 1) {
+            let { response, data } = await requestCalendarListPage({
+                accessToken: tokenResult.accessToken,
+                pageToken
+            });
+
+            if (response.status === 401 && !tokenResult.refreshed) {
+                tokenResult = await tokenService.getValidAccessToken(db, {
+                    userId,
+                    forceRefresh: true
+                });
+
+                ({ response, data } = await requestCalendarListPage({
+                    accessToken: tokenResult.accessToken,
+                    pageToken
+                }));
+            }
+
+            if (!response.ok) {
+                throw mapGoogleApiError(response, data, "Google CalendarList request failed");
+            }
+
+            const items = Array.isArray(data?.items) ? data.items : [];
+            for (const item of items) {
+                if (!item?.id || seenIds.has(item.id)) {
+                    continue;
+                }
+                seenIds.add(item.id);
+
+                calendars.push({
+                    id: item.id,
+                    summary: item.summaryOverride || item.summary || item.id,
+                    description: item.description ?? null,
+                    primary: Boolean(item.primary),
+                    googleSelected: Boolean(item.selected),
+                    accessRole: item.accessRole ?? null,
+                    timeZone: item.timeZone ?? null,
+                    backgroundColor: item.backgroundColor ?? null,
+                    hidden: Boolean(item.hidden)
+                });
+            }
+
+            if (!data?.nextPageToken) {
+                break;
+            }
+            pageToken = data.nextPageToken;
+        }
+
+        return calendars;
+    }
+
     async function fetchSevenDayFreeBusy(
         db,
         {
@@ -174,40 +301,7 @@ export function createCalendarService({
         }
 
         if (!response.ok) {
-            if (response.status === 401) {
-                throw new AppError(
-                    "Google Calendar authorization failed. Please reconnect your Google account.",
-                    {
-                        statusCode: 401,
-                        code: "GOOGLE_RECONNECT_REQUIRED"
-                    }
-                );
-            }
-
-            if (response.status === 403) {
-                throw new AppError(
-                    "Google Calendar access was denied. Ensure calendar.readonly scope is granted.",
-                    {
-                        statusCode: 403,
-                        code: "GOOGLE_CALENDAR_FORBIDDEN"
-                    }
-                );
-            }
-
-            if (response.status === 429) {
-                throw new AppError("Google Calendar API rate limit exceeded. Please retry shortly.", {
-                    statusCode: 429,
-                    code: "GOOGLE_API_RATE_LIMITED"
-                });
-            }
-
-            throw new AppError(
-                data?.error?.message || "Google Calendar FreeBusy request failed",
-                {
-                    statusCode: response.status >= 500 ? 502 : response.status,
-                    code: "GOOGLE_CALENDAR_API_ERROR"
-                }
-            );
+            throw mapGoogleApiError(response, data, "Google Calendar FreeBusy request failed");
         }
 
         return normalizeFreeBusyResponse({
@@ -221,6 +315,7 @@ export function createCalendarService({
     }
 
     return {
+        fetchCalendarList,
         fetchSevenDayFreeBusy
     };
 }

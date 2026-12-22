@@ -69,3 +69,34 @@ export async function getCalendarBlocksForUser(db, { userId, from, to, slotType 
 
     return result.rows;
 }
+
+/**
+ * Retrieves the user's persisted Google Calendar IDs, or null if none have been saved yet.
+ */
+export async function getSelectedCalendarIds(db, userId) {
+    const result = await db.query(
+        `SELECT selected_calendar_ids
+         FROM users
+         WHERE user_id = $1`,
+        [userId]
+    );
+
+    const saved = result.rows[0]?.selected_calendar_ids;
+    return Array.isArray(saved) && saved.length > 0 ? saved : null;
+}
+
+/**
+ * Persists the user's selected Google Calendar IDs (non-empty array of strings) on `users`.
+ */
+export async function saveSelectedCalendarIds(db, { userId, calendarIds }) {
+    const result = await db.query(
+        `UPDATE users
+         SET selected_calendar_ids = $2::jsonb,
+             updated_at = NOW()
+         WHERE user_id = $1
+         RETURNING user_id, selected_calendar_ids, updated_at`,
+        [userId, JSON.stringify(calendarIds)]
+    );
+
+    return result.rows[0] || null;
+}

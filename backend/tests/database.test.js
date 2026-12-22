@@ -74,12 +74,18 @@ describe("Database migrations, schema constraints, and relational integrity", ()
 
     it("runs migrations cleanly, creates all 6 relational tables, and is idempotent on re-run", async () => {
         const firstRun = await db.migrate();
-        expect(firstRun.applied).toEqual(["001_initial_schema.sql"]);
+        expect(firstRun.applied).toEqual([
+            "001_initial_schema.sql",
+            "002_user_calendar_preferences.sql"
+        ]);
         expect(firstRun.skipped).toEqual([]);
 
         const secondRun = await db.migrate();
         expect(secondRun.applied).toEqual([]);
-        expect(secondRun.skipped).toEqual(["001_initial_schema.sql"]);
+        expect(secondRun.skipped).toEqual([
+            "001_initial_schema.sql",
+            "002_user_calendar_preferences.sql"
+        ]);
 
         const tablesResult = await db.query(
             `SELECT table_name

@@ -35,11 +35,35 @@ const getScheduleQuerySchema = z.object({
     slotType: z.enum(["Allocated", "Unallocated"]).optional()
 });
 
+const listCalendarsQuerySchema = z.object({
+    userId: z.string().uuid().optional()
+});
+
+const saveCalendarsBodySchema = z.object({
+    userId: z.string().uuid().optional(),
+    calendarIds: z.array(z.string().trim().min(1)).min(1).max(25)
+});
+
 export function createScheduleRoutes({ db, scheduleSyncService }) {
     const router = Router();
     const controller = createScheduleController({ db, scheduleSyncService });
     const requireUserForSync = createUserContextMiddleware({ db, allowBody: true });
     const requireUserForGet = createUserContextMiddleware({ db, allowQuery: true });
+    const requireUserForCalendarsWrite = createUserContextMiddleware({ db, allowBody: true });
+
+    router.get(
+        "/calendars",
+        validateRequest({ query: listCalendarsQuerySchema }),
+        requireUserForGet,
+        controller.listCalendars
+    );
+
+    router.put(
+        "/calendars",
+        validateRequest({ body: saveCalendarsBodySchema }),
+        requireUserForCalendarsWrite,
+        controller.saveCalendarSelection
+    );
 
     router.post(
         "/sync",
