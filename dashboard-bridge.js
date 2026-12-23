@@ -108,6 +108,26 @@
             return;
         }
 
+        if (msg.type === "EXTENSION_SCHEDULE_UPDATED") {
+            chrome.runtime.sendMessage({ type: "SYNC_SCHEDULE_NOW" }, (response) => {
+                if (chrome.runtime.lastError) {
+                    postToDashboard({
+                        type: "EXTENSION_RESPONSE",
+                        requestId,
+                        ok: false,
+                        error: chrome.runtime.lastError.message
+                    });
+                    return;
+                }
+                postToDashboard({
+                    type: "EXTENSION_RESPONSE",
+                    requestId,
+                    ...(response || { ok: true })
+                });
+            });
+            return;
+        }
+
         if (msg.type === "EXTENSION_SYNC_NOW") {
             chrome.runtime.sendMessage({ type: "SYNC_TASKS_NOW" }, (response) => {
                 if (chrome.runtime.lastError) {

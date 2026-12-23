@@ -1,4 +1,5 @@
 import { generateScheduleMatrix } from "./schedule-buffer.service.js";
+import { getUserProfileById } from "../queries/user.queries.js";
 import {
     getCalendarBlocksForUser,
     getSelectedCalendarIds,
@@ -162,9 +163,13 @@ export function createScheduleSyncService({
     }
 
     async function getUserSchedule(db, { userId, from, to, slotType }) {
-        const blocks = await getCalendarBlocksForUser(db, { userId, from, to, slotType });
+        const [blocks, userProfile] = await Promise.all([
+            getCalendarBlocksForUser(db, { userId, from, to, slotType }),
+            getUserProfileById(db, userId)
+        ]);
         return {
             userId,
+            timezone: userProfile?.timezone || defaultTimezone,
             count: blocks.length,
             blocks
         };

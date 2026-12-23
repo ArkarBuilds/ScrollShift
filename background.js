@@ -3,6 +3,8 @@
 importScripts("session-manager.js");
 // [Task Vault] Load IndexedDB caching helpers for micro-tasks (initTaskVault, getAvailableTask, ...).
 importScripts("task-vault.js");
+// [Schedule Enforcement] Load centralised schedule-aware hard-block rules (WP3).
+importScripts("schedule-enforcer.js");
 
 chrome.runtime.onInstalled.addListener(() => {
     console.log("Unified Digital Self-Control installed!");
@@ -52,9 +54,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 const SESSION_STATE_KEY = "feedSessionState";
 const EVENT_LOG_KEY = "eventLog";
 const SYNC_CONFIG_KEY = "syncConfig";
+const SCHEDULE_CACHE_KEY = "scheduleCache";
 const TASK_PREFETCH_ALARM = "scrollshift_task_prefetch";
 const MAX_EVENT_LOG_ENTRIES = 500;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Deduplicates hard_blocked telemetry per (commitment eventId + feedType) while active.
+const reportedHardBlockKeys = new Set();
 
 let sessionQueue = Promise.resolve();
 
@@ -166,6 +172,150 @@ async function saveSyncConfig({ backendUrl, userId }) {
     };
     await chrome.storage.local.set({ [SYNC_CONFIG_KEY]: normalized });
     return normalized;
+}
+
+async function loadScheduleCache() {
+    const stored = await chrome.storage.local.get(SCHEDULE_CACHE_KEY);
+    return stored[SCHEDULE_CACHE_KEY] || null;
+}
+
+async function saveScheduleCache(cache) {
+    await chrome.storage.local.set({ [SCHEDULE_CACHE_KEY]: cache });
+    return cache;
+}
+
+async function getCurrentScheduleEnforcement(now = Date.now()) {
+    const [scheduleCache, syncConfig] = await Promise.all([
+        loadScheduleCache(),
+        loadSyncConfig()
+    ]);
+    return evaluateScheduleEnforcement(scheduleCache, now, {
+        expectedUserId: syncConfig?.userId || null
+    });
+}
+
+async function reconcileActiveFeedTabsWithSchedule() {
+    const now = Date.now();
+    const [state, enforcement] = await Promise.all([
+        loadSessionState(),
+        getCurrentScheduleEnforcement(now)
+    ]);
+
+    for (const tabId of Object.keys(state.activeTabs || {})) {
+        chrome.tabs.sendMessage(Number(tabId), {
+            type: "SCHEDULE_ENFORCEMENT_UPDATED",
+            enforcementMode: enforcement.mode,
+            hardBlock: enforcement.hardBlock,
+            scheduleState: enforcement.scheduleState,
+            commitment: enforcement.commitment,
+            timezone: enforcement.timezone
+        }).catch(() => {});
+    }
+}
+
+/**
+ * Synchronises the user's latest Allocated & Unallocated schedule blocks from
+ * GET /api/schedule into chrome.storage.local for offline-capable hard-blocking.
+ * On network/API failure, preserves the existing cached schedule intact.
+ */
+async function syncScheduleFromBackend() {
+    const syncConfig = await loadSyncConfig();
+    if (!syncConfig || typeof fetch !== "function") {
+        return { status: "not_configured", blockCount: 0 };
+    }
+
+    // Fetch from 24 hours ago so midnight-crossing commitments starting yesterday are included.
+    const fromIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+    try {
+        const response = await fetch(
+            `${syncConfig.backendUrl}/api/schedule?from=${encodeURIComponent(fromIso)}`,
+            {
+                method: "GET",
+                headers: {
+                    Accept: "application/json",
+                    "x-user-id": syncConfig.userId
+                }
+            }
+        );
+
+        if (!response.ok) {
+            console.warn("[Background][Schedule] Backend schedule sync failed with HTTP", response.status);
+            return { status: "sync_failed", httpStatus: response.status, preservedCache: true };
+        }
+
+        const data = await response.json();
+        const cache = buildScheduleCache({
+            userId: syncConfig.userId,
+            timezone: data?.timezone || null,
+            blocks: Array.isArray(data?.blocks) ? data.blocks : [],
+            syncedAt: Date.now()
+        });
+
+        await saveScheduleCache(cache);
+        await reconcileActiveFeedTabsWithSchedule();
+
+        return {
+            status: "synced",
+            blockCount: cache.blocks.length,
+            timezone: cache.timezone,
+            syncedAt: cache.syncedAt
+        };
+    } catch (error) {
+        console.warn("[Background][Schedule] Offline or unreachable backend during schedule sync:", error);
+        return { status: "offline", preservedCache: true };
+    }
+}
+
+async function recordHardBlockTelemetry({ feedType, commitment, displayed = true, now = Date.now() }) {
+    const syncConfig = await loadSyncConfig();
+    const dedupeKey = `${commitment?.eventId || "active"}:${feedType || "TARGET_FEED"}`;
+    const isDuplicate = reportedHardBlockKeys.has(dedupeKey);
+    reportedHardBlockKeys.add(dedupeKey);
+
+    await appendEvents([
+        {
+            type: "HARD_BLOCK_DISPLAYED",
+            interventionType: "hard_block",
+            displayed: Boolean(displayed),
+            userId: syncConfig?.userId || null,
+            feedType: feedType || "TARGET_FEED",
+            commitment: commitment
+                ? {
+                      eventId: commitment.eventId || null,
+                      startTime: commitment.startTime || null,
+                      endTime: commitment.endTime || null,
+                      timeRangeLabel: commitment.timeRangeLabel || null
+                  }
+                : null,
+            timestamp: now
+        }
+    ]);
+
+    if (isDuplicate || !syncConfig || typeof fetch !== "function") {
+        return { recorded: true, syncedToBackend: false, deduplicated: isDuplicate };
+    }
+
+    try {
+        await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-user-id": syncConfig.userId
+            },
+            body: JSON.stringify({
+                taskId: null,
+                targetUrl: feedType || "TARGET_FEED",
+                triggerTimestamp: new Date(now).toISOString(),
+                interactionStatus: "hard_blocked",
+                responseLatencyMs: null
+            })
+        });
+        return { recorded: true, syncedToBackend: true, deduplicated: false };
+    } catch (error) {
+        console.warn("[Background][Schedule] Could not sync hard_blocked telemetry (offline safe):", error);
+        return { recorded: true, syncedToBackend: false, deduplicated: false };
+    }
 }
 
 // Fetches available Gemini-generated micro-tasks asynchronously from the WP2 backend
@@ -288,8 +438,36 @@ function sanitizeTaskForContentScript(task) {
 
 async function handleFeedEntered(message, tabId) {
     const now = Date.now();
-    const newSessionId = crypto.randomUUID();
+    const enforcement = await getCurrentScheduleEnforcement(now);
     const state = await loadSessionState();
+
+    // Schedule-aware hard-block: during an active Allocated commitment, block immediately
+    // without consuming any micro-task from IndexedDB.
+    if (enforcement.hardBlock) {
+        const nextState = {
+            session: state.session ? structuredClone(state.session) : null,
+            activeTabs: {
+                ...(state.activeTabs ? structuredClone(state.activeTabs) : {}),
+                [String(tabId)]: { feedType: message.feedType, lastSeenAt: now }
+            }
+        };
+        await saveSessionState(nextState);
+
+        return {
+            showIntervention: true,
+            enforcementMode: ENFORCEMENT_MODE.HARD_BLOCK,
+            hardBlock: true,
+            scheduleState: enforcement.scheduleState,
+            commitment: enforcement.commitment,
+            timezone: enforcement.timezone,
+            isNewSession: false,
+            resumed: false,
+            sessionId: null,
+            task: null
+        };
+    }
+
+    const newSessionId = crypto.randomUUID();
 
     // Check session rules first without touching IndexedDB so a task is only
     // retrieved and consumed when a genuinely new session needs one.
@@ -336,21 +514,37 @@ async function handleFeedEntered(message, tabId) {
 
     return {
         ...result.decision,
+        enforcementMode: ENFORCEMENT_MODE.MICRO_TASK,
+        hardBlock: false,
+        scheduleState: enforcement.scheduleState,
+        commitment: null,
+        timezone: enforcement.timezone,
         task: sanitizeTaskForContentScript(result.decision.task)
     };
 }
 
 async function handleFeedHeartbeat(message, tabId) {
-    const state = await loadSessionState();
+    const now = Date.now();
+    const [state, enforcement] = await Promise.all([
+        loadSessionState(),
+        getCurrentScheduleEnforcement(now)
+    ]);
     const result = recordFeedHeartbeat(state, {
         tabId,
         feedType: message.feedType,
-        now: Date.now()
+        now
     });
 
     await saveSessionState(result.state);
 
-    return { registered: result.registered };
+    return {
+        registered: result.registered,
+        enforcementMode: enforcement.mode,
+        hardBlock: enforcement.hardBlock,
+        scheduleState: enforcement.scheduleState,
+        commitment: enforcement.commitment,
+        timezone: enforcement.timezone
+    };
 }
 
 async function handleFeedExited(tabId) {
@@ -581,6 +775,12 @@ async function handleTaskOutcome(message, senderTabId) {
         : INTERVENTION_STATUS.DISMISSED;
     const now = Date.now();
 
+    // Prevent normal Week 1-3 dismissal/completion bypass while an allocated commitment hard-block is active.
+    const enforcement = await getCurrentScheduleEnforcement(now);
+    if (enforcement.hardBlock) {
+        return { accepted: false, hardBlocked: true };
+    }
+
     const state = await loadSessionState();
     const result = resolveIntervention(state, {
         sessionId: message.sessionId,
@@ -640,26 +840,49 @@ function handleDashboardBridgeMessage(message, sendResponse) {
             userId: message.userId
         })
             .then(async (config) => {
-                const syncResult = await prefetchTasksFromBackend();
+                const [syncResult, scheduleResult] = await Promise.all([
+                    prefetchTasksFromBackend(),
+                    syncScheduleFromBackend()
+                ]);
                 const allTasks = await getAllTasks();
                 const availableCount = allTasks.filter(
                     (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
                 ).length;
-                sendResponse({ ok: true, connected: true, config, syncResult, availableCount });
+                sendResponse({
+                    ok: true,
+                    connected: true,
+                    config,
+                    syncResult,
+                    scheduleResult,
+                    availableCount
+                });
             })
             .catch((error) => sendResponse({ ok: false, error: String(error) }));
         return true;
     }
 
     if (message.type === "SYNC_TASKS_NOW") {
-        prefetchTasksFromBackend()
-            .then(async (syncResult) => {
+        Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()])
+            .then(async ([syncResult, scheduleResult]) => {
                 const allTasks = await getAllTasks();
                 const availableCount = allTasks.filter(
                     (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
                 ).length;
-                sendResponse({ ok: true, connected: true, syncResult, availableCount });
+                sendResponse({
+                    ok: true,
+                    connected: true,
+                    syncResult,
+                    scheduleResult,
+                    availableCount
+                });
             })
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    if (message.type === "SYNC_SCHEDULE_NOW") {
+        syncScheduleFromBackend()
+            .then((scheduleResult) => sendResponse({ ok: true, scheduleResult }))
             .catch((error) => sendResponse({ ok: false, error: String(error) }));
         return true;
     }
@@ -684,8 +907,25 @@ function handleDashboardBridgeMessage(message, sendResponse) {
     }
 
     if (message.type === "GET_EXTENSION_STATUS") {
-        Promise.all([loadSyncConfig(), initTaskVault().then(() => getAllTasks())])
-            .then(([syncConfig, allTasks]) => {
+        Promise.all([
+            loadSyncConfig(),
+            initTaskVault().then(() => getAllTasks()),
+            loadScheduleCache()
+        ])
+            .then(async ([syncConfig, allTasks, existingScheduleCache]) => {
+                let scheduleCache = existingScheduleCache;
+                if (
+                    syncConfig &&
+                    !isScheduleCacheUsable(scheduleCache, Date.now(), {
+                        expectedUserId: syncConfig.userId
+                    })
+                ) {
+                    const syncResult = await syncScheduleFromBackend();
+                    if (syncResult?.status === "synced") {
+                        scheduleCache = await loadScheduleCache();
+                    }
+                }
+
                 const availableCount = allTasks.filter(
                     (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
                 ).length;
@@ -694,7 +934,9 @@ function handleDashboardBridgeMessage(message, sendResponse) {
                     connected: Boolean(syncConfig),
                     syncConfig,
                     availableCount,
-                    totalCached: allTasks.length
+                    totalCached: allTasks.length,
+                    scheduleSynced: Boolean(scheduleCache),
+                    cachedScheduleBlocks: scheduleCache?.blocks?.length || 0
                 });
             })
             .catch((error) => sendResponse({ ok: false, error: String(error) }));
@@ -712,6 +954,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (
         (message.type === "CONFIGURE_SYNC" ||
             message.type === "SYNC_TASKS_NOW" ||
+            message.type === "SYNC_SCHEDULE_NOW" ||
             message.type === "TASK_STATUS_UPDATED" ||
             message.type === "GET_EXTENSION_STATUS") &&
         isTrustedDashboardSender(sender)
@@ -736,6 +979,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
         case "FEED_EXITED":
             work = () => handleFeedExited(tabId);
+            break;
+        case "HARD_BLOCK_DISPLAYED":
+            work = () =>
+                recordHardBlockTelemetry({
+                    feedType: message.feedType,
+                    commitment: message.commitment || null,
+                    displayed: message.displayed !== false,
+                    now: Date.now()
+                });
             break;
         case "SUBMIT_TASK_ANSWER":
             work = () => handleSubmitTaskAnswer(message, tabId);
@@ -766,15 +1018,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     });
 });
 
-// Periodic asynchronous task pre-fetching via chrome.alarms (never blocks live interception).
+// Periodic asynchronous task & schedule pre-fetching via chrome.alarms (never blocks live interception).
 if (chrome.alarms) {
     chrome.runtime.onInstalled.addListener(() => {
         chrome.alarms.create(TASK_PREFETCH_ALARM, { periodInMinutes: 30 });
+        syncScheduleFromBackend().catch(() => {});
     });
+
+    if (chrome.runtime.onStartup) {
+        chrome.runtime.onStartup.addListener(() => {
+            syncScheduleFromBackend().catch(() => {});
+        });
+    }
 
     chrome.alarms.onAlarm.addListener((alarm) => {
         if (alarm?.name === TASK_PREFETCH_ALARM) {
-            prefetchTasksFromBackend().catch((error) => {
+            Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch((error) => {
                 console.warn("[Background][TaskVault] Periodic prefetch error:", error);
             });
         }

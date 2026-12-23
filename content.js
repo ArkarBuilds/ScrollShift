@@ -92,11 +92,232 @@ function isValidMicroTask(task) {
     );
 }
 
+function isHardBlockOverlayActive() {
+    const existingHost = document.getElementById(OVERLAY_HOST_ID);
+    return Boolean(existingHost && existingHost.dataset.overlayMode === "hard_block");
+}
+
+function showHardBlockOverlay(feedType, commitment = null) {
+    const existingHost = document.getElementById(OVERLAY_HOST_ID);
+    const commitmentKey = commitment?.eventId || commitment?.startTime || "active";
+
+    if (
+        existingHost &&
+        existingHost.dataset.overlayMode === "hard_block" &&
+        existingHost.dataset.feedType === feedType &&
+        existingHost.dataset.commitmentKey === commitmentKey
+    ) {
+        return;
+    }
+
+    if (existingHost) {
+        existingHost.remove();
+    }
+
+    // Pause any playing or auto-playing background media while hard-blocked.
+    pauseBackgroundMedia();
+
+    const host = document.createElement("div");
+    host.id = OVERLAY_HOST_ID;
+    host.dataset.feedType = feedType;
+    host.dataset.overlayMode = "hard_block";
+    host.dataset.commitmentKey = commitmentKey;
+
+    host.style.cssText = `
+        all: initial;
+        position: fixed;
+        inset: 0;
+        display: block;
+        z-index: 2147483647;
+    `;
+
+    const shadowRoot = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+
+    style.textContent = `
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
+
+        .backdrop {
+            position: fixed;
+            inset: 0;
+            display: grid;
+            place-items: center;
+            padding: 24px;
+            background: rgba(15, 23, 42, 0.84);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        }
+
+        .card {
+            width: min(460px, 100%);
+            padding: 32px;
+            border-radius: 16px;
+            background: #1c3b2a;
+            color: #f1faf3;
+            border: 1px solid rgba(179, 224, 194, 0.22);
+            box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+        }
+
+        .eyebrow {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 18px;
+            font-size: 12px;
+            font-weight: 500;
+            color: #b3e0c2;
+        }
+
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: rgba(241, 250, 243, 0.1);
+            border: 1px solid rgba(179, 224, 194, 0.25);
+            color: #f1faf3;
+            font-size: 11px;
+            font-weight: 600;
+        }
+
+        .dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 999px;
+            background: #4ade80;
+            display: inline-block;
+        }
+
+        .card h2 {
+            margin: 0 0 12px;
+            font-size: 22px;
+            font-weight: 600;
+            line-height: 1.3;
+            letter-spacing: -0.01em;
+            color: #ffffff;
+        }
+
+        .card p {
+            margin: 0;
+            font-size: 14px;
+            line-height: 1.6;
+            color: #d7f0df;
+        }
+
+        .time-box {
+            margin-top: 20px;
+            padding: 14px 16px;
+            border-radius: 10px;
+            background: rgba(18, 40, 28, 0.7);
+            border: 1px solid rgba(179, 224, 194, 0.2);
+        }
+
+        .time-label {
+            font-size: 11px;
+            font-weight: 500;
+            color: #b3e0c2;
+            margin-bottom: 4px;
+        }
+
+        .time-value {
+            font-size: 17px;
+            font-weight: 600;
+            color: #ffffff;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .footnote {
+            margin-top: 20px;
+            padding-top: 16px;
+            border-top: 1px solid rgba(179, 224, 194, 0.16);
+            font-size: 12px;
+            line-height: 1.5;
+            color: #b3e0c2;
+        }
+    `;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "backdrop";
+
+    const card = document.createElement("section");
+    card.className = "card";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-labelledby", "dsc-hard-block-title");
+
+    const eyebrow = document.createElement("div");
+    eyebrow.className = "eyebrow";
+
+    const pill = document.createElement("span");
+    pill.className = "status-pill";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.setAttribute("aria-hidden", "true");
+    pill.append(dot, document.createTextNode("Scheduled commitment"));
+
+    const brand = document.createElement("span");
+    brand.textContent = "ScrollShift";
+    eyebrow.append(pill, brand);
+
+    const title = document.createElement("h2");
+    title.id = "dsc-hard-block-title";
+    title.textContent = "This time is reserved for your commitment.";
+
+    const body = document.createElement("p");
+    body.textContent =
+        "Access to distracting feeds is paused during your scheduled commitment so you can stay focused.";
+
+    card.append(eyebrow, title, body);
+
+    if (commitment && typeof commitment.timeRangeLabel === "string" && commitment.timeRangeLabel.trim()) {
+        const timeBox = document.createElement("div");
+        timeBox.className = "time-box";
+
+        const timeLabel = document.createElement("div");
+        timeLabel.className = "time-label";
+        timeLabel.textContent = "Protected commitment window";
+
+        const timeValue = document.createElement("div");
+        timeValue.className = "time-value";
+        timeValue.textContent = commitment.timeRangeLabel;
+
+        timeBox.append(timeLabel, timeValue);
+        card.appendChild(timeBox);
+    }
+
+    const footnote = document.createElement("div");
+    footnote.className = "footnote";
+    footnote.textContent =
+        commitment?.endTimeLabel
+            ? `Access will reopen after ${commitment.endTimeLabel}, or you can close this tab and return to your commitment.`
+            : "Access will reopen once your scheduled commitment ends.";
+    card.appendChild(footnote);
+
+    backdrop.appendChild(card);
+    shadowRoot.append(style, backdrop);
+    document.documentElement.appendChild(host);
+
+    // Record display confirmation telemetry via the background service worker.
+    sendSessionMessage({
+        type: "HARD_BLOCK_DISPLAYED",
+        feedType,
+        commitment,
+        displayed: true
+    });
+}
+
 function showInterventionOverlay(feedType, microTask = null) {
     // Prevent duplicate overlays for the same feed
     const existingHost = document.getElementById(OVERLAY_HOST_ID);
 
-    if (existingHost && existingHost.dataset.feedType === feedType) {
+    if (
+        existingHost &&
+        existingHost.dataset.overlayMode === "micro_task" &&
+        existingHost.dataset.feedType === feedType
+    ) {
         return;
     }
 
@@ -112,6 +333,7 @@ function showInterventionOverlay(feedType, microTask = null) {
 
     host.id = OVERLAY_HOST_ID;
     host.dataset.feedType = feedType;
+    host.dataset.overlayMode = "micro_task";
 
     host.style.cssText = `
         all: initial;
@@ -624,9 +846,27 @@ function startFeedHeartbeat() {
         }
 
         sendSessionMessage({ type: "FEED_HEARTBEAT", feedType: registeredFeedType }, (response) => {
+            if (!response || !isRegisteredOnFeed) {
+                return;
+            }
+
+            // Commitment started while user was already browsing this targeted feed.
+            if (response.hardBlock === true) {
+                activeIntervention = null;
+                showHardBlockOverlay(registeredFeedType, response.commitment || null);
+                return;
+            }
+
+            // Commitment ended while user was on the hard-block screen: transition cleanly to normal rules.
+            if (response.hardBlock === false && isHardBlockOverlayActive()) {
+                removeInterventionOverlay();
+                announceFeedEntry(registeredFeedType);
+                return;
+            }
+
             // The service worker no longer knows this tab (e.g. pruned after the computer slept).
             // Re-announce it as an entry so the inactivity / max-duration rules are applied.
-            if (response && response.registered === false && isRegisteredOnFeed) {
+            if (response.registered === false) {
                 announceFeedEntry(registeredFeedType);
             }
         });
@@ -659,6 +899,17 @@ function applyInterventionDecision(feedType, decision) {
     // Ignore late answers if the user already left the feed or hid the tab.
     if (!isRegisteredOnFeed || detectTargetFeed(window.location.href) !== feedType) {
         return;
+    }
+
+    // Schedule-aware hard-block takes strict priority over normal micro-task interventions.
+    if (decision.hardBlock === true || decision.enforcementMode === "hard_block") {
+        activeIntervention = null;
+        showHardBlockOverlay(feedType, decision.commitment || null);
+        return;
+    }
+
+    if (isHardBlockOverlayActive()) {
+        removeInterventionOverlay();
     }
 
     if (!decision.showIntervention) {
@@ -743,16 +994,30 @@ window.addEventListener("pageshow", (event) => {
     }
 });
 
-// The intervention was completed or dismissed in another tab: close it here too.
+// Handle cross-tab intervention resolution and live schedule enforcement updates.
 chrome.runtime.onMessage.addListener((message) => {
+    if (!message || typeof message.type !== "string") {
+        return;
+    }
+
     if (
-        message &&
         message.type === "INTERVENTION_RESOLVED" &&
         activeIntervention &&
         activeIntervention.sessionId === message.sessionId
     ) {
         activeIntervention = null;
         removeInterventionOverlay();
+        return;
+    }
+
+    if (message.type === "SCHEDULE_ENFORCEMENT_UPDATED" && isRegisteredOnFeed && registeredFeedType) {
+        if (message.hardBlock === true) {
+            activeIntervention = null;
+            showHardBlockOverlay(registeredFeedType, message.commitment || null);
+        } else if (isHardBlockOverlayActive()) {
+            removeInterventionOverlay();
+            announceFeedEntry(registeredFeedType);
+        }
     }
 });
 

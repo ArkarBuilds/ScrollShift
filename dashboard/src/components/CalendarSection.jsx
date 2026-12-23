@@ -107,6 +107,18 @@ function getWindowActivitySummary(block, recentEvents) {
     return null;
 }
 
+function notifyExtensionScheduleUpdated() {
+    if (typeof window !== "undefined") {
+        window.postMessage(
+            {
+                source: "scrollshift-dashboard",
+                type: "EXTENSION_SCHEDULE_UPDATED"
+            },
+            window.location.origin
+        );
+    }
+}
+
 export function CalendarSection({ api, user, onScheduleSynced }) {
     const [googleStatus, setGoogleStatus] = useState({
         connected: false,
@@ -213,6 +225,7 @@ export function CalendarSection({ api, user, onScheduleSynced }) {
             setBlocks([]);
             setShowPreferences(false);
             setStatusMessage("Google Calendar disconnected and synced schedule cleared.");
+            notifyExtensionScheduleUpdated();
             if (onScheduleSynced) {
                 onScheduleSynced(null);
             }
@@ -292,6 +305,7 @@ export function CalendarSection({ api, user, onScheduleSynced }) {
             setStatusMessage(
                 `Calendar preferences saved and schedule updated (${summary.allocatedCount} commitments, ${summary.unallocatedCount} learning windows).`
             );
+            notifyExtensionScheduleUpdated();
             if (onScheduleSynced) {
                 onScheduleSynced(summary);
             }
@@ -330,6 +344,7 @@ export function CalendarSection({ api, user, onScheduleSynced }) {
             setStatusMessage(
                 `Schedule synced (${summary.allocatedCount} commitments, ${summary.unallocatedCount} learning windows).`
             );
+            notifyExtensionScheduleUpdated();
             if (onScheduleSynced) {
                 onScheduleSynced(summary);
             }
