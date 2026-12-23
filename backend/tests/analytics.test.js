@@ -1,0 +1,394 @@
+import crypto from "node:crypto";
+import request from "supertest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createApp } from "../src/app.js";
+import { createTestDatabase } from "./helpers/test-db.js";
+import { insertMicroTasks } from "../src/queries/task.queries.js";
+
+describe("Phase 4 Behavioural Analytics API", () => {
+    let db;
+    let app;
+    // Fixed reference time: 2026-12-23 12:00:00 in Asia/Kuala_Lumpur (04:00:00Z, Wednesday)
+    const fixedNowMs = Date.parse("2026-12-23T04:00:00.000Z");
+
+    beforeEach(async () => {
+        db = await createTestDatabase();
+        await db.migrate();
+
+        const mockGeminiService = {
+            isConfigured: () => false,
+            getModel: () => "gemini-3.5-flash-lite",
+            generateMicroTasks: async () => []
+        };
+
+        app = createApp({
+            db,
+            env: {
+                NODE_ENV: "test",
+                CORS_ORIGINS: ["http://localhost:5173"],
+                TOKEN_ENCRYPTION_KEY: crypto.randomBytes(32).toString("hex")
+            },
+            nowFn: () => fixedNowMs,
+            services: {
+                geminiService: mockGeminiService
+            }
+        });
+    });
+
+    afterEach(async () => {
+        await db.close();
+    });
+
+    async function onboardUser(email, timezone = "Asia/Kuala_Lumpur") {
+        const res = await request(app).post("/api/users/onboard").send({
+            email,
+            displayName: email.split("@")[0],
+            targetDomain: "JavaScript",
+            skillLevel: "intermediate",
+            learningObjective: "Master async JavaScript",
+            timezone
+        });
+        expect(res.status).toBe(201);
+        return res.body.user.userId;
+    }
+
+    it("returns genuine empty/zero analytics with complete 7-day baseline and canonical breakdowns for a new user", async () => {
+        const userId = await onboardUser("fresh@sunway.edu.my");
+
+        const res = await request(app)
+            .get("/api/telemetry/analytics")
+            .set("x-user-id", userId);
+
+        expect(res.status).toBe(200);
+        expect(res.body.hasData).toBe(false);
+        expect(res.body.range).toBe("7d");
+        expect(res.body.timezone).toBe("Asia/Kuala_Lumpur");
+        expect(res.body.focusStaminaIndex).toBeNull();
+        expect(res.body.taskCompletionRate).toBeNull();
+        expect(res.body.workspaceLaunchRate).toBeNull();
+
+        expect(res.body.overall).toEqual({
+            tasksCompleted: 0,
+            attemptedTasks: 0,
+            taskCompletionRate: null,
+            practiceTimeMin: 0,
+            workspaceLaunches: 0,
+            focusStaminaIndex: null,
+            interventions: 0,
+            interventionsCompleted: 0,
+            workspaceLaunchRate: null,
+            sessionCount: 0
+        });
+
+        expect(res.body.period).toMatchObject({
+            range: "7d",
+            granularity: "day",
+            startDate: "2026-12-17",
+            endDate: "2026-12-23",
+            tasksCompleted: 0,
+            practiceTimeMin: 0,
+            interventions: 0,
+            interventionsCompleted: 0,
+            sessionCount: 0,
+            workspaceLaunches: 0,
+            focusStaminaIndex: null,
+            workspaceLaunchRate: null,
+            hasPracticeTime: false
+        });
+
+        expect(res.body.activitySeries).toHaveLength(7);
+        expect(res.body.activitySeries[0].startDate).toBe("2026-12-17");
+        expect(res.body.activitySeries[6].startDate).toBe("2026-12-23");
+        expect(res.body.activitySeries.every((b) => b.tasksCompleted === 0 && b.practiceTimeMin === 0)).toBe(true);
+        expect(res.body.behaviouralTrend).toEqual([]);
+
+        expect(res.body.taskTypeBreakdown).toHaveLength(7);
+        expect(res.body.taskTypeBreakdown.every((row) => row.count === 0 && row.sharePct === 0)).toBe(true);
+
+        expect(res.body.weekdayBreakdown).toHaveLength(7);
+        expect(res.body.weekdayBreakdown.map((d) => d.shortLabel)).toEqual([
+            "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
+        ]);
+        expect(res.body.weekdayBreakdown.every((d) => d.count === 0)).toBe(true);
+    });
+
+    it("deduplicates repeated completion events, uses attempted tasks as completion-rate denominator, aggregates sessions, and respects user isolation", async () => {
+        const userA = await onboardUser("student-a@sunway.edu.my");
+        const userB = await onboardUser("student-b@sunway.edu.my");
+
+        // Insert 5 tasks for User A (only 3 will be attempted: 2 completed, 1 dismissed; 2 remain available)
+        const insertedA = await insertMicroTasks(db, userA, [
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "code_reading",
+                prompt_text: "Prompt 1",
+                expected_answer: "A",
+                est_duration_sec: 30
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "bug_fix",
+                prompt_text: "Prompt 2",
+                expected_answer: "B",
+                est_duration_sec: 45
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "multiple_choice",
+                prompt_text: "Prompt 3",
+                expected_answer: "C",
+                est_duration_sec: 15
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "concept_recall",
+                prompt_text: "Prompt 4 (unattempted available)",
+                expected_answer: "D",
+                est_duration_sec: 15
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "logic_exercise",
+                prompt_text: "Prompt 5 (unattempted available)",
+                expected_answer: "E",
+                est_duration_sec: 60
+            }
+        ]);
+
+        // Mark Task 1 & Task 2 completed, Task 3 dismissed
+        await db.query(
+            `UPDATE micro_tasks SET status = 'completed', updated_at = '2026-12-23T02:00:00Z' WHERE task_id = $1`,
+            [insertedA[0].task_id]
+        );
+        await db.query(
+            `UPDATE micro_tasks SET status = 'completed', updated_at = '2026-12-22T02:00:00Z' WHERE task_id = $1`,
+            [insertedA[1].task_id]
+        );
+        await db.query(
+            `UPDATE micro_tasks SET status = 'dismissed', updated_at = '2026-12-22T03:00:00Z' WHERE task_id = $1`,
+            [insertedA[2].task_id]
+        );
+
+        // Post DUPLICATE completed interception events for Task 1 + 1 dismissed event for Task 3
+        await request(app).post("/api/telemetry/events").set("x-user-id", userA).send({
+            taskId: insertedA[0].task_id,
+            targetUrl: "YOUTUBE_SHORTS",
+            triggerTimestamp: "2026-12-23T02:00:00.000Z",
+            interactionStatus: "completed",
+            responseLatencyMs: 2000
+        });
+        await request(app).post("/api/telemetry/events").set("x-user-id", userA).send({
+            taskId: insertedA[0].task_id,
+            targetUrl: "YOUTUBE_SHORTS",
+            triggerTimestamp: "2026-12-23T02:00:05.000Z",
+            interactionStatus: "completed",
+            responseLatencyMs: 2200
+        });
+        await request(app).post("/api/telemetry/events").set("x-user-id", userA).send({
+            taskId: insertedA[2].task_id,
+            targetUrl: "INSTAGRAM_REELS",
+            triggerTimestamp: "2026-12-22T03:00:00.000Z",
+            interactionStatus: "dismissed",
+            responseLatencyMs: 1200
+        });
+
+        // Two telemetry sessions on different days for User A
+        await request(app).post("/api/telemetry/sessions").set("x-user-id", userA).send({
+            startTimestamp: "2026-12-21T02:00:00.000Z",
+            endTimestamp: "2026-12-21T02:30:00.000Z",
+            t1DistractionMin: 20,
+            t2EducationalMin: 10,
+            t3WorkspaceMin: 0,
+            wlrFlag: false
+        });
+        await request(app).post("/api/telemetry/sessions").set("x-user-id", userA).send({
+            startTimestamp: "2026-12-23T02:00:00.000Z",
+            endTimestamp: "2026-12-23T02:30:00.000Z",
+            t1DistractionMin: 10,
+            t2EducationalMin: 10,
+            t3WorkspaceMin: 10,
+            wlrFlag: true
+        });
+
+        // Insert unrelated data for User B to confirm strict isolation
+        const insertedB = await insertMicroTasks(db, userB, [
+            {
+                target_domain: "Python Programming",
+                skill_tier: "Week_1",
+                task_type: "output_prediction",
+                prompt_text: "Bob task",
+                expected_answer: "42",
+                est_duration_sec: 30
+            }
+        ]);
+        await db.query(
+            `UPDATE micro_tasks SET status = 'completed', updated_at = '2026-12-23T01:00:00Z' WHERE task_id = $1`,
+            [insertedB[0].task_id]
+        );
+        await request(app).post("/api/telemetry/sessions").set("x-user-id", userB).send({
+            startTimestamp: "2026-12-23T01:00:00.000Z",
+            t1DistractionMin: 0,
+            t2EducationalMin: 0,
+            t3WorkspaceMin: 60,
+            wlrFlag: true
+        });
+
+        const resA = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "7d" })
+            .set("x-user-id", userA);
+
+        expect(resA.status).toBe(200);
+        expect(resA.body.hasData).toBe(true);
+
+        // 2 completed (Task 1 deduplicated + Task 2 from micro_tasks), 1 dismissed = 2/3 (66.7%), NOT 2/5
+        expect(resA.body.overall.tasksCompleted).toBe(2);
+        expect(resA.body.overall.attemptedTasks).toBe(3);
+        expect(resA.body.overall.taskCompletionRate).toBe(66.7);
+        expect(resA.body.taskCompletionRate).toBe(66.7);
+
+        // Practice time = actual recorded T2 + T3 only = (10 + 0) + (10 + 10) = 30 min (not estimated task seconds)
+        expect(resA.body.overall.practiceTimeMin).toBe(30);
+        expect(resA.body.overall.workspaceLaunches).toBe(1);
+        expect(resA.body.overall.sessionCount).toBe(2);
+        expect(resA.body.overall.workspaceLaunchRate).toBe(50);
+
+        // Overall FSI: T1=30, T2=20, T3=10 => ((1.0*20 + 2.5*10)/60)*100 = 75.0
+        expect(resA.body.overall.focusStaminaIndex).toBe(75);
+        expect(resA.body.focusStaminaIndex).toBe(75);
+
+        // Interventions: 3 raw events, 1 deduplicated completed intervention exercise
+        expect(resA.body.overall.interventions).toBe(3);
+        expect(resA.body.overall.interventionsCompleted).toBe(1);
+
+        // Behavioural trend has 2 valid session days (Dec 21 FSI=33.3 WLR=0, Dec 23 FSI=116.7 WLR=100)
+        expect(resA.body.behaviouralTrend).toHaveLength(2);
+        expect(resA.body.behaviouralTrend[0]).toMatchObject({
+            startDate: "2026-12-21",
+            focusStaminaIndex: 33.3,
+            workspaceLaunchRate: 0
+        });
+        expect(resA.body.behaviouralTrend[1]).toMatchObject({
+            startDate: "2026-12-23",
+            focusStaminaIndex: 116.7,
+            workspaceLaunchRate: 100
+        });
+
+        // Task type breakdown: only completed tasks (code_reading=1, bug_fix=1); dismissed multiple_choice=0; User B's output_prediction=0
+        const byType = Object.fromEntries(
+            resA.body.taskTypeBreakdown.map((item) => [item.taskType, item.count])
+        );
+        expect(byType.code_reading).toBe(1);
+        expect(byType.bug_fix).toBe(1);
+        expect(byType.multiple_choice).toBe(0);
+        expect(byType.output_prediction).toBe(0);
+    });
+
+    it("filters date ranges accurately (7d, 30d, all with weekly bucketing) and respects timezone boundaries", async () => {
+        const userId = await onboardUser("timezone-range@sunway.edu.my", "Asia/Kuala_Lumpur");
+
+        const tasks = await insertMicroTasks(db, userId, [
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "concept_recall",
+                prompt_text: "Recent boundary task",
+                expected_answer: "A",
+                est_duration_sec: 15
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "code_reading",
+                prompt_text: "15 days ago task",
+                expected_answer: "B",
+                est_duration_sec: 30
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "bug_fix",
+                prompt_text: "50 days ago task",
+                expected_answer: "C",
+                est_duration_sec: 60
+            }
+        ]);
+
+        // Task 0: 2026-12-22T17:30:00Z -> Dec 23 (Wed) 01:30 in Asia/Kuala_Lumpur, Dec 22 (Tue) in UTC
+        await db.query(
+            `UPDATE micro_tasks SET status = 'completed', updated_at = '2026-12-22T17:30:00Z' WHERE task_id = $1`,
+            [tasks[0].task_id]
+        );
+        // Task 1: 15 days ago (2026-12-08)
+        await db.query(
+            `UPDATE micro_tasks SET status = 'completed', updated_at = '2026-12-08T04:00:00Z' WHERE task_id = $1`,
+            [tasks[1].task_id]
+        );
+        // Task 2: 50 days ago (2026-11-03)
+        await db.query(
+            `UPDATE micro_tasks SET status = 'completed', updated_at = '2026-11-03T04:00:00Z' WHERE task_id = $1`,
+            [tasks[2].task_id]
+        );
+
+        // 7d in Asia/Kuala_Lumpur: only Task 0 falls in 7d, and lands on 2026-12-23 (Wed)
+        const res7dKualaLumpur = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "7d" })
+            .set("x-user-id", userId);
+        expect(res7dKualaLumpur.status).toBe(200);
+        expect(res7dKualaLumpur.body.period.tasksCompleted).toBe(1);
+        expect(res7dKualaLumpur.body.overall.tasksCompleted).toBe(3);
+        const dec23Kl = res7dKualaLumpur.body.activitySeries.find((b) => b.startDate === "2026-12-23");
+        const dec22Kl = res7dKualaLumpur.body.activitySeries.find((b) => b.startDate === "2026-12-22");
+        expect(dec23Kl.tasksCompleted).toBe(1);
+        expect(dec22Kl.tasksCompleted).toBe(0);
+
+        // Same query in UTC shifts Task 0 to 2026-12-22 (Tue)
+        const res7dUtc = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "7d", timezone: "UTC" })
+            .set("x-user-id", userId);
+        expect(res7dUtc.status).toBe(200);
+        const dec23Utc = res7dUtc.body.activitySeries.find((b) => b.startDate === "2026-12-23");
+        const dec22Utc = res7dUtc.body.activitySeries.find((b) => b.startDate === "2026-12-22");
+        expect(dec23Utc.tasksCompleted).toBe(0);
+        expect(dec22Utc.tasksCompleted).toBe(1);
+
+        // 30d includes Task 0 and Task 1 (2 completed), excludes 50-day-old Task 2
+        const res30d = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "30d" })
+            .set("x-user-id", userId);
+        expect(res30d.status).toBe(200);
+        expect(res30d.body.activitySeries).toHaveLength(30);
+        expect(res30d.body.period.granularity).toBe("day");
+        expect(res30d.body.period.tasksCompleted).toBe(2);
+
+        // All time spans 50 days (> 31 days) -> weekly granularity and includes all 3 tasks
+        const resAll = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "all" })
+            .set("x-user-id", userId);
+        expect(resAll.status).toBe(200);
+        expect(resAll.body.period.granularity).toBe("week");
+        expect(resAll.body.period.tasksCompleted).toBe(3);
+
+        // Validation errors for invalid range or invalid timezone
+        const badRange = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "999d" })
+            .set("x-user-id", userId);
+        expect(badRange.status).toBe(400);
+
+        const badTz = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "7d", timezone: "Mars/Olympus" })
+            .set("x-user-id", userId);
+        expect(badTz.status).toBe(400);
+    });
+});

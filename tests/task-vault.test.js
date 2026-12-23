@@ -851,3 +851,69 @@ test("background integration: WP2 backend sync caches Gemini tasks, prefers them
     assert.ok(fetchCalls.some((c) => c.url.endsWith(`/api/tasks/${geminiTaskId}/status`) && c.method === "PATCH"));
     assert.ok(fetchCalls.some((c) => c.url.endsWith("/api/telemetry/events") && c.body.interactionStatus === "completed"));
 });
+
+test("background integration: tasks completed on the dashboard are reconciled in IndexedDB and never re-presented", async () => {
+    const dashboardCompletedId = "33333333-3333-4333-8333-333333333333";
+    let syncPhase = 1;
+
+    const fakeFetch = async (url) => {
+        if (url === "http://localhost:4000/api/tasks/sync") {
+            return {
+                ok: true,
+                status: 200,
+                async json() {
+                    if (syncPhase === 1) {
+                        return {
+                            tasks: [
+                                {
+                                    task_id: dashboardCompletedId,
+                                    user_id: "22222222-2222-4222-8222-222222222222",
+                                    target_domain: "JavaScript",
+                                    skill_tier: "Week_1_Recall_beginner",
+                                    task_type: "concept_recall",
+                                    prompt: "Which keyword creates a block-scoped constant?",
+                                    expected_answer: "const",
+                                    estimated_duration_sec: 15
+                                }
+                            ],
+                            resolvedTasks: []
+                        };
+                    }
+                    // Phase 2: user completed the task on the dashboard
+                    return {
+                        tasks: [],
+                        resolvedTasks: [
+                            { task_id: dashboardCompletedId, status: "completed" }
+                        ]
+                    };
+                }
+            };
+        }
+        return { ok: true, status: 200, async json() { return { status: "ok" }; } };
+    };
+
+    const sw = createServiceWorkerHarness({
+        storageData: {
+            syncConfig: {
+                backendUrl: "http://localhost:4000",
+                userId: "22222222-2222-4222-8222-222222222222"
+            }
+        }
+    });
+    sw.context.fetch = fakeFetch;
+    await sw.fireInstalled();
+
+    // 1. Initial sync caches the backend task as available in IndexedDB.
+    await sw.prefetch();
+    assert.equal((await sw.context.getTask(dashboardCompletedId)).cache_status, "available");
+
+    // 2. Next sync receives resolvedTasks from backend -> marks it completed in IndexedDB.
+    syncPhase = 2;
+    const secondSync = await sw.prefetch();
+    assert.equal(secondSync.reconciled, 1);
+    assert.equal((await sw.context.getTask(dashboardCompletedId)).cache_status, "completed");
+
+    // 3. Feed entry must NOT present the already-completed dashboard task.
+    const d = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
+    assert.notEqual(d.task.task_id, dashboardCompletedId);
+});

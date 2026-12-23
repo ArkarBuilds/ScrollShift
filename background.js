@@ -201,14 +201,37 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
 
         const data = await response.json();
         const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+        const resolvedTasks = Array.isArray(data?.resolvedTasks) ? data.resolvedTasks : [];
+        const now = Date.now();
+
+        let reconciled = 0;
+        for (const item of resolvedTasks) {
+            if (
+                item?.task_id &&
+                (item.status === TASK_CACHE_STATUS.COMPLETED ||
+                    item.status === TASK_CACHE_STATUS.DISMISSED)
+            ) {
+                try {
+                    const updatedLocally = await markTaskStatus(item.task_id, item.status, now);
+                    if (updatedLocally) {
+                        reconciled += 1;
+                    }
+                } catch (error) {
+                    console.warn("[Background][TaskVault] Failed to reconcile resolved task:", error);
+                }
+            }
+        }
 
         if (tasks.length === 0) {
-            return { status: "synced", inserted: 0, updated: 0, skipped: 0 };
+            return { status: "synced", inserted: 0, updated: 0, skipped: 0, reconciled };
         }
 
         const summary = await upsertTasks(tasks, { source: TASK_SOURCE.BACKEND });
-        console.log("[Background][TaskVault] Prefetched tasks from backend:", summary);
-        return { status: "synced", ...summary };
+        console.log("[Background][TaskVault] Prefetched tasks from backend:", {
+            ...summary,
+            reconciled
+        });
+        return { status: "synced", ...summary, reconciled };
     } catch (error) {
         console.warn("[Background][TaskVault] Offline or unreachable backend during prefetch:", error);
         return { status: "offline", inserted: 0, updated: 0, skipped: 0 };
@@ -372,10 +395,109 @@ async function handleTaskOutcome(message, senderTabId) {
     return { accepted: result.accepted };
 }
 
+const ALLOWED_DASHBOARD_ORIGINS = new Set([
+    "http://localhost:5173",
+    "http://127.0.0.1:5173"
+]);
+
+function isTrustedDashboardSender(sender) {
+    const rawUrl = sender?.url || sender?.tab?.url || "";
+    try {
+        return ALLOWED_DASHBOARD_ORIGINS.has(new URL(rawUrl).origin);
+    } catch {
+        return false;
+    }
+}
+
+function handleDashboardBridgeMessage(message, sendResponse) {
+    if (message.type === "CONFIGURE_SYNC") {
+        saveSyncConfig({
+            backendUrl: message.backendUrl,
+            userId: message.userId
+        })
+            .then(async (config) => {
+                const syncResult = await prefetchTasksFromBackend();
+                const allTasks = await getAllTasks();
+                const availableCount = allTasks.filter(
+                    (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+                ).length;
+                sendResponse({ ok: true, connected: true, config, syncResult, availableCount });
+            })
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    if (message.type === "SYNC_TASKS_NOW") {
+        prefetchTasksFromBackend()
+            .then(async (syncResult) => {
+                const allTasks = await getAllTasks();
+                const availableCount = allTasks.filter(
+                    (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+                ).length;
+                sendResponse({ ok: true, connected: true, syncResult, availableCount });
+            })
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    if (message.type === "TASK_STATUS_UPDATED") {
+        const status =
+            message.status === TASK_CACHE_STATUS.COMPLETED ||
+            message.status === TASK_CACHE_STATUS.DISMISSED
+                ? message.status
+                : null;
+
+        if (!message.taskId || !status) {
+            sendResponse({ ok: false, error: "Invalid taskId or status" });
+            return false;
+        }
+
+        initTaskVault()
+            .then(() => markTaskStatus(message.taskId, status, Date.now()))
+            .then((updatedLocally) => sendResponse({ ok: true, updatedLocally }))
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    if (message.type === "GET_EXTENSION_STATUS") {
+        Promise.all([loadSyncConfig(), initTaskVault().then(() => getAllTasks())])
+            .then(([syncConfig, allTasks]) => {
+                const availableCount = allTasks.filter(
+                    (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+                ).length;
+                sendResponse({
+                    ok: true,
+                    connected: Boolean(syncConfig),
+                    syncConfig,
+                    availableCount,
+                    totalCached: allTasks.length
+                });
+            })
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    return false;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message.type !== "string") {
+        return false;
+    }
+
+    if (
+        (message.type === "CONFIGURE_SYNC" ||
+            message.type === "SYNC_TASKS_NOW" ||
+            message.type === "TASK_STATUS_UPDATED" ||
+            message.type === "GET_EXTENSION_STATUS") &&
+        isTrustedDashboardSender(sender)
+    ) {
+        return handleDashboardBridgeMessage(message, sendResponse);
+    }
+
     const tabId = sender.tab ? sender.tab.id : undefined;
 
-    if (!message || typeof message.type !== "string" || tabId === undefined) {
+    if (tabId === undefined) {
         return false;
     }
 
@@ -439,50 +561,6 @@ if (chrome.runtime.onMessageExternal) {
             return false;
         }
 
-        if (message.type === "CONFIGURE_SYNC") {
-            saveSyncConfig({
-                backendUrl: message.backendUrl,
-                userId: message.userId
-            })
-                .then(async (config) => {
-                    const syncResult = await prefetchTasksFromBackend();
-                    sendResponse({ ok: true, config, syncResult });
-                })
-                .catch((error) => sendResponse({ ok: false, error: String(error) }));
-            return true;
-        }
-
-        if (message.type === "SYNC_TASKS_NOW") {
-            prefetchTasksFromBackend()
-                .then(async (syncResult) => {
-                    const allTasks = await getAllTasks();
-                    const availableCount = allTasks.filter(
-                        (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
-                    ).length;
-                    sendResponse({ ok: true, syncResult, availableCount });
-                })
-                .catch((error) => sendResponse({ ok: false, error: String(error) }));
-            return true;
-        }
-
-        if (message.type === "GET_EXTENSION_STATUS") {
-            Promise.all([loadSyncConfig(), initTaskVault().then(() => getAllTasks())])
-                .then(([syncConfig, allTasks]) => {
-                    const availableCount = allTasks.filter(
-                        (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
-                    ).length;
-                    sendResponse({
-                        ok: true,
-                        connected: Boolean(syncConfig),
-                        syncConfig,
-                        availableCount,
-                        totalCached: allTasks.length
-                    });
-                })
-                .catch((error) => sendResponse({ ok: false, error: String(error) }));
-            return true;
-        }
-
-        return false;
+        return handleDashboardBridgeMessage(message, sendResponse);
     });
 }

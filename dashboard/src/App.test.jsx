@@ -1,14 +1,15 @@
 import React from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App.jsx";
+import { DEFAULT_TIMEZONE, detectBrowserTimeZone } from "./utils/timezone.js";
 
 function createMockApi(overrides = {}) {
     const baseUser = {
         userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
         email: "arkar@sunway.edu.my",
-        displayName: "Arkar",
+        displayName: "Arkar Kyaw",
         targetDomain: "JavaScript",
         skillLevel: "intermediate",
         learningObjective: "Master async patterns and closures",
@@ -20,12 +21,23 @@ function createMockApi(overrides = {}) {
         onboardingCompleted: true
     };
 
+    const futureStart = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    const futureEnd = new Date(Date.now() + 3.5 * 60 * 60 * 1000).toISOString();
+
     return {
         onboardUser: vi.fn(async (payload) => ({
             status: "created",
             user: { ...baseUser, ...payload, onboardingCompleted: true }
         })),
-        lookupUserByEmail: vi.fn(async () => ({ user: baseUser })),
+        lookupUserByEmail: vi.fn(async (email) => {
+            if (email?.toLowerCase() === baseUser.email.toLowerCase()) {
+                return { user: baseUser };
+            }
+            const err = new Error("No account found for that email address");
+            err.status = 404;
+            err.code = "USER_NOT_FOUND";
+            throw err;
+        }),
         getMyProfile: vi.fn(async () => ({ user: baseUser })),
         updateMyProfile: vi.fn(async (userId, payload) => ({
             status: "updated",
@@ -34,6 +46,7 @@ function createMockApi(overrides = {}) {
         getGoogleStatus: vi.fn(async () => ({
             userId: baseUser.userId,
             connected: true,
+            connectedAt: "2026-12-23T01:00:00.000Z", // Wednesday in Asia/Kuala_Lumpur
             tokenExpiry: "2026-12-23T10:00:00.000Z",
             scope: "https://www.googleapis.com/auth/calendar.readonly"
         })),
@@ -78,8 +91,8 @@ function createMockApi(overrides = {}) {
                 {
                     event_id: "b2",
                     slot_type: "Unallocated",
-                    start_time: "2026-12-23T03:15:00.000Z",
-                    end_time: "2026-12-23T04:00:00.000Z",
+                    start_time: futureStart,
+                    end_time: futureEnd,
                     buffer_applied: true
                 }
             ]
@@ -87,7 +100,7 @@ function createMockApi(overrides = {}) {
         getTaskStatus: vi.fn(async () => ({
             userId: baseUser.userId,
             geminiConfigured: true,
-            geminiModel: "gemini-2.5-flash",
+            geminiModel: "gemini-3.5-flash-lite",
             generationActive: true,
             shapingWeek: 2,
             shapingWeekLabel: "Increased Engagement",
@@ -107,22 +120,49 @@ function createMockApi(overrides = {}) {
                 }
             ]
         })),
+        getTaskHistory: vi.fn(async () => ({
+            userId: baseUser.userId,
+            count: 1,
+            tasks: [
+                {
+                    task_id: "t1",
+                    target_domain: "JavaScript",
+                    task_type: "code_reading",
+                    estimated_duration_sec: 30,
+                    status: "completed",
+                    prompt: "What does Promise.resolve(5) return?"
+                }
+            ]
+        })),
         generateTasks: vi.fn(async () => ({
             status: "generated",
             generatedCount: 2,
             availableCount: 5,
             maxAvailableBuffer: 12
         })),
+        updateTaskStatus: vi.fn(async (userId, taskId, status) => ({
+            status: "updated",
+            task: { task_id: taskId, status }
+        })),
+        recordTelemetryEvent: vi.fn(async () => ({ status: "recorded" })),
         getAnalytics: vi.fn(async () => ({
             userId: baseUser.userId,
             hasData: false,
             focusStaminaIndex: null,
             taskCompletionRate: null,
             workspaceLaunchRate: null,
+            averageResponseLatencyMs: null,
             interventions: { total: 0 },
-            tasks: { completed: 0, dismissed: 0 },
-            engagement: { sessionCount: 0, t1DistractionMin: 0, t2EducationalMin: 0, t3WorkspaceMin: 0, workspaceLaunchSessions: 0 },
-            dailyProgress: []
+            tasks: { available: 0, consumed: 0, completed: 0, dismissed: 0, total: 0 },
+            engagement: {
+                sessionCount: 0,
+                t1DistractionMin: 0,
+                t2EducationalMin: 0,
+                t3WorkspaceMin: 0,
+                workspaceLaunchSessions: 0
+            },
+            dailyProgress: [],
+            recentEvents: []
         })),
         ...overrides
     };
@@ -133,110 +173,175 @@ describe("ScrollShift React Dashboard", () => {
         localStorage.clear();
     });
 
-    it("completes new-user onboarding and opens the main dashboard", async () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it("completes the 3-step new-user onboarding flow, assigns Week 1 and detected timezone, and lands on Overview", async () => {
         const user = userEvent.setup();
         const api = createMockApi();
 
+        const origDateTimeFormat = Intl.DateTimeFormat;
+        vi.spyOn(Intl, "DateTimeFormat").mockImplementation((...args) => {
+            const instance = new origDateTimeFormat(...args);
+            if (args.length === 0) {
+                return {
+                    ...instance,
+                    resolvedOptions: () => ({ timeZone: "Asia/Singapore" })
+                };
+            }
+            return instance;
+        });
+
         render(<App api={api} />);
 
-        expect(await screen.findByText(/Set up your technical learning profile/i)).toBeInTheDocument();
+        expect(await screen.findByRole("heading", { name: /Create your account/i })).toBeInTheDocument();
+        expect(screen.getByText(/Step 1 of 3/i)).toBeInTheDocument();
 
+        // Step 1 validation: empty, invalid, and already-registered email
+        await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+        expect(screen.getByText(/Enter your email address to continue\./i)).toBeInTheDocument();
+
+        await user.type(screen.getByLabelText(/Email Address/i), "not-an-email");
+        await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+        expect(screen.getByText(/Enter a valid email address\./i)).toBeInTheDocument();
+
+        await user.clear(screen.getByLabelText(/Email Address/i));
+        await user.type(screen.getByLabelText(/Email Address/i), "arkar@sunway.edu.my");
+        await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+        expect(
+            await screen.findByText(/This email is already associated with an account\. Please log in instead\./i)
+        ).toBeInTheDocument();
+
+        await user.clear(screen.getByLabelText(/Email Address/i));
         await user.type(screen.getByLabelText(/Email Address/i), "new@sunway.edu.my");
         await user.type(screen.getByLabelText(/Display Name/i), "New Student");
-        await user.type(screen.getByLabelText(/Technical Learning Objective/i), "Learn React hooks and state");
-        await user.click(screen.getByRole("button", { name: /Complete Onboarding/i }));
+        await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+
+        // Step 2: Technical learning goals
+        expect(await screen.findByRole("heading", { name: /What are your technical goals\?/i })).toBeInTheDocument();
+        await user.selectOptions(screen.getByLabelText(/Target Programming Domain/i), "Python Programming");
+        await user.click(screen.getByLabelText(/Intermediate/i));
+        await user.type(
+            screen.getByLabelText(/Technical Learning Objective/i),
+            "Learn async Python and clean API design"
+        );
+        await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+
+        // Step 3: Preferred micro-task types + Back/Continue preservation
+        expect(
+            await screen.findByRole("heading", {
+                name: /What type of micro-tasks would you like us to show for your technical goals\?/i
+            })
+        ).toBeInTheDocument();
+        await user.click(screen.getByLabelText(/Concept & Syntax Recall/i));
+        await user.click(screen.getByLabelText(/Code Reading/i));
+        await user.click(screen.getByRole("button", { name: /Complete Setup/i }));
+        expect(screen.getByText(/Select at least one micro-task type to continue\./i)).toBeInTheDocument();
+
+        await user.click(screen.getByLabelText(/Output Prediction/i));
+        await user.click(screen.getByLabelText(/Bug Fixing/i));
+
+        await user.click(screen.getByRole("button", { name: /^Back$/i }));
+        expect(screen.getByLabelText(/Target Programming Domain/i)).toHaveValue("Python Programming");
+        await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+
+        await user.click(screen.getByRole("button", { name: /Complete Setup/i }));
 
         await waitFor(() => expect(api.onboardUser).toHaveBeenCalledTimes(1));
-        expect(await screen.findByText(/Welcome, New Student/i)).toBeInTheDocument();
+        const submittedPayload = api.onboardUser.mock.calls[0][0];
+        expect(submittedPayload).toEqual({
+            email: "new@sunway.edu.my",
+            displayName: "New Student",
+            targetDomain: "Python Programming",
+            skillLevel: "intermediate",
+            learningObjective: "Learn async Python and clean API design",
+            preferredTaskTypes: ["output_prediction", "bug_fix"],
+            currentShapingWeek: 1,
+            timezone: "Asia/Singapore"
+        });
+        expect(submittedPayload).not.toHaveProperty("preferredTaskDurationSec");
+        expect(submittedPayload).not.toHaveProperty("wakeUpTime");
+
+        // Lands directly on redesigned Overview page with new navigation
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+        expect(screen.queryByText(/Welcome, New Student/i)).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /Switch Account/i })).not.toBeInTheDocument();
         expect(localStorage.getItem("scrollshift_user_id")).toBeTruthy();
     });
 
-    it("loads returning user, manages user-controlled calendar selection, refreshes newly created calendars, and syncs schedule", async () => {
+    it("supports returning-user login via the Log in link and lands on Overview", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
         const api = createMockApi();
+        api.lookupUserByEmail.mockRejectedValueOnce(new Error("No account found for that email address"));
 
         render(<App api={api} />);
 
-        // Returning user skips onboarding
-        expect(await screen.findByText(/Welcome, Arkar/i)).toBeInTheDocument();
+        await user.click(await screen.findByRole("button", { name: /^Log in$/i }));
+        expect(screen.getByRole("heading", { name: /Welcome back!/i })).toBeInTheDocument();
 
-        // Only Primary is checked initially; Classes and Holidays in Malaysia are unchecked
-        const primaryCheckbox = screen.getByLabelText(/Arkar Kyaw/i);
-        const classesCheckbox = screen.getByLabelText(/Classes/i);
-        const holidaysCheckbox = screen.getByLabelText(/Holidays in Malaysia/i);
-        expect(primaryCheckbox).toBeChecked();
-        expect(classesCheckbox).not.toBeChecked();
-        expect(holidaysCheckbox).not.toBeChecked();
+        await user.click(screen.getByRole("button", { name: /^Log in$/i }));
+        expect(screen.getByText(/Enter the email address for your profile\./i)).toBeInTheDocument();
 
-        // User opts into Classes while leaving Holidays excluded, then saves & syncs
-        await user.click(classesCheckbox);
-        await user.click(screen.getByRole("button", { name: /Save Selection/i }));
-        await waitFor(() =>
-            expect(api.saveCalendarSelection).toHaveBeenCalledWith(
-                "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
-                ["arkar@gmail.com", "classes@group.calendar.google.com"]
-            )
-        );
+        await user.type(screen.getByLabelText(/Email Address/i), "missing@sunway.edu.my");
+        await user.click(screen.getByRole("button", { name: /^Log in$/i }));
+        expect(await screen.findByText(/No account found for that email address/i)).toBeInTheDocument();
 
-        await user.click(screen.getByRole("button", { name: /Sync 7-Day Schedule/i }));
-        await waitFor(() => expect(api.syncSchedule).toHaveBeenCalledTimes(1));
-        expect(await screen.findByText(/Synced 2 allocated block\(s\) and 4 learning window\(s\)/i)).toBeInTheDocument();
+        await user.clear(screen.getByLabelText(/Email Address/i));
+        await user.type(screen.getByLabelText(/Email Address/i), "arkar@sunway.edu.my");
+        await user.click(screen.getByRole("button", { name: /^Log in$/i }));
 
-        // Newly created calendar appears unselected after clicking Refresh Calendars
-        api.listCalendars.mockResolvedValueOnce({
-            userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
-            hasCustomSelection: true,
-            selectedCalendarIds: ["arkar@gmail.com", "classes@group.calendar.google.com"],
-            count: 4,
-            calendars: [
-                { id: "arkar@gmail.com", summary: "Arkar Kyaw", primary: true, selected: true, accessRole: "owner" },
-                { id: "classes@group.calendar.google.com", summary: "Classes", primary: false, selected: true, accessRole: "owner" },
-                { id: "holidays@group.v.calendar.google.com", summary: "Holidays in Malaysia", primary: false, selected: false, accessRole: "reader" },
-                { id: "gym@group.calendar.google.com", summary: "Gym", primary: false, selected: false, accessRole: "owner" }
-            ]
+        await waitFor(() => expect(api.lookupUserByEmail).toHaveBeenCalledWith("arkar@sunway.edu.my"));
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+    });
+
+    it("falls back to Asia/Kuala_Lumpur when browser timezone detection fails", () => {
+        vi.spyOn(Intl, "DateTimeFormat").mockImplementation(() => {
+            throw new Error("Intl unavailable");
         });
 
-        await user.click(screen.getByRole("button", { name: /Refresh Calendars/i }));
-        const gymCheckbox = await screen.findByLabelText(/Gym/i);
-        expect(gymCheckbox).not.toBeChecked();
-
-        // Disconnect Google Calendar
-        await user.click(screen.getByRole("button", { name: /Disconnect/i }));
-        await waitFor(() => expect(api.disconnectGoogle).toHaveBeenCalledTimes(1));
-        expect(await screen.findByText(/Not Connected/i)).toBeInTheDocument();
+        expect(detectBrowserTimeZone()).toBe(DEFAULT_TIMEZONE);
+        expect(detectBrowserTimeZone()).toBe("Asia/Kuala_Lumpur");
     });
 
-    it("updates learning goals, triggers micro-task generation, and renders empty + populated analytics states", async () => {
+    it("renders Overview with genuine zero-data and missing-data states and directs disconnected users to Schedule", async () => {
         const user = userEvent.setup();
         localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
-        const api = createMockApi();
+        const api = createMockApi({
+            getGoogleStatus: vi.fn(async () => ({ connected: false })),
+            getSchedule: vi.fn(async () => ({ blocks: [] }))
+        });
 
         render(<App api={api} />);
-        expect(await screen.findByText(/Welcome, Arkar/i)).toBeInTheDocument();
 
-        // Tasks tab
-        await user.click(screen.getByRole("button", { name: /Micro-Tasks & Extension/i }));
-        expect(await screen.findByText(/What does Promise.resolve\(5\) return\?/i)).toBeInTheDocument();
-        await user.click(screen.getByRole("button", { name: /Generate Micro-Tasks/i }));
-        await waitFor(() => expect(api.generateTasks).toHaveBeenCalledTimes(1));
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
 
-        // Learning Goals tab
-        await user.click(screen.getByRole("button", { name: /Learning Goals/i }));
-        const domainInput = screen.getByLabelText(/Programming Domain/i);
-        await user.clear(domainInput);
-        await user.type(domainInput, "Python Programming");
-        await user.click(screen.getByRole("button", { name: /Save Learning Goals/i }));
-        await waitFor(() => expect(api.updateMyProfile).toHaveBeenCalledTimes(1));
-        expect(await screen.findByText(/Learning goals saved to PostgreSQL/i)).toBeInTheDocument();
+        // New primary navigation destinations only
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        expect(within(desktopNav).getByRole("button", { name: "Overview" })).toHaveAttribute("aria-current", "page");
+        expect(within(desktopNav).getByRole("button", { name: "Schedule" })).toBeInTheDocument();
+        expect(within(desktopNav).getByRole("button", { name: "Practice" })).toBeInTheDocument();
+        expect(within(desktopNav).getByRole("button", { name: "Progress" })).toBeInTheDocument();
+        expect(within(desktopNav).queryByRole("button", { name: /Learning Goals/i })).not.toBeInTheDocument();
 
-        // Analytics tab — empty state
-        await user.click(screen.getByRole("button", { name: /Analytics/i }));
-        expect(await screen.findByText(/Not enough usage data yet/i)).toBeInTheDocument();
+        // Genuine zero counts, 0 min practice time, and "—" for uncalculable FSI
+        expect(screen.getByText("0 min")).toBeInTheDocument();
+        expect(screen.getByText("—")).toBeInTheDocument();
+        expect(screen.getByText(/No completed exercises recorded this week yet/i)).toBeInTheDocument();
+        expect(screen.getByText(/Your practice activity will appear here as you use ScrollShift/i)).toBeInTheDocument();
+        expect(screen.queryByText(/Asia\/Kuala_Lumpur/i)).not.toBeInTheDocument();
+
+        // Weekly chart shows Mon -> Sun before connecting Google Calendar
+        const chart = screen.getByRole("img", { name: /Weekly activity bar chart/i });
+        const dayLabels = Array.from(chart.querySelectorAll("span.text-xs")).map((el) => el.textContent);
+        expect(dayLabels).toEqual(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+
+        // Directs disconnected user to Schedule page
+        await user.click(screen.getByRole("button", { name: /Go to Schedule/i }));
+        expect(await screen.findByRole("heading", { name: /Google Calendar/i })).toBeInTheDocument();
     });
 
-    it("renders populated behavioural analytics (FSI, TCR, WLR) accurately", async () => {
-        const user = userEvent.setup();
+    it("renders populated Overview metrics, weekly chart, upcoming learning window, and recent practice activity", async () => {
         localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
         const api = createMockApi({
             getAnalytics: vi.fn(async () => ({
@@ -247,25 +352,638 @@ describe("ScrollShift React Dashboard", () => {
                 workspaceLaunchRate: 50,
                 averageResponseLatencyMs: 2400,
                 interventions: { total: 5, completed: 4, dismissed: 1 },
-                tasks: { completed: 4, dismissed: 1 },
+                tasks: { available: 2, consumed: 0, completed: 4, dismissed: 1, total: 7 },
                 engagement: {
                     sessionCount: 2,
                     t1DistractionMin: 10,
-                    t2EducationalMin: 10,
-                    t3WorkspaceMin: 10,
+                    t2EducationalMin: 12,
+                    t3WorkspaceMin: 18,
                     workspaceLaunchSessions: 1
                 },
-                dailyProgress: [{ day: "2026-12-22", total: 5, completed: 4, dismissed: 1 }]
+                dailyProgress: [{ day: "2026-12-23", total: 5, completed: 4, dismissed: 1 }],
+                recentEvents: [
+                    {
+                        event_id: "ev-1",
+                        task_id: "t1",
+                        target_url: "YOUTUBE_SHORTS",
+                        trigger_timestamp: "2026-12-22T14:30:00.000Z",
+                        interaction_status: "completed",
+                        response_latency_ms: 2100
+                    },
+                    {
+                        event_id: "ev-2",
+                        task_id: null,
+                        target_url: "INSTAGRAM_REELS",
+                        trigger_timestamp: "2026-12-22T13:15:00.000Z",
+                        interaction_status: "dismissed",
+                        response_latency_ms: 900
+                    }
+                ]
             }))
         });
 
         render(<App api={api} />);
-        expect(await screen.findByText(/Welcome, Arkar/i)).toBeInTheDocument();
 
-        await user.click(screen.getByRole("button", { name: /Analytics/i }));
-        expect(await screen.findByText("116.7")).toBeInTheDocument();
-        expect(screen.getByText("80%")).toBeInTheDocument();
-        expect(screen.getByText("50%")).toBeInTheDocument();
-        expect(screen.getByText("4/5 completed")).toBeInTheDocument();
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+        expect(screen.getByText("30 min")).toBeInTheDocument();
+        expect(screen.getByText("116.7")).toBeInTheDocument();
+        expect(screen.getByText("4 completed")).toBeInTheDocument();
+        // Connected on Wednesday (2026-12-23) -> Weekly chart runs Wed -> Tue
+        const chart = screen.getByRole("img", { name: /Weekly activity bar chart/i });
+        const dayLabels = Array.from(chart.querySelectorAll("span.text-xs")).map((el) => el.textContent);
+        expect(dayLabels).toEqual(["Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Tue"]);
+        expect(screen.getByText(/Completed a code-reading exercise in JavaScript/i)).toBeInTheDocument();
+        expect(screen.getByText(/Dismissed an exercise/i)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /View full schedule/i })).toBeInTheDocument();
+    });
+
+    it("opens Profile from the avatar menu, edits learning goals without exposing shaping-week controls, and logs out cleanly", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        const api = createMockApi();
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        // Open top-right circular avatar dropdown
+        const avatarBtn = screen.getByRole("button", { name: /Open profile menu/i });
+        expect(avatarBtn).toHaveTextContent("AK");
+        await user.click(avatarBtn);
+
+        const menu = screen.getByRole("menu", { name: /Profile options/i });
+        expect(within(menu).getByRole("menuitem", { name: "Profile" })).toBeInTheDocument();
+        expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeInTheDocument();
+        expect(within(menu).queryByRole("menuitem", { name: /Account settings/i })).not.toBeInTheDocument();
+
+        // Navigate to Profile page
+        await user.click(within(menu).getByRole("menuitem", { name: "Profile" }));
+        expect(await screen.findByRole("heading", { name: /^Profile$/i })).toBeInTheDocument();
+        expect(screen.getByLabelText(/Email address/i)).toHaveValue("arkar@sunway.edu.my");
+        expect(screen.getByText(/Week 2 of 4 · Engagement/i)).toBeInTheDocument();
+
+        // System-managed progression: no shaping week select & no raw timezone exposure
+        expect(screen.queryByLabelText(/Shaping Week/i)).not.toBeInTheDocument();
+        expect(screen.queryByText(/Asia\/Kuala_Lumpur/i)).not.toBeInTheDocument();
+
+        // Edit learning goals and save
+        await user.selectOptions(screen.getByLabelText(/Target programming domain/i), "Python Programming");
+        await user.click(screen.getByRole("button", { name: /Save changes/i }));
+        await waitFor(() => expect(api.updateMyProfile).toHaveBeenCalledTimes(1));
+        const updatePayload = api.updateMyProfile.mock.calls[0][1];
+        expect(updatePayload.targetDomain).toBe("Python Programming");
+        expect(updatePayload).not.toHaveProperty("currentShapingWeek");
+        expect(await screen.findByText(/Profile and learning preferences saved\./i)).toBeInTheDocument();
+
+        // Log out clears session storage and returns to signup/onboarding
+        await user.click(screen.getByRole("button", { name: /Open profile menu/i }));
+        await user.click(screen.getByRole("menuitem", { name: "Log out" }));
+        expect(localStorage.getItem("scrollshift_user_id")).toBeNull();
+        expect(await screen.findByRole("heading", { name: /Create your account/i })).toBeInTheDocument();
+    });
+
+    it("keeps Schedule, Practice, and Progress pages accessible and functional via the new navigation", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        const api = createMockApi();
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+
+        // Schedule (existing CalendarSection)
+        await user.click(within(desktopNav).getByRole("button", { name: "Schedule" }));
+        expect(await screen.findByRole("heading", { name: /Google Calendar/i })).toBeInTheDocument();
+
+        const primaryCheckbox = screen.getByLabelText(/Arkar Kyaw/i);
+        const classesCheckbox = screen.getByLabelText(/Classes/i);
+        expect(primaryCheckbox).toBeChecked();
+        expect(classesCheckbox).not.toBeChecked();
+
+        await user.click(classesCheckbox);
+        await user.click(screen.getByRole("button", { name: /Save Selection/i }));
+        await waitFor(() =>
+            expect(api.saveCalendarSelection).toHaveBeenCalledWith(
+                "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                ["arkar@gmail.com", "classes@group.calendar.google.com"]
+            )
+        );
+        // Save Selection automatically re-syncs the 7-day availability matrix
+        await waitFor(() => expect(api.syncSchedule).toHaveBeenCalledTimes(1));
+
+        await user.click(screen.getByRole("button", { name: /Sync 7-Day Schedule/i }));
+        await waitFor(() => expect(api.syncSchedule).toHaveBeenCalledTimes(2));
+
+        // Disconnecting Google Calendar clears the 7-day availability matrix immediately
+        await user.click(screen.getByRole("button", { name: /^Disconnect$/i }));
+        await waitFor(() => expect(api.disconnectGoogle).toHaveBeenCalledTimes(1));
+        expect(await screen.findByText(/No schedule blocks synchronized yet\./i)).toBeInTheDocument();
+
+        // Practice (redesigned Practice page with automatic task preparation)
+        await user.click(within(desktopNav).getByRole("button", { name: "Practice" }));
+        expect(await screen.findByRole("heading", { name: /^Your practice$/i })).toBeInTheDocument();
+        await waitFor(() => expect(api.generateTasks).toHaveBeenCalledTimes(1));
+        expect(screen.queryByText(/gemini/i)).not.toBeInTheDocument();
+
+        // Progress (redesigned AnalyticsPanel)
+        await user.click(within(desktopNav).getByRole("button", { name: "Progress" }));
+        expect(await screen.findByRole("heading", { name: /^Your progress$/i })).toBeInTheDocument();
+        expect(screen.getByText(/Your progress will take shape as you practise\./i)).toBeInTheDocument();
+    });
+
+    it("renders the redesigned Schedule planner, skips past learning windows for next opportunity, annotates real telemetry, and hides raw timezone strings", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+
+        const pastStart = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
+        const pastEnd = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+        const pastEventTs = new Date(Date.now() - 3.5 * 60 * 60 * 1000).toISOString();
+        const futureStart = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
+        const futureEnd = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
+
+        const api = createMockApi({
+            listCalendars: vi.fn(async () => ({
+                userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                hasCustomSelection: true,
+                selectedCalendarIds: ["arkar@gmail.com"],
+                count: 2,
+                calendars: [
+                    { id: "arkar@gmail.com", summary: "Arkar Kyaw", primary: true, selected: true, accessRole: "owner", timeZone: "Asia/Kuala_Lumpur" },
+                    { id: "classes@group.calendar.google.com", summary: "Classes", primary: false, selected: false, accessRole: "owner", timeZone: "Asia/Kuala_Lumpur" }
+                ]
+            })),
+            getSchedule: vi.fn(async () => ({
+                userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                count: 3,
+                blocks: [
+                    {
+                        event_id: "past-learning",
+                        slot_type: "Unallocated",
+                        start_time: pastStart,
+                        end_time: pastEnd,
+                        buffer_applied: true
+                    },
+                    {
+                        event_id: "busy-1",
+                        slot_type: "Allocated",
+                        start_time: pastEnd,
+                        end_time: futureStart,
+                        buffer_applied: true
+                    },
+                    {
+                        event_id: "future-learning",
+                        slot_type: "Unallocated",
+                        start_time: futureStart,
+                        end_time: futureEnd,
+                        buffer_applied: true
+                    }
+                ]
+            })),
+            getAnalytics: vi.fn(async () => ({
+                userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                hasData: true,
+                focusStaminaIndex: null,
+                taskCompletionRate: 100,
+                workspaceLaunchRate: null,
+                interventions: { total: 1, completed: 1 },
+                tasks: { completed: 1, dismissed: 0 },
+                engagement: { sessionCount: 0, t1DistractionMin: 0, t2EducationalMin: 0, t3WorkspaceMin: 0, workspaceLaunchSessions: 0 },
+                dailyProgress: [],
+                recentEvents: [
+                    {
+                        event_id: "ev-past",
+                        task_id: "t1",
+                        target_url: "YOUTUBE_SHORTS",
+                        trigger_timestamp: pastEventTs,
+                        interaction_status: "completed",
+                        response_latency_ms: 1800
+                    }
+                ]
+            }))
+        });
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        await user.click(within(desktopNav).getByRole("button", { name: "Schedule" }));
+
+        expect(await screen.findByRole("heading", { name: /^Your schedule$/i })).toBeInTheDocument();
+        expect(screen.getByText(/Scheduled commitments/i)).toBeInTheDocument();
+        expect(screen.getByText(/Available learning windows/i)).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: /Weekly planner/i })).toBeInTheDocument();
+        expect(screen.getByText(/1 micro-task completed/i)).toBeInTheDocument();
+        expect(screen.getByText(/An opportunity to make progress on your technical goals\./i)).toBeInTheDocument();
+
+        // No raw IANA timezone identifiers exposed on the Schedule page
+        expect(screen.queryByText(/Asia\/Kuala_Lumpur/i)).not.toBeInTheDocument();
+
+        // Preferences panel is collapsed by default when custom selection & blocks already exist
+        expect(screen.queryByLabelText(/Classes/i)).not.toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: /Manage calendars/i }));
+        expect(screen.getByLabelText(/Classes/i)).toBeInTheDocument();
+    });
+
+    it("renders all 7 exercise types, supports completing an exercise with reflection, and connects the browser extension automatically without raw IDs", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+
+        const allSevenTasks = [
+            {
+                task_id: "t-mc",
+                target_domain: "JavaScript",
+                task_type: "multiple_choice",
+                estimated_duration_sec: 15,
+                status: "available",
+                prompt: "Which method creates a new array by transforming every element?",
+                options: ["forEach", "map", "filter", "reduce"],
+                expected_answer: "map",
+                explanation: "Array.prototype.map transforms each item into a new array.",
+                reflection_prompt: "Where could you replace a manual loop with map today?"
+            },
+            {
+                task_id: "t-recall",
+                target_domain: "JavaScript",
+                task_type: "concept_recall",
+                estimated_duration_sec: 15,
+                status: "available",
+                prompt: "What keyword declares a block-scoped read-only binding?",
+                expected_answer: "const"
+            },
+            {
+                task_id: "t-read",
+                target_domain: "JavaScript",
+                task_type: "code_reading",
+                estimated_duration_sec: 30,
+                status: "available",
+                prompt: "What value is stored in total?",
+                code_snippet: "const total = [1, 2, 3].reduce((a, b) => a + b, 0);",
+                expected_answer: "6"
+            },
+            {
+                task_id: "t-out",
+                target_domain: "JavaScript",
+                task_type: "output_prediction",
+                estimated_duration_sec: 30,
+                status: "available",
+                prompt: "Predict the console output.",
+                code_snippet: "console.log(typeof null);",
+                expected_answer: "object"
+            },
+            {
+                task_id: "t-fill",
+                target_domain: "JavaScript",
+                task_type: "fill_in_blank",
+                estimated_duration_sec: 45,
+                status: "available",
+                prompt: "Fill in the missing keyword.",
+                code_snippet: "____ function load() { return await fetch('/api'); }",
+                expected_answer: "async"
+            },
+            {
+                task_id: "t-bug",
+                target_domain: "JavaScript",
+                task_type: "bug_fix",
+                estimated_duration_sec: 60,
+                status: "available",
+                prompt: "Fix the off-by-one loop condition.",
+                code_snippet: "for (let i = 0; i <= arr.length; i++) {}",
+                expected_answer: "i < arr.length"
+            },
+            {
+                task_id: "t-logic",
+                target_domain: "JavaScript",
+                task_type: "logic_exercise",
+                estimated_duration_sec: 45,
+                status: "completed",
+                prompt: "What is the time complexity of binary search?",
+                expected_answer: "O(log n)",
+                explanation: "Each step halves the search space.",
+                reflection_prompt: "Check if your data is sorted before applying binary search."
+            }
+        ];
+
+        // Simulate installed-but-not-connected Chrome extension bridge via MessageEvent
+        const bridgeHandler = (event) => {
+            const msg = event.data;
+            if (!msg || msg.source !== "scrollshift-dashboard") return;
+            if (msg.type === "EXTENSION_PING") {
+                window.dispatchEvent(
+                    new MessageEvent("message", {
+                        origin: window.location.origin,
+                        source: window,
+                        data: {
+                            source: "scrollshift-extension",
+                            type: "EXTENSION_RESPONSE",
+                            requestId: msg.requestId,
+                            ok: true,
+                            connected: false,
+                            syncConfig: null
+                        }
+                    })
+                );
+            } else if (msg.type === "EXTENSION_CONNECT") {
+                window.dispatchEvent(
+                    new MessageEvent("message", {
+                        origin: window.location.origin,
+                        source: window,
+                        data: {
+                            source: "scrollshift-extension",
+                            type: "EXTENSION_RESPONSE",
+                            requestId: msg.requestId,
+                            ok: true,
+                            connected: true,
+                            syncResult: { inserted: 6, updated: 0 }
+                        }
+                    })
+                );
+            }
+        };
+        window.addEventListener("message", bridgeHandler);
+
+        try {
+            const api = createMockApi({
+                getTaskStatus: vi.fn(async () => ({
+                    userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                    geminiConfigured: true,
+                    geminiModel: "gemini-3.5-flash-lite",
+                    generationActive: true,
+                    shapingWeek: 2,
+                    shapingWeekLabel: "Increased Engagement",
+                    counts: { available: 6, consumed: 0, completed: 1, dismissed: 0, total: 7 },
+                    maxAvailableBuffer: 12,
+                    upcomingLearningWindows: 4,
+                    lastGenerationAt: "2026-12-22T12:00:00.000Z",
+                    lastGenerationError: null,
+                    recentTasks: allSevenTasks
+                })),
+                getTaskHistory: vi.fn(async () => ({
+                    userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                    count: allSevenTasks.length,
+                    tasks: allSevenTasks
+                }))
+            });
+
+            render(<App api={api} />);
+            expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+            const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+            await user.click(within(desktopNav).getByRole("button", { name: "Practice" }));
+
+            expect(await screen.findByRole("heading", { name: /^Your practice$/i })).toBeInTheDocument();
+            // Inventory already meets target (6 >= 4) -> no unnecessary duplicate generation
+            expect(api.generateTasks).not.toHaveBeenCalled();
+
+            // Verify all available task types render cleanly without exposing answers upfront
+            expect(screen.getByText(/Multiple-Choice Quiz/i)).toBeInTheDocument();
+            expect(screen.getByText(/Concept & Syntax Recall/i)).toBeInTheDocument();
+            expect(screen.getByText(/Code Reading/i)).toBeInTheDocument();
+            expect(screen.getByText(/Output Prediction/i)).toBeInTheDocument();
+            expect(screen.getByText(/Fill-in-the-Blank/i)).toBeInTheDocument();
+            expect(screen.getByText(/Bug Fixing/i)).toBeInTheDocument();
+            expect(screen.queryByText(/Array\.prototype\.map transforms each item/i)).not.toBeInTheDocument();
+
+            // Practise now attempts and submits answer, updating central backend & syncing extension
+            const postMessageSpy = vi.spyOn(window, "postMessage");
+            const practiseButtons = screen.getAllByRole("button", { name: /^Practise now$/i });
+            await user.click(practiseButtons[0]);
+            await user.click(screen.getByLabelText("map"));
+            await user.click(screen.getByRole("button", { name: /Submit answer/i }));
+            await waitFor(() =>
+                expect(api.updateTaskStatus).toHaveBeenCalledWith(
+                    "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                    "t-mc",
+                    "completed"
+                )
+            );
+            expect(postMessageSpy).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    source: "scrollshift-dashboard",
+                    type: "EXTENSION_TASK_STATUS_UPDATED",
+                    taskId: "t-mc",
+                    status: "completed"
+                }),
+                window.location.origin
+            );
+            expect(screen.getByText(/Array\.prototype\.map transforms each item/i)).toBeInTheDocument();
+            expect(screen.getByText(/Where could you replace a manual loop with map today\?/i)).toBeInTheDocument();
+
+            // Switch to Completed tab to see Logic Exercises + takeaway
+            await user.click(screen.getByRole("tab", { name: /Completed \(1\)/i }));
+            expect(screen.getByText(/Logic Exercises/i)).toBeInTheDocument();
+            expect(screen.getByText(/Each step halves the search space\./i)).toBeInTheDocument();
+
+            // Automatic extension handshake: detected & connected with one click (no raw ID needed)
+            const connectExtBtn = await screen.findByRole("button", { name: /Connect browser extension/i });
+            await user.click(connectExtBtn);
+            expect(await screen.findByText(/Connected to your browser and exercises updated\./i)).toBeInTheDocument();
+        } finally {
+            window.removeEventListener("message", bridgeHandler);
+        }
+    });
+
+    it("renders the redesigned Progress page with honest day-1 zero and unavailable states", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        const api = createMockApi();
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        await user.click(within(desktopNav).getByRole("button", { name: "Progress" }));
+
+        expect(await screen.findByRole("heading", { name: /^Your progress$/i })).toBeInTheDocument();
+
+        // Section A: Overall Progress (6 summary cards with genuine initial values)
+        const overallSection = screen.getByRole("region", { name: /Overall progress/i });
+        expect(within(overallSection).getByText("Tasks completed")).toBeInTheDocument();
+        expect(within(overallSection).getByText("Task completion rate")).toBeInTheDocument();
+        expect(within(overallSection).getByText("0%")).toBeInTheDocument();
+        expect(within(overallSection).getByText("Practice time")).toBeInTheDocument();
+        expect(within(overallSection).getByText("0 min")).toBeInTheDocument();
+        expect(within(overallSection).getByText("Workspace launches")).toBeInTheDocument();
+        expect(within(overallSection).getByText("Focus Stamina Index (FSI)")).toBeInTheDocument();
+        expect(within(overallSection).getByText("—")).toBeInTheDocument();
+        expect(within(overallSection).getByText("Interventions")).toBeInTheDocument();
+
+        // Section B: Learning Activity zero baseline, 4-level gridlines (0,1,2,3,4), and encouraging message
+        expect(screen.getByRole("heading", { name: /Learning activity/i })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Last 7 days" })).toHaveAttribute("aria-pressed", "true");
+        expect(screen.getByRole("button", { name: "Last 30 days" })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "All time" })).toBeInTheDocument();
+        const activityChart = screen.getByRole("img", { name: /Learning activity chart/i });
+        const gridlines = activityChart.querySelectorAll("line");
+        expect(gridlines).toHaveLength(5);
+        const yLabels = Array.from(activityChart.querySelectorAll("text"))
+            .slice(0, 5)
+            .map((el) => el.textContent);
+        expect(yLabels).toEqual(["0", "1", "2", "3", "4"]);
+        expect(screen.getByText(/Your progress will take shape as you practise\./i)).toBeInTheDocument();
+
+        // Section C: Behavioural Improvement honest unavailable states
+        expect(screen.getByRole("heading", { name: /Behavioural improvement/i })).toBeInTheDocument();
+        expect(screen.getByText(/Unavailable until focus session time is recorded\./i)).toBeInTheDocument();
+        expect(screen.getByText(/No interventions recorded yet\./i)).toBeInTheDocument();
+
+        // Section D: Practice Breakdown with all 7 exercise types & weekday baseline
+        expect(screen.getByRole("heading", { name: /Practice breakdown/i })).toBeInTheDocument();
+        expect(screen.getByText("Concept & Syntax Recall")).toBeInTheDocument();
+        expect(screen.getByText("Multiple-Choice Quiz")).toBeInTheDocument();
+        expect(screen.getByText("Code Reading")).toBeInTheDocument();
+        expect(screen.getByText("Output Prediction")).toBeInTheDocument();
+        expect(screen.getByText("Fill-in-the-Blank")).toBeInTheDocument();
+        expect(screen.getByText("Bug Fixing")).toBeInTheDocument();
+        expect(screen.getByText("Logic Exercises")).toBeInTheDocument();
+        expect(screen.getByText(/Weekday patterns will appear as you complete exercises\./i)).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                /Your practice patterns will emerge as you complete exercises\. Your most practised exercise types and preferred learning days will appear here\./i
+            )
+        ).toBeInTheDocument();
+
+        // Never exposes raw IANA timezone strings
+        expect(screen.queryByText(/Asia\/Kuala_Lumpur/i)).not.toBeInTheDocument();
+    });
+
+    it("supports time range switching and renders populated Progress trends, denominators, and practice breakdowns", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+
+        const buildPopulatedAnalytics = (range = "7d") => ({
+            userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+            hasData: true,
+            range,
+            timezone: "Asia/Kuala_Lumpur",
+            focusStaminaIndex: 112.5,
+            taskCompletionRate: 75,
+            workspaceLaunchRate: 50,
+            averageResponseLatencyMs: 1950,
+            interventions: { total: 5, completed: 3, dismissed: 1, skipped: 1, completedExercises: 3 },
+            tasks: { available: 4, consumed: 0, completed: 6, dismissed: 2, total: 12 },
+            engagement: {
+                sessionCount: 4,
+                t1DistractionMin: 20,
+                t2EducationalMin: 25,
+                t3WorkspaceMin: 15,
+                workspaceLaunchSessions: 2
+            },
+            dailyProgress: [{ day: "2026-12-23", total: 3, completed: 3, dismissed: 0 }],
+            recentEvents: [],
+            overall: {
+                tasksCompleted: 6,
+                attemptedTasks: 8,
+                taskCompletionRate: 75,
+                practiceTimeMin: 40,
+                workspaceLaunches: 2,
+                focusStaminaIndex: 112.5,
+                interventions: 5,
+                interventionsCompleted: 3,
+                workspaceLaunchRate: 50,
+                sessionCount: 4
+            },
+            period: {
+                range,
+                granularity: range === "all" ? "week" : "day",
+                startDate: range === "all" ? "2026-11-02" : "2026-12-17",
+                endDate: "2026-12-23",
+                tasksCompleted: range === "7d" ? 3 : range === "30d" ? 5 : 6,
+                practiceTimeMin: range === "7d" ? 25 : 40,
+                interventions: 5,
+                interventionsCompleted: 3,
+                sessionCount: 4,
+                workspaceLaunches: 2,
+                focusStaminaIndex: 112.5,
+                workspaceLaunchRate: 50,
+                hasPracticeTime: true
+            },
+            activitySeries:
+                range === "all"
+                    ? [
+                          { key: "2026-11-02", label: "Nov 2", startDate: "2026-11-02", endDate: "2026-11-08", tasksCompleted: 1, practiceTimeMin: 15, interventions: 1, interventionsCompleted: 1 },
+                          { key: "2026-12-21", label: "Dec 21", startDate: "2026-12-21", endDate: "2026-12-23", tasksCompleted: 5, practiceTimeMin: 25, interventions: 4, interventionsCompleted: 2 }
+                      ]
+                    : [
+                          { key: "2026-12-17", label: "Thu", startDate: "2026-12-17", endDate: "2026-12-17", tasksCompleted: 0, practiceTimeMin: 0, interventions: 0, interventionsCompleted: 0 },
+                          { key: "2026-12-18", label: "Fri", startDate: "2026-12-18", endDate: "2026-12-18", tasksCompleted: 1, practiceTimeMin: 10, interventions: 1, interventionsCompleted: 1 },
+                          { key: "2026-12-19", label: "Sat", startDate: "2026-12-19", endDate: "2026-12-19", tasksCompleted: 0, practiceTimeMin: 0, interventions: 0, interventionsCompleted: 0 },
+                          { key: "2026-12-20", label: "Sun", startDate: "2026-12-20", endDate: "2026-12-20", tasksCompleted: 0, practiceTimeMin: 0, interventions: 0, interventionsCompleted: 0 },
+                          { key: "2026-12-21", label: "Mon", startDate: "2026-12-21", endDate: "2026-12-21", tasksCompleted: 1, practiceTimeMin: 5, interventions: 1, interventionsCompleted: 1 },
+                          { key: "2026-12-22", label: "Tue", startDate: "2026-12-22", endDate: "2026-12-22", tasksCompleted: 0, practiceTimeMin: 0, interventions: 1, interventionsCompleted: 0 },
+                          { key: "2026-12-23", label: "Wed", startDate: "2026-12-23", endDate: "2026-12-23", tasksCompleted: 1, practiceTimeMin: 10, interventions: 2, interventionsCompleted: 1 }
+                      ],
+            behaviouralTrend: [
+                { key: "2026-12-18", label: "Fri", startDate: "2026-12-18", endDate: "2026-12-18", sessionCount: 2, focusStaminaIndex: 95, workspaceLaunchRate: 50, workspaceLaunches: 1, t1DistractionMin: 12, t2EducationalMin: 10, t3WorkspaceMin: 5 },
+                { key: "2026-12-23", label: "Wed", startDate: "2026-12-23", endDate: "2026-12-23", sessionCount: 2, focusStaminaIndex: 130, workspaceLaunchRate: 50, workspaceLaunches: 1, t1DistractionMin: 8, t2EducationalMin: 15, t3WorkspaceMin: 10 }
+            ],
+            taskTypeBreakdown: [
+                { taskType: "concept_recall", count: 1, sharePct: 17 },
+                { taskType: "multiple_choice", count: 1, sharePct: 17 },
+                { taskType: "code_reading", count: 3, sharePct: 50 },
+                { taskType: "output_prediction", count: 0, sharePct: 0 },
+                { taskType: "fill_in_blank", count: 0, sharePct: 0 },
+                { taskType: "bug_fix", count: 1, sharePct: 17 },
+                { taskType: "logic_exercise", count: 0, sharePct: 0 }
+            ],
+            weekdayBreakdown: [
+                { weekdayIndex: 1, label: "Monday", shortLabel: "Mon", count: 1 },
+                { weekdayIndex: 2, label: "Tuesday", shortLabel: "Tue", count: 0 },
+                { weekdayIndex: 3, label: "Wednesday", shortLabel: "Wed", count: 4 },
+                { weekdayIndex: 4, label: "Thursday", shortLabel: "Thu", count: 0 },
+                { weekdayIndex: 5, label: "Friday", shortLabel: "Fri", count: 1 },
+                { weekdayIndex: 6, label: "Saturday", shortLabel: "Sat", count: 0 },
+                { weekdayIndex: 0, label: "Sunday", shortLabel: "Sun", count: 0 }
+            ]
+        });
+
+        const getAnalyticsMock = vi.fn(async (_userId, opts = {}) =>
+            buildPopulatedAnalytics(opts?.range || "7d")
+        );
+        const api = createMockApi({ getAnalytics: getAnalyticsMock });
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        await user.click(within(desktopNav).getByRole("button", { name: "Progress" }));
+
+        expect(await screen.findByRole("heading", { name: /^Your progress$/i })).toBeInTheDocument();
+
+        // Overall cards show exact populated values & explicit completion denominator
+        const overallSection = screen.getByRole("region", { name: /Overall progress/i });
+        expect(within(overallSection).getByText("6")).toBeInTheDocument();
+        expect(within(overallSection).getByText("75%")).toBeInTheDocument();
+        expect(within(overallSection).getByText("6 of 8 attempted exercises")).toBeInTheDocument();
+        expect(within(overallSection).getByText("40 min")).toBeInTheDocument();
+        expect(within(overallSection).getByText("112.5")).toBeInTheDocument();
+
+        // Behavioural Improvement shows historical FSI & WLR trends and explicit WLR/intervention denominators
+        expect(screen.getByRole("img", { name: /Focus Stamina Index trend across 2 recorded periods/i })).toBeInTheDocument();
+        expect(screen.getByRole("img", { name: /Workspace Launch Rate trend across 2 recorded periods/i })).toBeInTheDocument();
+        expect(screen.getByText(/2 of 4 recorded focus sessions led to opening your coding workspace\./i)).toBeInTheDocument();
+        expect(screen.getByText("3 / 5")).toBeInTheDocument();
+
+        // Practice breakdown summary reflects top task type and peak weekday
+        expect(screen.getByText(/Most of your completed practice so far has been Code Reading \(3 exercises\)\./i)).toBeInTheDocument();
+        expect(screen.getByText(/Wednesday has been your most active practice day\./i)).toBeInTheDocument();
+
+        // Switch time ranges: Last 30 days -> All time
+        await user.click(screen.getByRole("button", { name: "Last 30 days" }));
+        await waitFor(() =>
+            expect(getAnalyticsMock).toHaveBeenCalledWith(
+                "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                { range: "30d", timezone: "Asia/Kuala_Lumpur" }
+            )
+        );
+        expect(screen.getByRole("button", { name: "Last 30 days" })).toHaveAttribute("aria-pressed", "true");
+
+        await user.click(screen.getByRole("button", { name: "All time" }));
+        await waitFor(() =>
+            expect(getAnalyticsMock).toHaveBeenCalledWith(
+                "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                { range: "all", timezone: "Asia/Kuala_Lumpur" }
+            )
+        );
+        expect(await screen.findByText(/Completed micro-tasks per week · All time/i)).toBeInTheDocument();
     });
 });

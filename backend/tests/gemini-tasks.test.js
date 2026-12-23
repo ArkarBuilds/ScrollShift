@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import { createApp } from "../src/app.js";
 import {
@@ -100,7 +100,7 @@ describe("Gemini service — prompt building, schema validation, retries, timeou
         const gemini = createGeminiService({
             env: {
                 GEMINI_API_KEY: "test-gemini-key",
-                GEMINI_MODEL: "gemini-2.5-flash",
+                GEMINI_MODEL: "gemini-3.5-flash-lite",
                 GEMINI_TIMEOUT_MS: 5000,
                 GEMINI_MAX_RETRIES: 1
             },
@@ -306,7 +306,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         let genCall = 0;
         const mockGeminiService = {
             isConfigured: () => true,
-            getModel: () => "gemini-2.5-flash",
+            getModel: () => "gemini-3.5-flash-lite",
             generateMicroTasks: vi.fn(async (ctx) => {
                 genCall += 1;
                 if (genCall === 1) {
@@ -389,7 +389,8 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
 
         const taskGenerationService = createTaskGenerationService({
             geminiService: mockGeminiService,
-            maxAvailableBuffer: 4
+            maxAvailableBuffer: 4,
+            autoReplenish: false
         });
 
         const app = createApp({
@@ -421,6 +422,18 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         const lookupA = await request(app).get("/api/users/lookup").query({ email: "alice@sunway.edu.my" });
         expect(lookupA.status).toBe(200);
         expect(lookupA.body.user.userId).toBe(userAId);
+
+        // Duplicate signup with an existing email is blocked with 409 Conflict
+        const duplicateOnboard = await request(app).post("/api/users/onboard").send({
+            email: "ALICE@sunway.edu.my",
+            displayName: "Imposter",
+            targetDomain: "Go Programming",
+            skillLevel: "advanced",
+            learningObjective: "Overwrite existing user"
+        });
+        expect(duplicateOnboard.status).toBe(409);
+        expect(duplicateOnboard.body.error.code).toBe("EMAIL_ALREADY_EXISTS");
+        expect(duplicateOnboard.body.error.message).toMatch(/already associated with an account/i);
 
         // Onboard User B (for isolation tests)
         const onboardB = await request(app).post("/api/users/onboard").send({
@@ -496,6 +509,18 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         expect(completeRes.status).toBe(200);
         expect(completeRes.body.task.status).toBe("completed");
 
+        // Subsequent extension sync excludes the completed task and includes it in resolvedTasks
+        const syncAfterComplete = await request(app)
+            .post("/api/tasks/sync")
+            .set("x-user-id", userAId)
+            .send({ limit: 10 });
+        expect(syncAfterComplete.status).toBe(200);
+        expect(syncAfterComplete.body.tasks.some((t) => t.task_id === firstTaskId)).toBe(false);
+        expect(syncAfterComplete.body.resolvedTasks).toContainEqual({
+            task_id: firstTaskId,
+            status: "completed"
+        });
+
         await request(app).post("/api/telemetry/events").set("x-user-id", userAId).send({
             taskId: firstTaskId,
             targetUrl: "YOUTUBE_SHORTS",
@@ -526,9 +551,300 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         expect(analytics.body.taskCompletionRate).toBe(100);
         expect(analytics.body.workspaceLaunchRate).toBe(100);
 
-        // 9. Disconnect Google endpoint works cleanly
+        // 9. Disconnect Google endpoint clears credentials, calendar_blocks, and saved selection
+        await db.query(
+            `INSERT INTO calendar_blocks (user_id, start_time, end_time, slot_type, buffer_applied)
+             VALUES ($1, '2026-12-23T02:00:00Z', '2026-12-23T03:00:00Z', 'Unallocated', TRUE)`,
+            [userAId]
+        );
+        await db.query(
+            `UPDATE users SET selected_calendar_ids = '["primary","classes"]'::jsonb WHERE user_id = $1`,
+            [userAId]
+        );
+
         const disconnectRes = await request(app).delete("/api/auth/google").set("x-user-id", userAId);
         expect(disconnectRes.status).toBe(200);
         expect(disconnectRes.body.status).toBe("disconnected");
+        expect(disconnectRes.body.clearedBlocks).toBe(1);
+
+        const scheduleAfterDisconnect = await request(app).get("/api/schedule").set("x-user-id", userAId);
+        expect(scheduleAfterDisconnect.status).toBe(200);
+        expect(scheduleAfterDisconnect.body.count).toBe(0);
+        expect(scheduleAfterDisconnect.body.blocks).toEqual([]);
+
+        const profileAfterDisconnect = await request(app).get("/api/users/me").set("x-user-id", userAId);
+        expect(profileAfterDisconnect.body.user.selectedCalendarIds).toBeNull();
+    });
+});
+
+describe("Centralized Automatic Gemini Task Replenishment", () => {
+    let db;
+
+    beforeEach(async () => {
+        db = await createTestDatabase();
+        await db.migrate();
+    });
+
+    afterEach(async () => {
+        await db.close();
+    });
+
+    it("replenishes on onboarding, completion, dismissal, extension sync, schedule sync, and profile updates with concurrency locking, cooldown recovery, and history preservation", async () => {
+        let currentNowMs = Date.parse("2026-12-23T08:00:00.000Z");
+        let seq = 0;
+        let shouldFailGemini = false;
+        let artificialDelayMs = 0;
+        const geminiRequests = [];
+
+        const mockGeminiService = {
+            isConfigured: () => true,
+            getModel: () => "gemini-3.5-flash-lite",
+            generateMicroTasks: vi.fn(async (ctx) => {
+                geminiRequests.push({
+                    targetDomain: ctx.targetDomain,
+                    skillLevel: ctx.skillLevel,
+                    learningObjective: ctx.learningObjective,
+                    count: ctx.count
+                });
+
+                if (artificialDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, artificialDelayMs));
+                }
+
+                if (shouldFailGemini) {
+                    throw new Error("Transient Gemini outage");
+                }
+
+                const items = [];
+                for (let i = 0; i < ctx.count; i += 1) {
+                    seq += 1;
+                    items.push({
+                        task_type: "concept_recall",
+                        difficulty: "easy",
+                        estimated_duration_sec: 15,
+                        prompt: `[${ctx.targetDomain}/${ctx.skillLevel}] Exercise #${seq}: explain concept ${seq}`,
+                        code_snippet: null,
+                        options: null,
+                        expected_answer: `answer_${seq}`,
+                        explanation: `Explanation for exercise ${seq}.`,
+                        reflection_prompt: null,
+                        target_workspace_uri: "vscode://",
+                        target_domain: ctx.targetDomain,
+                        skill_tier: `Week_${ctx.shapingWeek}_Recall_${ctx.skillLevel}`,
+                        learning_objective: ctx.learningObjective,
+                        shaping_week: ctx.shapingWeek,
+                        source: "gemini"
+                    });
+                }
+                return items;
+            })
+        };
+
+        const taskGenerationService = createTaskGenerationService({
+            geminiService: mockGeminiService,
+            targetBufferSize: 3,
+            maxAvailableBuffer: 6,
+            failureCooldownMs: 60_000,
+            nowFn: () => new Date(currentNowMs)
+        });
+
+        const fakeCalendarService = {
+            fetchCalendarList: vi.fn(async () => []),
+            fetchSevenDayFreeBusy: vi.fn(async () => ({
+                timezone: "Asia/Kuala_Lumpur",
+                rangeStart: "2026-12-23T00:00:00.000Z",
+                rangeEnd: "2026-12-30T00:00:00.000Z",
+                calendarIds: ["primary"],
+                busyIntervals: [],
+                warnings: []
+            }))
+        };
+
+        const app = createApp({
+            db,
+            env: {
+                NODE_ENV: "test",
+                CORS_ORIGINS: ["http://localhost:5173"],
+                TOKEN_ENCRYPTION_KEY: crypto.randomBytes(32).toString("hex")
+            },
+            nowFn: () => currentNowMs,
+            services: {
+                geminiService: mockGeminiService,
+                taskGenerationService,
+                calendarService: fakeCalendarService
+            }
+        });
+
+        // 1. Onboarding trigger: returns 201 immediately and asynchronously fills target buffer (3 tasks)
+        const onboardRes = await request(app).post("/api/users/onboard").send({
+            email: "auto@sunway.edu.my",
+            displayName: "Auto Student",
+            targetDomain: "JavaScript",
+            skillLevel: "beginner",
+            learningObjective: "Master closures and promises"
+        });
+        expect(onboardRes.status).toBe(201);
+        const userId = onboardRes.body.user.userId;
+
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+        expect(geminiRequests).toHaveLength(1);
+        expect(geminiRequests[0]).toMatchObject({
+            targetDomain: "JavaScript",
+            skillLevel: "beginner",
+            count: 3
+        });
+
+        let avail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        expect(avail.body.count).toBe(3);
+
+        // 2. Inventory already sufficient: replenishment skips calling Gemini
+        const sufficient = await taskGenerationService.replenishTasksForUser(db, {
+            userId,
+            trigger: "manual_check"
+        });
+        expect(sufficient.status).toBe("sufficient_inventory");
+        expect(geminiRequests).toHaveLength(1);
+
+        // 3. Completion trigger: completing 1 task drops available to 2 -> generates ONLY 1 missing task
+        const firstTaskId = avail.body.tasks[0].task_id;
+        const completeRes = await request(app)
+            .patch(`/api/tasks/${firstTaskId}/status`)
+            .set("x-user-id", userId)
+            .send({ status: "completed" });
+        expect(completeRes.status).toBe(200);
+
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+        expect(geminiRequests).toHaveLength(2);
+        expect(geminiRequests[1].count).toBe(1);
+
+        avail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        expect(avail.body.count).toBe(3);
+        expect(avail.body.tasks.some((t) => t.task_id === firstTaskId)).toBe(false);
+
+        // 4. Dismissal trigger: dismissing 1 task generates ONLY 1 missing task
+        const secondTaskId = avail.body.tasks[0].task_id;
+        const dismissRes = await request(app)
+            .patch(`/api/tasks/${secondTaskId}/status`)
+            .set("x-user-id", userId)
+            .send({ status: "dismissed" });
+        expect(dismissRes.status).toBe(200);
+
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+        expect(geminiRequests).toHaveLength(3);
+        expect(geminiRequests[2].count).toBe(1);
+
+        // 5. Concurrent triggers do not produce duplicate generation
+        // Delete 2 available tasks directly so inventory is 1 (missing 2)
+        await db.query(
+            `DELETE FROM micro_tasks WHERE task_id IN (
+                SELECT task_id FROM micro_tasks WHERE user_id = $1 AND status = 'available' LIMIT 2
+             )`,
+            [userId]
+        );
+        artificialDelayMs = 40;
+        const concurrentRuns = await Promise.all([
+            taskGenerationService.replenishTasksForUser(db, { userId, trigger: "t1" }),
+            taskGenerationService.replenishTasksForUser(db, { userId, trigger: "t2" }),
+            taskGenerationService.replenishTasksForUser(db, { userId, trigger: "t3" })
+        ]);
+        artificialDelayMs = 0;
+
+        const statuses = concurrentRuns.map((r) => r.status).sort();
+        expect(statuses).toEqual(["already_in_progress", "already_in_progress", "generated"]);
+        expect(geminiRequests).toHaveLength(4);
+        expect(geminiRequests[3].count).toBe(2);
+
+        // 6. Gemini failure does NOT break task completion or extension sync, applies cooldown, then recovers
+        shouldFailGemini = true;
+        const currentAvail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        const thirdTaskId = currentAvail.body.tasks[0].task_id;
+
+        const completeDuringOutage = await request(app)
+            .patch(`/api/tasks/${thirdTaskId}/status`)
+            .set("x-user-id", userId)
+            .send({ status: "completed" });
+        expect(completeDuringOutage.status).toBe(200);
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+        expect(geminiRequests).toHaveLength(5);
+
+        // Extension sync during cooldown still succeeds and returns resolvedTasks without hammering Gemini
+        const syncDuringCooldown = await request(app)
+            .post("/api/tasks/sync")
+            .set("x-user-id", userId)
+            .send({ limit: 10 });
+        expect(syncDuringCooldown.status).toBe(200);
+        expect(syncDuringCooldown.body.tasks.some((t) => t.task_id === firstTaskId)).toBe(false);
+        expect(syncDuringCooldown.body.tasks.some((t) => t.task_id === thirdTaskId)).toBe(false);
+        expect(syncDuringCooldown.body.resolvedTasks).toContainEqual({
+            task_id: firstTaskId,
+            status: "completed"
+        });
+        expect(syncDuringCooldown.body.resolvedTasks).toContainEqual({
+            task_id: thirdTaskId,
+            status: "completed"
+        });
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+        // Cooldown prevented a duplicate Gemini attempt
+        expect(geminiRequests).toHaveLength(5);
+
+        // Advance time past cooldown & restore Gemini -> extension sync automatically triggers replenishment
+        shouldFailGemini = false;
+        currentNowMs += 65_000;
+        const syncAfterCooldown = await request(app)
+            .post("/api/tasks/sync")
+            .set("x-user-id", userId)
+            .send({ limit: 10 });
+        expect(syncAfterCooldown.status).toBe(200);
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+        expect(geminiRequests).toHaveLength(6);
+        expect(geminiRequests[5].count).toBe(1);
+
+        // 7. Schedule sync trigger replenishes asynchronously when inventory is below target
+        await db.query(
+            `DELETE FROM micro_tasks WHERE task_id IN (
+                SELECT task_id FROM micro_tasks WHERE user_id = $1 AND status = 'available' LIMIT 1
+             )`,
+            [userId]
+        );
+        const schedSyncRes = await request(app)
+            .post("/api/schedule/sync")
+            .set("x-user-id", userId)
+            .send({ timezone: "Asia/Kuala_Lumpur" });
+        expect(schedSyncRes.status).toBe(200);
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+        expect(geminiRequests).toHaveLength(7);
+        expect(geminiRequests[6].count).toBe(1);
+
+        // 8. Profile domain change preserves completed JavaScript history, replaces stale available tasks, and generates Python tasks
+        const profileUpdate = await request(app)
+            .put("/api/users/me")
+            .set("x-user-id", userId)
+            .send({
+                targetDomain: "Python Programming",
+                skillLevel: "intermediate",
+                learningObjective: "Write idiomatic Python generators"
+            });
+        expect(profileUpdate.status).toBe(200);
+        await taskGenerationService.waitForInFlightReplenishment(userId);
+
+        expect(geminiRequests).toHaveLength(8);
+        expect(geminiRequests[7]).toMatchObject({
+            targetDomain: "Python Programming",
+            skillLevel: "intermediate",
+            learningObjective: "Write idiomatic Python generators",
+            count: 3
+        });
+
+        const pythonAvail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        expect(pythonAvail.body.count).toBe(3);
+        expect(pythonAvail.body.tasks.every((t) => t.target_domain === "Python Programming")).toBe(true);
+
+        // Completed JavaScript tasks remain intact in history
+        const completedHistory = await request(app)
+            .get("/api/tasks/history")
+            .query({ status: "completed" })
+            .set("x-user-id", userId);
+        expect(completedHistory.body.count).toBe(2);
+        expect(completedHistory.body.tasks.every((t) => t.target_domain === "JavaScript")).toBe(true);
     });
 });

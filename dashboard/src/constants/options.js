@@ -17,13 +17,41 @@ export const SKILL_LEVELS = [
 ];
 
 export const TASK_TYPE_OPTIONS = [
-    { value: "multiple_choice", label: "Multiple-Choice Quiz" },
-    { value: "concept_recall", label: "Concept & Syntax Recall" },
-    { value: "code_reading", label: "Code Reading" },
-    { value: "output_prediction", label: "Output Prediction" },
-    { value: "fill_in_blank", label: "Fill-in-the-Blank" },
-    { value: "bug_fix", label: "Bug Fixing" },
-    { value: "logic_exercise", label: "Logic Exercise" }
+    {
+        value: "concept_recall",
+        label: "Concept & Syntax Recall",
+        description: "Quick recall of core syntax, methods, and concepts."
+    },
+    {
+        value: "multiple_choice",
+        label: "Multiple-Choice Quiz",
+        description: "Short focused questions with four answer choices."
+    },
+    {
+        value: "code_reading",
+        label: "Code Reading",
+        description: "Interpret concise code snippets and identify behaviour."
+    },
+    {
+        value: "output_prediction",
+        label: "Output Prediction",
+        description: "Trace small snippets and predict exact runtime output."
+    },
+    {
+        value: "fill_in_blank",
+        label: "Fill-in-the-Blank",
+        description: "Complete missing expressions or logic in a snippet."
+    },
+    {
+        value: "bug_fix",
+        label: "Bug Fixing",
+        description: "Spot and correct a subtle bug in short code."
+    },
+    {
+        value: "logic_exercise",
+        label: "Logic Exercises",
+        description: "Reason through compact algorithmic or logical steps."
+    }
 ];
 
 export const SHAPING_WEEKS = [

@@ -46,7 +46,9 @@ export function createTelemetryController({ db, analyticsService }) {
         async getAnalytics(req, res, next) {
             try {
                 const analytics = await analyticsService.getBehaviouralAnalytics(db, {
-                    userId: req.user.userId
+                    userId: req.user.userId,
+                    range: req.query.range,
+                    timezone: req.query.timezone
                 });
                 return res.status(200).json(analytics);
             } catch (error) {

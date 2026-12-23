@@ -37,11 +37,31 @@ export function formatUserProfile(row) {
     };
 }
 
-export function createUserController({ db }) {
+export function createUserController({ db, taskGenerationService = null }) {
     return {
         async onboardUser(req, res, next) {
             try {
+                const existing = await getUserProfileByEmail(db, req.body.email);
+                if (existing) {
+                    return next(
+                        new AppError(
+                            "This email is already associated with an account. Please log in instead.",
+                            {
+                                statusCode: 409,
+                                code: "EMAIL_ALREADY_EXISTS"
+                            }
+                        )
+                    );
+                }
+
                 const { user, isNewUser } = await upsertOnboardedUser(db, req.body);
+
+                // Asynchronously prepare initial exercises after onboarding completes.
+                taskGenerationService?.triggerReplenishmentAsync(db, {
+                    userId: user.user_id,
+                    trigger: "onboarding"
+                });
+
                 return res.status(isNewUser ? 201 : 200).json({
                     status: isNewUser ? "created" : "updated",
                     user: formatUserProfile(user)
@@ -87,8 +107,8 @@ export function createUserController({ db }) {
 
         async updateMyProfile(req, res, next) {
             try {
-                const updated = await updateUserProfile(db, req.user.userId, req.body);
-                if (!updated) {
+                const previousProfile = await getUserProfileById(db, req.user.userId);
+                if (!previousProfile) {
                     return next(
                         new AppError("Application user not found", {
                             statusCode: 404,
@@ -96,6 +116,21 @@ export function createUserController({ db }) {
                         })
                     );
                 }
+
+                const updated = await updateUserProfile(db, req.user.userId, req.body);
+
+                // Invalidate stale unattempted tasks if domain changed (preserving completed history)
+                // and asynchronously replenish exercises matching the updated learning profile.
+                if (taskGenerationService?.handleProfileUpdated) {
+                    await taskGenerationService
+                        .handleProfileUpdated(db, {
+                            userId: updated.user_id,
+                            previousProfile,
+                            updatedProfile: updated
+                        })
+                        .catch(() => {});
+                }
+
                 return res.status(200).json({
                     status: "updated",
                     user: formatUserProfile(updated)

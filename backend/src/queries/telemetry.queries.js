@@ -101,3 +101,41 @@ export async function getTelemetrySessionsSummaryForUser(db, userId) {
         workspace_launch_sessions: 0
     };
 }
+
+export async function getInterceptionEventsForAnalytics(db, userId) {
+    const result = await db.query(
+        `SELECT event_id, task_id, target_url, trigger_timestamp, interaction_status, response_latency_ms
+         FROM interception_events
+         WHERE user_id = $1
+         ORDER BY trigger_timestamp ASC, event_id ASC`,
+        [userId]
+    );
+    return result.rows;
+}
+
+export async function getTelemetrySessionsForAnalytics(db, userId) {
+    const result = await db.query(
+        `SELECT session_id, start_timestamp, end_timestamp,
+                COALESCE(t1_distraction_min, 0)::float AS t1_distraction_min,
+                COALESCE(t2_educational_min, 0)::float AS t2_educational_min,
+                COALESCE(t3_workspace_min, 0)::float AS t3_workspace_min,
+                COALESCE(wlr_flag, FALSE) AS wlr_flag
+         FROM telemetry_sessions
+         WHERE user_id = $1
+         ORDER BY start_timestamp ASC, session_id ASC`,
+        [userId]
+    );
+    return result.rows;
+}
+
+export async function getResolvedMicroTasksForAnalytics(db, userId) {
+    const result = await db.query(
+        `SELECT task_id, task_type, status, target_domain, created_at, updated_at
+         FROM micro_tasks
+         WHERE user_id = $1
+           AND status IN ('completed', 'dismissed')
+         ORDER BY updated_at ASC, task_id ASC`,
+        [userId]
+    );
+    return result.rows;
+}

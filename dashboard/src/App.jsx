@@ -1,24 +1,20 @@
 import React, { useEffect, useState } from "react";
 import { api as defaultApi } from "./api/client.js";
 import { OnboardingView } from "./components/OnboardingView.jsx";
+import { TopNav } from "./components/TopNav.jsx";
+import { OverviewView } from "./components/OverviewView.jsx";
+import { ProfileView } from "./components/ProfileView.jsx";
 import { CalendarSection } from "./components/CalendarSection.jsx";
-import { LearningGoalsPanel } from "./components/LearningGoalsPanel.jsx";
 import { TaskStatusPanel } from "./components/TaskStatusPanel.jsx";
 import { AnalyticsPanel } from "./components/AnalyticsPanel.jsx";
+import { StatusMessage } from "./components/StatusMessage.jsx";
 
 const USER_ID_STORAGE_KEY = "scrollshift_user_id";
-
-const TABS = [
-    { id: "calendar", label: "Calendar & Schedule" },
-    { id: "tasks", label: "Micro-Tasks & Extension" },
-    { id: "goals", label: "Learning Goals" },
-    { id: "analytics", label: "Analytics" }
-];
 
 export default function App({ api = defaultApi } = {}) {
     const [user, setUser] = useState(null);
     const [loadingProfile, setLoadingProfile] = useState(true);
-    const [activeTab, setActiveTab] = useState("calendar");
+    const [activeView, setActiveView] = useState("overview");
     const [taskRefreshSignal, setTaskRefreshSignal] = useState(0);
     const [banner, setBanner] = useState("");
 
@@ -26,7 +22,10 @@ export default function App({ api = defaultApi } = {}) {
         if (typeof window !== "undefined") {
             const params = new URLSearchParams(window.location.search);
             if (params.get("googleConnected") === "true") {
-                setBanner("Google Calendar connected successfully. Select your busy calendars below and run sync.");
+                setBanner(
+                    "Google Calendar connected successfully. Select your busy calendars below and run sync."
+                );
+                setActiveView("schedule");
                 window.history.replaceState({}, "", window.location.pathname);
             }
         }
@@ -51,10 +50,14 @@ export default function App({ api = defaultApi } = {}) {
             .finally(() => setLoadingProfile(false));
     }, [api]);
 
-    const handleAuthenticated = (profile) => {
+    const handleAuthenticated = (profile, { welcomeMessage } = {}) => {
         if (typeof localStorage !== "undefined") {
             localStorage.setItem(USER_ID_STORAGE_KEY, profile.userId);
         }
+        if (welcomeMessage) {
+            setBanner(welcomeMessage);
+        }
+        setActiveView("overview");
         setUser(profile);
     };
 
@@ -63,8 +66,15 @@ export default function App({ api = defaultApi } = {}) {
             localStorage.removeItem(USER_ID_STORAGE_KEY);
         }
         setUser(null);
+        setActiveView("overview");
         setBanner("");
     };
+
+    useEffect(() => {
+        if (!banner) return undefined;
+        const timer = setTimeout(() => setBanner(""), 4000);
+        return () => clearTimeout(timer);
+    }, [banner]);
 
     if (loadingProfile) {
         return (
@@ -80,67 +90,38 @@ export default function App({ api = defaultApi } = {}) {
 
     return (
         <div className="min-h-screen bg-slate-50">
-            <header className="bg-white border-b border-slate-200">
-                <div className="max-w-5xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                        <p className="text-xs font-semibold uppercase tracking-wider text-forest-500">
-                            ScrollShift Dashboard
-                        </p>
-                        <h1 className="text-lg font-semibold text-slate-900">
-                            Welcome, {user.displayName || user.email}
-                        </h1>
-                    </div>
+            <TopNav
+                user={user}
+                activeView={activeView}
+                onNavigate={setActiveView}
+                onLogout={handleSignOut}
+            />
 
-                    <div className="flex items-center gap-3 text-xs text-slate-600">
-                        <span className="px-2.5 py-1 rounded-full bg-forest-50 text-forest-800 font-medium border border-forest-100">
-                            {user.targetDomain} • {user.skillLevel} • Week {user.currentShapingWeek}
-                        </span>
-                        <button
-                            type="button"
-                            onClick={handleSignOut}
-                            className="rounded-lg border border-slate-300 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
-                        >
-                            Switch Account
-                        </button>
-                    </div>
-                </div>
-
-                <nav className="max-w-5xl mx-auto px-6 flex gap-6 overflow-x-auto" aria-label="Dashboard sections">
-                    {TABS.map((tab) => {
-                        const isActive = activeTab === tab.id;
-                        return (
-                            <button
-                                key={tab.id}
-                                type="button"
-                                onClick={() => setActiveTab(tab.id)}
-                                className={`py-3 text-sm font-medium border-b-2 whitespace-nowrap transition ${
-                                    isActive
-                                        ? "border-forest-500 text-forest-600"
-                                        : "border-transparent text-slate-600 hover:text-slate-900"
-                                }`}
-                            >
-                                {tab.label}
-                            </button>
-                        );
-                    })}
-                </nav>
-            </header>
-
-            <main className="max-w-5xl mx-auto px-6 py-6 space-y-6">
+            <main className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-8">
                 {banner && (
-                    <div className="rounded-xl border border-forest-100 bg-forest-50 px-4 py-3 text-sm text-forest-800 flex items-center justify-between">
-                        <span>{banner}</span>
-                        <button
-                            type="button"
-                            onClick={() => setBanner("")}
-                            className="text-xs font-semibold text-forest-700 ml-4"
+                    <div className="-mb-3">
+                        <StatusMessage
+                            variant="success"
+                            action={
+                                <button
+                                    type="button"
+                                    onClick={() => setBanner("")}
+                                    className="text-xs font-medium text-slate-400 hover:text-slate-600 hover:underline underline-offset-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600 rounded"
+                                >
+                                    Dismiss
+                                </button>
+                            }
                         >
-                            Dismiss
-                        </button>
+                            {banner}
+                        </StatusMessage>
                     </div>
                 )}
 
-                {activeTab === "calendar" && (
+                {activeView === "overview" && (
+                    <OverviewView api={api} user={user} onNavigate={setActiveView} />
+                )}
+
+                {activeView === "schedule" && (
                     <CalendarSection
                         api={api}
                         user={user}
@@ -148,23 +129,20 @@ export default function App({ api = defaultApi } = {}) {
                     />
                 )}
 
-                {activeTab === "tasks" && (
+                {activeView === "practice" && (
                     <TaskStatusPanel
                         api={api}
                         user={user}
                         refreshSignal={taskRefreshSignal}
+                        onNavigate={setActiveView}
                     />
                 )}
 
-                {activeTab === "goals" && (
-                    <LearningGoalsPanel
-                        api={api}
-                        user={user}
-                        onUserUpdated={setUser}
-                    />
-                )}
+                {activeView === "progress" && <AnalyticsPanel api={api} user={user} />}
 
-                {activeTab === "analytics" && <AnalyticsPanel api={api} user={user} />}
+                {activeView === "profile" && (
+                    <ProfileView api={api} user={user} onUserUpdated={setUser} />
+                )}
             </main>
         </div>
     );

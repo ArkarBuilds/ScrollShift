@@ -205,7 +205,7 @@ export function createGeminiService({
     }
 
     function getModel() {
-        return env?.GEMINI_MODEL || "gemini-2.5-flash";
+        return env?.GEMINI_MODEL || "gemini-3.5-flash-lite";
     }
 
     async function callGeminiWithRetry(promptText) {

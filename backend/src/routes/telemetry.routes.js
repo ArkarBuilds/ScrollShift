@@ -30,6 +30,12 @@ const sessionBodySchema = z.object({
     wlrFlag: z.boolean().optional()
 });
 
+const analyticsQuerySchema = z.object({
+    userId: z.string().uuid().optional(),
+    range: z.enum(["7d", "30d", "all"]).optional(),
+    timezone: z.string().trim().min(1).optional()
+});
+
 export function createTelemetryRoutes({ db, analyticsService }) {
     const router = Router();
     const controller = createTelemetryController({ db, analyticsService });
@@ -50,7 +56,12 @@ export function createTelemetryRoutes({ db, analyticsService }) {
         controller.recordSession
     );
 
-    router.get("/analytics", requireUserForRead, controller.getAnalytics);
+    router.get(
+        "/analytics",
+        validateRequest({ query: analyticsQuerySchema }),
+        requireUserForRead,
+        controller.getAnalytics
+    );
 
     return router;
 }

@@ -1,3 +1,8 @@
+import { withTransaction } from "../config/database.js";
+import {
+    clearSelectedCalendarIds,
+    deleteCalendarBlocksForUser
+} from "../queries/calendar.queries.js";
 import {
     deleteOAuthCredentialsByUserId,
     getOAuthCredentialsByUserId,
@@ -68,6 +73,7 @@ export function createTokenService({
         if (!record) {
             return {
                 connected: false,
+                connectedAt: null,
                 tokenExpiry: null,
                 scope: null
             };
@@ -75,6 +81,7 @@ export function createTokenService({
 
         return {
             connected: true,
+            connectedAt: record.created_at ? new Date(record.created_at).toISOString() : null,
             tokenExpiry: new Date(record.token_expiry).toISOString(),
             scope: record.scope
         };
@@ -184,11 +191,16 @@ export function createTokenService({
     }
 
     async function disconnect(db, userId) {
-        const deleted = await deleteOAuthCredentialsByUserId(db, userId);
-        return {
-            disconnected: Boolean(deleted),
-            userId
-        };
+        return withTransaction(db, async (tx) => {
+            const deleted = await deleteOAuthCredentialsByUserId(tx, userId);
+            const clearedBlocks = await deleteCalendarBlocksForUser(tx, userId);
+            await clearSelectedCalendarIds(tx, userId);
+            return {
+                disconnected: Boolean(deleted),
+                clearedBlocks,
+                userId
+            };
+        });
     }
 
     return {

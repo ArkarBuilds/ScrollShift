@@ -5,8 +5,10 @@ import {
 } from "../config/shaping-weeks.js";
 import { getCalendarBlocksForUser } from "../queries/calendar.queries.js";
 import {
+    deleteAvailableTasksForOtherDomain,
     getAvailableTasksForUser,
     getRecentPromptsForUser,
+    getResolvedTaskStatusesForUser,
     getTaskCountsForUser,
     getTaskHistoryForUser,
     insertMicroTasks,
@@ -19,6 +21,8 @@ import { AppError } from "../utils/app-error.js";
 
 const DEFAULT_TARGET_BUFFER = 6;
 const DEFAULT_MAX_BUFFER = 12;
+const DEFAULT_FAILURE_COOLDOWN_MS = 60_000;
+const MAX_FAILURE_COOLDOWN_MS = 15 * 60_000;
 
 function normalizePromptKey(prompt) {
     return String(prompt || "")
@@ -35,12 +39,15 @@ export function createTaskGenerationService({
     geminiService,
     targetBufferSize = DEFAULT_TARGET_BUFFER,
     maxAvailableBuffer = DEFAULT_MAX_BUFFER,
+    failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS,
+    autoReplenish = true,
     nowFn = () => new Date()
 }) {
-    async function generateTasksForUser(
-        db,
-        { userId, count, taskType, force = false } = {}
-    ) {
+    // Per-user concurrency lock and transient failure cooldown tracking.
+    const inFlightByUser = new Map();
+    const failureStateByUser = new Map();
+
+    async function runGenerationLocked(db, { userId, count, taskType, force = false } = {}) {
         const user = await getUserProfileById(db, userId);
         if (!user) {
             throw new AppError("Application user not found", {
@@ -146,6 +153,18 @@ export function createTaskGenerationService({
                 existingPrompts
             });
         } catch (error) {
+            const prevFailure = failureStateByUser.get(userId) || { consecutiveFailures: 0 };
+            const consecutiveFailures = prevFailure.consecutiveFailures + 1;
+            const backoffMs = Math.min(
+                MAX_FAILURE_COOLDOWN_MS,
+                failureCooldownMs * 2 ** (consecutiveFailures - 1)
+            );
+            failureStateByUser.set(userId, {
+                consecutiveFailures,
+                lastError: error.message,
+                nextRetryAtMs: nowFn().getTime() + backoffMs
+            });
+
             await recordTaskGenerationRun(db, {
                 userId,
                 errorMessage: error.message
@@ -170,6 +189,7 @@ export function createTaskGenerationService({
         const savedRows = await insertMicroTasks(db, userId, uniqueTasks);
         const completedAt = nowFn().toISOString();
 
+        failureStateByUser.delete(userId);
         await recordTaskGenerationRun(db, {
             userId,
             generatedAt: completedAt,
@@ -189,6 +209,153 @@ export function createTaskGenerationService({
             generatedAt: completedAt,
             tasks: savedRows.map(dbRowToExtensionTask)
         };
+    }
+
+    async function generateTasksForUser(
+        db,
+        { userId, count, taskType, force = false } = {}
+    ) {
+        if (inFlightByUser.has(userId)) {
+            return {
+                status: "already_in_progress",
+                generatedCount: 0,
+                skippedDuplicates: 0,
+                tasks: []
+            };
+        }
+
+        const workPromise = runGenerationLocked(db, { userId, count, taskType, force }).finally(
+            () => {
+                inFlightByUser.delete(userId);
+            }
+        );
+        inFlightByUser.set(userId, workPromise);
+        return workPromise;
+    }
+
+    /**
+     * Centralized replenishment entry point used by all automatic triggers
+     * (schedule sync, task completion/dismissal, extension sync, onboarding, profile update).
+     * Never throws to callers when invoked via `triggerReplenishmentAsync`.
+     */
+    async function replenishTasksForUser(
+        db,
+        { userId, trigger = "automatic", ignoreCooldown = false } = {}
+    ) {
+        if (!autoReplenish) {
+            return { status: "skipped_disabled", trigger, generatedCount: 0, tasks: [] };
+        }
+
+        if (!geminiService.isConfigured()) {
+            return { status: "skipped_not_configured", trigger, generatedCount: 0, tasks: [] };
+        }
+
+        if (inFlightByUser.has(userId)) {
+            return { status: "already_in_progress", trigger, generatedCount: 0, tasks: [] };
+        }
+
+        const failureState = failureStateByUser.get(userId);
+        const nowMs = nowFn().getTime();
+        if (!ignoreCooldown && failureState && nowMs < failureState.nextRetryAtMs) {
+            return {
+                status: "skipped_cooldown",
+                trigger,
+                retryAt: new Date(failureState.nextRetryAtMs).toISOString(),
+                generatedCount: 0,
+                tasks: []
+            };
+        }
+
+        const workPromise = runGenerationLocked(db, { userId, force: false })
+            .then((result) => ({ ...result, trigger }))
+            .finally(() => {
+                inFlightByUser.delete(userId);
+            });
+
+        inFlightByUser.set(userId, workPromise);
+        return workPromise;
+    }
+
+    /**
+     * Fire-and-forget wrapper so automatic replenishment never blocks HTTP responses
+     * or fails the primary operation (schedule sync, task status update, extension sync, profile update).
+     */
+    function triggerReplenishmentAsync(db, { userId, trigger = "automatic", ignoreCooldown = false } = {}) {
+        if (!autoReplenish || !geminiService.isConfigured() || inFlightByUser.has(userId)) {
+            return null;
+        }
+
+        // Invoke replenishTasksForUser synchronously so the per-user lock is acquired
+        // immediately before returning, while all DB/Gemini I/O executes asynchronously.
+        return replenishTasksForUser(db, { userId, trigger, ignoreCooldown }).catch(() => ({
+            status: "failed_background",
+            trigger,
+            generatedCount: 0,
+            tasks: []
+        }));
+    }
+
+    async function waitForInFlightReplenishment(userId) {
+        const pending = inFlightByUser.get(userId);
+        if (pending) {
+            await pending.catch(() => {});
+        }
+    }
+
+    /**
+     * Handles technical learning profile updates:
+     * - Preserves all completed, dismissed, and consumed task history.
+     * - Removes unattempted `available` tasks from a previous programming domain when domain changes.
+     * - Triggers asynchronous replenishment with the updated profile.
+     */
+    async function handleProfileUpdated(
+        db,
+        { userId, previousProfile, updatedProfile } = {}
+    ) {
+        if (!updatedProfile?.target_domain || !updatedProfile?.skill_level) {
+            return { invalidatedCount: 0, replenished: false };
+        }
+
+        const domainChanged =
+            Boolean(previousProfile?.target_domain) &&
+            previousProfile.target_domain.trim().toLowerCase() !==
+                updatedProfile.target_domain.trim().toLowerCase();
+
+        const skillChanged =
+            previousProfile?.skill_level !== updatedProfile.skill_level;
+        const objectiveChanged =
+            (previousProfile?.learning_objective || "").trim() !==
+            (updatedProfile.learning_objective || "").trim();
+        const taskTypesChanged =
+            JSON.stringify(previousProfile?.preferred_task_types || []) !==
+            JSON.stringify(updatedProfile.preferred_task_types || []);
+        const durationChanged =
+            previousProfile?.preferred_task_duration_sec !==
+            updatedProfile.preferred_task_duration_sec;
+
+        let invalidatedCount = 0;
+        if (domainChanged) {
+            // Only remove unattempted available tasks from the old domain; never delete completed history.
+            invalidatedCount = await deleteAvailableTasksForOtherDomain(db, {
+                userId,
+                targetDomain: updatedProfile.target_domain
+            });
+        }
+
+        const profileGoalChanged =
+            domainChanged || skillChanged || objectiveChanged || taskTypesChanged || durationChanged;
+
+        if (profileGoalChanged) {
+            // Reset cooldown when user intentionally updates their learning profile.
+            failureStateByUser.delete(userId);
+            triggerReplenishmentAsync(db, {
+                userId,
+                trigger: "profile_update",
+                ignoreCooldown: true
+            });
+        }
+
+        return { invalidatedCount, replenished: profileGoalChanged };
     }
 
     async function getAvailableTasks(db, { userId, limit, targetDomain, taskType }) {
@@ -213,6 +380,12 @@ export function createTaskGenerationService({
         ]);
 
         const weekProfile = getShapingWeekProfile(user?.current_shaping_week || 1);
+        const failureState = failureStateByUser.get(userId);
+        const nowMs = nowFn().getTime();
+        const cooldownUntil =
+            failureState && nowMs < failureState.nextRetryAtMs
+                ? new Date(failureState.nextRetryAtMs).toISOString()
+                : null;
 
         return {
             userId,
@@ -221,6 +394,8 @@ export function createTaskGenerationService({
             generationActive: Boolean(
                 geminiService.isConfigured() && user?.target_domain && user?.skill_level
             ),
+            replenishmentInProgress: inFlightByUser.has(userId),
+            replenishmentCooldownUntil: cooldownUntil,
             shapingWeek: weekProfile.week,
             shapingWeekLabel: weekProfile.label,
             counts,
@@ -252,6 +427,13 @@ export function createTaskGenerationService({
             });
         }
 
+        if (status === "completed" || status === "dismissed") {
+            triggerReplenishmentAsync(db, {
+                userId,
+                trigger: `task_${status}`
+            });
+        }
+
         return {
             status: "updated",
             task: dbRowToExtensionTask(updated)
@@ -259,23 +441,40 @@ export function createTaskGenerationService({
     }
 
     async function syncTasksForExtension(db, { userId, limit = 10 }) {
-        const rows = await getAvailableTasksForUser(db, { userId, limit });
+        const [rows, resolvedRows] = await Promise.all([
+            getAvailableTasksForUser(db, { userId, limit }),
+            getResolvedTaskStatusesForUser(db, { userId, limit: 100 })
+        ]);
         const taskIds = rows.map((r) => r.task_id);
         const syncedRows = taskIds.length > 0
             ? await markTasksAsSynced(db, { userId, taskIds })
             : [];
+
+        // Asynchronously replenish inventory if below target; extension picks up new tasks on next sync.
+        triggerReplenishmentAsync(db, {
+            userId,
+            trigger: "extension_sync"
+        });
 
         return {
             status: "synced",
             userId,
             syncedCount: syncedRows.length,
             syncedAt: nowFn().toISOString(),
-            tasks: syncedRows.map(dbRowToExtensionTask)
+            tasks: syncedRows.map(dbRowToExtensionTask),
+            resolvedTasks: resolvedRows.map((r) => ({
+                task_id: r.task_id,
+                status: r.status
+            }))
         };
     }
 
     return {
         generateTasksForUser,
+        replenishTasksForUser,
+        triggerReplenishmentAsync,
+        waitForInFlightReplenishment,
+        handleProfileUpdated,
         getAvailableTasks,
         getTaskStatus,
         getTaskHistory,

@@ -1,264 +1,380 @@
-import React, { useEffect, useState } from "react";
-import { getApiBaseUrl } from "../api/client.js";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ExerciseCard } from "./practice/ExerciseCard.jsx";
+import { BrowserExtensionSection } from "./practice/BrowserExtensionSection.jsx";
+import { StatusMessage } from "./StatusMessage.jsx";
 
-const EXTENSION_ID_STORAGE_KEY = "scrollshift_extension_id";
+const TARGET_EXERCISE_BUFFER = 6;
+
+function formatPracticeTime(totalMin) {
+    const rounded = Math.round((Number(totalMin) || 0) * 10) / 10;
+    if (rounded <= 0) return "0 min";
+    if (rounded >= 60) {
+        const hours = Math.floor(rounded / 60);
+        const mins = Math.round(rounded % 60);
+        return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+    }
+    return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} min`;
+}
 
 export function TaskStatusPanel({ api, user, refreshSignal }) {
     const [status, setStatus] = useState(null);
+    const [tasks, setTasks] = useState([]);
+    const [analytics, setAnalytics] = useState(null);
+    const [activeFilter, setActiveFilter] = useState("available"); // "available" | "completed" | "all"
     const [loading, setLoading] = useState(true);
-    const [generating, setGenerating] = useState(false);
-    const [message, setMessage] = useState("");
-    const [error, setError] = useState("");
-    const [extensionId, setExtensionId] = useState(
-        () => (typeof localStorage !== "undefined" ? localStorage.getItem(EXTENSION_ID_STORAGE_KEY) || "" : "")
-    );
-    const [extMessage, setExtMessage] = useState("");
+    const [preparing, setPreparing] = useState(false);
+    const [prepNotice, setPrepNotice] = useState("");
+    const [prepError, setPrepError] = useState("");
+    const [loadError, setLoadError] = useState("");
+    const autoPreparedForUserRef = useRef("");
 
-    const loadStatus = async () => {
-        setLoading(true);
-        setError("");
-        try {
-            const res = await api.getTaskStatus(user.userId);
-            setStatus(res);
-        } catch (err) {
-            setError(err.message || "Could not load task generation status.");
-        } finally {
-            setLoading(false);
-        }
-    };
+    const fetchPracticeData = useCallback(async () => {
+        const historyPromise =
+            typeof api.getTaskHistory === "function"
+                ? api.getTaskHistory(user.userId, { limit: 50 }).catch(() => null)
+                : Promise.resolve(null);
+        const analyticsPromise =
+            typeof api.getAnalytics === "function"
+                ? api.getAnalytics(user.userId).catch(() => null)
+                : Promise.resolve(null);
+
+        const [statusRes, historyRes, analyticsRes] = await Promise.all([
+            api.getTaskStatus(user.userId),
+            historyPromise,
+            analyticsPromise
+        ]);
+
+        const collection = Array.isArray(historyRes?.tasks)
+            ? historyRes.tasks
+            : Array.isArray(statusRes?.recentTasks)
+                ? statusRes.recentTasks
+                : [];
+
+        return {
+            statusRes,
+            collection,
+            analyticsRes
+        };
+    }, [api, user.userId]);
+
+    const runAutomaticPreparation = useCallback(
+        async ({ isRetry = false } = {}) => {
+            setPreparing(true);
+            setPrepError("");
+            setPrepNotice("Preparing a few more exercises for your upcoming learning windows.");
+            try {
+                const res = await api.generateTasks(user.userId, isRetry ? { count: 2 } : {});
+                const refreshed = await fetchPracticeData();
+                setStatus(refreshed.statusRes);
+                setTasks(refreshed.collection);
+                setAnalytics(refreshed.analyticsRes);
+
+                if (res?.generatedCount > 0) {
+                    setPrepNotice("Your next exercises are ready.");
+                } else {
+                    setPrepNotice("Your practice collection is up to date.");
+                }
+            } catch {
+                setPrepNotice("");
+                setPrepError(
+                    "We couldn't prepare new exercises just now. Your saved exercises are still ready to use."
+                );
+            } finally {
+                setPreparing(false);
+            }
+        },
+        [api, fetchPracticeData, user.userId]
+    );
 
     useEffect(() => {
-        loadStatus();
-    }, [user.userId, refreshSignal]);
+        let active = true;
+        setLoading(true);
+        setLoadError("");
 
-    const handleGenerate = async () => {
-        setGenerating(true);
-        setError("");
-        setMessage("");
-        try {
-            const res = await api.generateTasks(user.userId, { count: 2, force: true });
-            setMessage(
-                res.generatedCount > 0
-                    ? `Generated ${res.generatedCount} new micro-task(s) (${res.availableCount} available in queue).`
-                    : `Task inventory already sufficient (${res.availableCount}/${res.maxAvailableBuffer} available).`
-            );
-            await loadStatus();
-        } catch (err) {
-            setError(err.message || "Micro-task generation failed.");
-            await loadStatus();
-        } finally {
-            setGenerating(false);
-        }
-    };
+        fetchPracticeData()
+            .then(async ({ statusRes, collection, analyticsRes }) => {
+                if (!active) return;
+                setStatus(statusRes);
+                setTasks(collection);
+                setAnalytics(analyticsRes);
+                setLoading(false);
 
-    const handleSyncExtension = () => {
-        const trimmedId = extensionId.trim();
-        if (!trimmedId) {
-            setExtMessage("Enter your Chrome Extension ID from chrome://extensions first.");
-            return;
-        }
-        if (typeof localStorage !== "undefined") {
-            localStorage.setItem(EXTENSION_ID_STORAGE_KEY, trimmedId);
-        }
+                const availableCount = Number(statusRes?.counts?.available) || 0;
+                const upcomingCount = Number(statusRes?.upcomingLearningWindows) || 0;
+                const targetCount = Math.min(Math.max(1, upcomingCount), TARGET_EXERCISE_BUFFER);
+                const prepKey = `${user.userId}:${refreshSignal}`;
 
-        if (typeof window === "undefined" || !window.chrome?.runtime?.sendMessage) {
-            setExtMessage(
-                "Chrome extension bridge is only available when opening this dashboard inside Chrome with the ScrollShift extension loaded."
-            );
-            return;
-        }
+                const inCooldown = Boolean(
+                    statusRes?.replenishmentCooldownUntil &&
+                        Date.parse(statusRes.replenishmentCooldownUntil) > Date.now()
+                );
 
-        setExtMessage("Connecting to ScrollShift extension...");
-        window.chrome.runtime.sendMessage(
-            trimmedId,
-            {
-                type: "CONFIGURE_SYNC",
-                backendUrl: getApiBaseUrl(),
-                userId: user.userId
-            },
-            (response) => {
-                if (window.chrome.runtime.lastError) {
-                    setExtMessage(`Could not reach extension: ${window.chrome.runtime.lastError.message}`);
+                if (statusRes?.lastGenerationError && inCooldown) {
+                    setPrepError(
+                        "We couldn't prepare new exercises just now. Your saved exercises are still ready to use."
+                    );
                     return;
                 }
-                if (response?.ok) {
-                    const inserted = response.syncResult?.inserted ?? 0;
-                    const updated = response.syncResult?.updated ?? 0;
-                    setExtMessage(
-                        `Extension linked & synced (${inserted} new, ${updated} updated in IndexedDB).`
+
+                // Automatically top up the exercise collection when inventory is below target
+                if (
+                    statusRes?.generationActive &&
+                    !statusRes?.replenishmentInProgress &&
+                    availableCount < targetCount &&
+                    autoPreparedForUserRef.current !== prepKey
+                ) {
+                    autoPreparedForUserRef.current = prepKey;
+                    await runAutomaticPreparation();
+                } else if (statusRes?.lastGenerationError) {
+                    setPrepError(
+                        "We couldn't prepare new exercises just now. Your saved exercises are still ready to use."
                     );
-                } else {
-                    setExtMessage(response?.error || "Extension sync failed.");
+                } else if (availableCount >= targetCount && availableCount > 0) {
+                    setPrepNotice("Your practice collection is up to date.");
                 }
-            }
-        );
+            })
+            .catch(() => {
+                if (!active) return;
+                setLoadError("Could not load your practice collection right now. Please try again.");
+                setLoading(false);
+            });
+
+        return () => {
+            active = false;
+        };
+    }, [fetchPracticeData, refreshSignal, runAutomaticPreparation, user.userId]);
+
+    useEffect(() => {
+        if (!prepNotice || preparing) return undefined;
+        const timer = setTimeout(() => setPrepNotice(""), 4000);
+        return () => clearTimeout(timer);
+    }, [prepNotice, preparing]);
+
+    const handleCompleteExercise = async (task) => {
+        if (typeof api.updateTaskStatus === "function") {
+            await api.updateTaskStatus(user.userId, task.task_id, "completed");
+        }
+        if (typeof api.recordTelemetryEvent === "function") {
+            await api
+                .recordTelemetryEvent(user.userId, {
+                    taskId: task.task_id,
+                    targetUrl: "DASHBOARD_PRACTICE",
+                    interactionStatus: "completed"
+                })
+                .catch(() => {});
+        }
+        // Immediately notify the Chrome extension so the completed task is marked in
+        // IndexedDB right away and will never be presented again during feed interventions.
+        if (typeof window !== "undefined") {
+            window.postMessage(
+                {
+                    source: "scrollshift-dashboard",
+                    type: "EXTENSION_TASK_STATUS_UPDATED",
+                    taskId: task.task_id,
+                    status: "completed"
+                },
+                window.location.origin
+            );
+        }
+        const refreshed = await fetchPracticeData();
+        setStatus(refreshed.statusRes);
+        setTasks(refreshed.collection);
+        setAnalytics(refreshed.analyticsRes);
     };
 
+    const availableTasks = useMemo(
+        () => tasks.filter((t) => t.status === "available" || t.status === "consumed"),
+        [tasks]
+    );
+    const completedTasks = useMemo(
+        () => tasks.filter((t) => t.status === "completed"),
+        [tasks]
+    );
+
+    const visibleTasks =
+        activeFilter === "available"
+            ? availableTasks
+            : activeFilter === "completed"
+                ? completedTasks
+                : tasks;
+
+    const availableCount = Number(status?.counts?.available) || 0;
+    const completedCount = Number(status?.counts?.completed) || 0;
+    const practiceMinutes =
+        (Number(analytics?.engagement?.t2EducationalMin) || 0) +
+        (Number(analytics?.engagement?.t3WorkspaceMin) || 0);
+    const currentWeek = Number(status?.shapingWeek || user.currentShapingWeek) || 1;
+
+    if (loading) {
+        return (
+            <div className="space-y-6">
+                <div>
+                    <h1 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-slate-900">
+                        Your practice
+                    </h1>
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+                        Small coding exercises, prepared around your learning goals and available
+                        time.
+                    </p>
+                </div>
+                <StatusMessage variant="loading">Loading your exercises...</StatusMessage>
+            </div>
+        );
+    }
+
     return (
-        <div className="space-y-6">
-            <section className="bg-white border border-slate-200 rounded-xl p-6">
-                <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-8">
+            {/* A. Page Introduction */}
+            <div>
+                <h1 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-slate-900">
+                    Your practice
+                </h1>
+                <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+                    Small coding exercises, prepared around your learning goals and available time.
+                </p>
+                {prepNotice && (
+                    <div className="mt-3">
+                        <StatusMessage variant={preparing ? "loading" : "success"}>
+                            {prepNotice}
+                        </StatusMessage>
+                    </div>
+                )}
+            </div>
+
+            {loadError && <StatusMessage variant="error">{loadError}</StatusMessage>}
+
+            {prepError && (
+                <StatusMessage
+                    variant="warning"
+                    action={
+                        <button
+                            type="button"
+                            onClick={() => runAutomaticPreparation({ isRetry: true })}
+                            disabled={preparing}
+                            className="rounded-lg border border-amber-300 bg-white px-3.5 py-1.5 text-xs font-medium text-amber-900 shrink-0 hover:bg-amber-50 disabled:opacity-50"
+                        >
+                            {preparing ? "Preparing..." : "Try again"}
+                        </button>
+                    }
+                >
+                    {prepError}
+                </StatusMessage>
+            )}
+
+            {/* B. Your Practice Progress */}
+            <section aria-label="Practice progress" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                    <p className="text-xs font-medium text-slate-500">Available exercises</p>
+                    <p className="mt-2 text-2xl font-semibold text-slate-900 tabular-nums">
+                        {availableCount}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">Ready to practise</p>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                    <p className="text-xs font-medium text-slate-500">Exercises completed</p>
+                    <p className="mt-2 text-2xl font-semibold text-forest-700 tabular-nums">
+                        {completedCount}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">Finished so far</p>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                    <p className="text-xs font-medium text-slate-500">Practice time</p>
+                    <p className="mt-2 text-2xl font-semibold text-slate-900 tabular-nums">
+                        {formatPracticeTime(practiceMinutes)}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">Recorded focus time</p>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                    <p className="text-xs font-medium text-slate-500">Progression stage</p>
+                    <p className="mt-2 text-2xl font-semibold text-slate-900 tabular-nums">
+                        Week {currentWeek}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 truncate">
+                        {status?.shapingWeekLabel || "Low-Friction Introduction"}
+                    </p>
+                </div>
+            </section>
+
+            {/* Your Exercise Collection — Main Section */}
+            <section aria-labelledby="exercise-collection-heading" className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
-                        <div className="flex items-center gap-2.5">
-                            <h2 className="text-lg font-semibold text-slate-900">
-                                Gemini Micro-Task Generation
-                            </h2>
-                            {status && (
-                                <span
-                                    className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                                        status.generationActive
-                                            ? "bg-forest-100 text-forest-800"
-                                            : "bg-amber-100 text-amber-800"
-                                    }`}
-                                >
-                                    {status.generationActive ? "Active" : "Needs Setup"}
-                                </span>
-                            )}
-                        </div>
-                        <p className="text-sm text-slate-500 mt-1">
-                            Tasks are generated asynchronously ahead of time and cached in the Chrome extension&apos;s IndexedDB vault.
+                        <h2
+                            id="exercise-collection-heading"
+                            className="text-lg font-semibold text-slate-900"
+                        >
+                            Your exercise collection
+                        </h2>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                            Delivered in your browser when distractions appear, or preview and try
+                            them here.
                         </p>
                     </div>
 
-                    <button
-                        type="button"
-                        onClick={handleGenerate}
-                        disabled={generating || loading}
-                        className="rounded-lg bg-forest-500 px-4 py-2 text-sm font-semibold text-white hover:bg-forest-600 disabled:opacity-50"
+                    <div
+                        className="inline-flex rounded-lg border border-slate-200 bg-white p-1 text-xs font-medium self-start"
+                        role="tablist"
+                        aria-label="Filter exercises"
                     >
-                        {generating ? "Generating..." : "Generate Micro-Tasks"}
-                    </button>
+                        {[
+                            { id: "available", label: `Available (${availableTasks.length})` },
+                            { id: "completed", label: `Completed (${completedTasks.length})` },
+                            { id: "all", label: `All (${tasks.length})` }
+                        ].map((tab) => {
+                            const selected = activeFilter === tab.id;
+                            return (
+                                <button
+                                    key={tab.id}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={selected}
+                                    onClick={() => setActiveFilter(tab.id)}
+                                    className={`px-3 py-1.5 rounded-md transition-colors duration-150 motion-reduce:transition-none ${
+                                        selected
+                                            ? "bg-forest-800 text-slate-200"
+                                            : "text-slate-600 hover:text-slate-900"
+                                    }`}
+                                >
+                                    {tab.label}
+                                </button>
+                            );
+                        })}
+                    </div>
                 </div>
 
-                {error && (
-                    <div role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
-                        {error}
+                {visibleTasks.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-white/60 px-6 py-10 text-center space-y-2">
+                        <p className="text-sm text-slate-600">
+                            {activeFilter === "completed"
+                                ? "No completed exercises yet."
+                                : preparing
+                                    ? "Preparing exercises tailored to your learning goals..."
+                                    : "No exercises ready yet."}
+                        </p>
+                        <p className="text-xs text-slate-500">
+                            {activeFilter === "completed"
+                                ? "Exercises you complete in your browser or here will appear in your history."
+                                : "ScrollShift prepares new exercises automatically ahead of your learning windows."}
+                        </p>
+                    </div>
+                ) : (
+                    <div className="space-y-4">
+                        {visibleTasks.map((task) => (
+                            <ExerciseCard
+                                key={task.task_id}
+                                task={task}
+                                onComplete={handleCompleteExercise}
+                            />
+                        ))}
                     </div>
                 )}
-                {message && (
-                    <div className="mt-4 rounded-lg border border-forest-100 bg-forest-50 px-3.5 py-2.5 text-sm text-forest-800">
-                        {message}
-                    </div>
-                )}
-
-                {loading ? (
-                    <p className="mt-5 text-sm text-slate-500">Loading task generation status...</p>
-                ) : status ? (
-                    <>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-5">
-                            <div className="rounded-lg border border-slate-200 p-4">
-                                <p className="text-xs text-slate-500">Available Tasks</p>
-                                <p className="text-2xl font-semibold text-slate-900 mt-1">
-                                    {status.counts.available}
-                                </p>
-                                <p className="text-[11px] text-slate-400">
-                                    Cap: {status.maxAvailableBuffer}
-                                </p>
-                            </div>
-                            <div className="rounded-lg border border-slate-200 p-4">
-                                <p className="text-xs text-slate-500">Completed Tasks</p>
-                                <p className="text-2xl font-semibold text-forest-600 mt-1">
-                                    {status.counts.completed}
-                                </p>
-                            </div>
-                            <div className="rounded-lg border border-slate-200 p-4">
-                                <p className="text-xs text-slate-500">Upcoming Windows</p>
-                                <p className="text-2xl font-semibold text-slate-900 mt-1">
-                                    {status.upcomingLearningWindows}
-                                </p>
-                            </div>
-                            <div className="rounded-lg border border-slate-200 p-4">
-                                <p className="text-xs text-slate-500">Shaping Week</p>
-                                <p className="text-2xl font-semibold text-slate-900 mt-1">
-                                    Week {status.shapingWeek}
-                                </p>
-                                <p className="text-[11px] text-slate-400 truncate">
-                                    {status.shapingWeekLabel}
-                                </p>
-                            </div>
-                        </div>
-
-                        <div className="mt-4 flex flex-wrap gap-4 text-xs text-slate-500">
-                            <span>Model: {status.geminiModel}</span>
-                            <span>
-                                Last generated:{" "}
-                                {status.lastGenerationAt
-                                    ? new Date(status.lastGenerationAt).toLocaleString()
-                                    : "Never"}
-                            </span>
-                            {status.lastGenerationError && (
-                                <span className="text-red-600">
-                                    Last error: {status.lastGenerationError}
-                                </span>
-                            )}
-                        </div>
-
-                        <div className="mt-6">
-                            <h3 className="text-sm font-semibold text-slate-800 mb-3">
-                                Recently Generated Tasks
-                            </h3>
-                            {status.recentTasks.length === 0 ? (
-                                <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-sm text-slate-500">
-                                    No tasks generated yet. Configure your learning goals and click &ldquo;Generate Micro-Tasks&rdquo;.
-                                </div>
-                            ) : (
-                                <div className="space-y-3">
-                                    {status.recentTasks.map((task) => (
-                                        <div
-                                            key={task.task_id}
-                                            className="rounded-lg border border-slate-200 p-4 bg-slate-50/40"
-                                        >
-                                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                                                <span className="text-xs font-semibold text-forest-600">
-                                                    {task.target_domain} • {task.task_type} • {task.estimated_duration_sec}s
-                                                </span>
-                                                <span className="text-[11px] uppercase tracking-wide px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-medium">
-                                                    {task.status}
-                                                </span>
-                                            </div>
-                                            <p className="text-sm font-medium text-slate-900">{task.prompt}</p>
-                                            {task.code_snippet && (
-                                                <pre className="mt-2 rounded bg-slate-900 text-slate-100 text-xs p-2.5 overflow-x-auto">
-                                                    <code>{task.code_snippet}</code>
-                                                </pre>
-                                            )}
-                                        </div>
-                                    ))}
-                                </div>
-                            )}
-                        </div>
-                    </>
-                ) : null}
             </section>
 
-            {/* Chrome Extension Sync Bridge */}
-            <section className="bg-white border border-slate-200 rounded-xl p-6">
-                <h3 className="text-base font-semibold text-slate-900">
-                    Connect Chrome Extension Task Vault
-                </h3>
-                <p className="text-sm text-slate-500 mt-1">
-                    Paste your ScrollShift Extension ID from <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">chrome://extensions</code> to push your account ID and sync cached tasks into IndexedDB.
-                </p>
-                <div className="mt-4 flex flex-col sm:flex-row gap-3">
-                    <input
-                        type="text"
-                        value={extensionId}
-                        onChange={(e) => setExtensionId(e.target.value)}
-                        placeholder="e.g. abcdefghijklmnopqrstuvwxyzabcdef"
-                        className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                    />
-                    <button
-                        type="button"
-                        onClick={handleSyncExtension}
-                        className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800"
-                    >
-                        Link & Sync Extension
-                    </button>
-                </div>
-                {extMessage && (
-                    <p className="mt-3 text-xs text-slate-600">{extMessage}</p>
-                )}
-            </section>
+            {/* Browser Extension Setup & Status */}
+            <BrowserExtensionSection user={user} />
         </div>
     );
 }

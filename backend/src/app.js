@@ -76,13 +76,6 @@ export function createApp({
             nowFn: nowFn ? () => new Date(nowFn()) : undefined
         });
 
-    const scheduleSyncService =
-        services.scheduleSyncService ||
-        createScheduleSyncService({
-            calendarService,
-            defaultTimezone: resolvedTimezone
-        });
-
     const geminiService =
         services.geminiService ||
         createGeminiService({
@@ -97,7 +90,24 @@ export function createApp({
             nowFn: nowFn ? () => new Date(nowFn()) : undefined
         });
 
-    const analyticsService = services.analyticsService || createAnalyticsService();
+    const scheduleSyncService =
+        services.scheduleSyncService ||
+        createScheduleSyncService({
+            calendarService,
+            defaultTimezone: resolvedTimezone,
+            onScheduleSynced: ({ db: syncDb, userId }) =>
+                taskGenerationService.triggerReplenishmentAsync(syncDb, {
+                    userId,
+                    trigger: "schedule_sync"
+                })
+        });
+
+    const analyticsService =
+        services.analyticsService ||
+        createAnalyticsService({
+            nowFn: nowFn ? () => new Date(nowFn()) : undefined,
+            defaultTimezone: resolvedTimezone
+        });
 
     const app = express();
 

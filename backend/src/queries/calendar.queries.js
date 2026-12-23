@@ -86,6 +86,33 @@ export async function getSelectedCalendarIds(db, userId) {
 }
 
 /**
+ * Deletes all persisted calendar blocks for a user (used when disconnecting Google Calendar).
+ */
+export async function deleteCalendarBlocksForUser(db, userId) {
+    const result = await db.query(
+        `DELETE FROM calendar_blocks
+         WHERE user_id = $1
+         RETURNING event_id`,
+        [userId]
+    );
+
+    return result.rows.length;
+}
+
+/**
+ * Resets the user's saved Google Calendar selection back to NULL (default primary).
+ */
+export async function clearSelectedCalendarIds(db, userId) {
+    await db.query(
+        `UPDATE users
+         SET selected_calendar_ids = NULL,
+             updated_at = NOW()
+         WHERE user_id = $1`,
+        [userId]
+    );
+}
+
+/**
  * Persists the user's selected Google Calendar IDs (non-empty array of strings) on `users`.
  */
 export async function saveSelectedCalendarIds(db, { userId, calendarIds }) {

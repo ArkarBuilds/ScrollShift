@@ -156,6 +156,33 @@ export async function updateMicroTaskStatus(db, { userId, taskId, status }) {
     return result.rows[0] || null;
 }
 
+export async function deleteAvailableTasksForOtherDomain(db, { userId, targetDomain }) {
+    const result = await db.query(
+        `DELETE FROM micro_tasks
+         WHERE user_id = $1
+           AND status = 'available'
+           AND LOWER(target_domain) <> LOWER($2)
+         RETURNING task_id`,
+        [userId, targetDomain]
+    );
+
+    return result.rows.length;
+}
+
+export async function getResolvedTaskStatusesForUser(db, { userId, limit = 100 } = {}) {
+    const result = await db.query(
+        `SELECT task_id, status, updated_at
+         FROM micro_tasks
+         WHERE user_id = $1
+           AND status IN ('completed', 'dismissed')
+         ORDER BY updated_at DESC
+         LIMIT $2`,
+        [userId, limit]
+    );
+
+    return result.rows;
+}
+
 export async function markTasksAsSynced(db, { userId, taskIds }) {
     if (!Array.isArray(taskIds) || taskIds.length === 0) {
         return [];

@@ -28,7 +28,7 @@ export function createApiRouter({
     const router = Router();
 
     router.use("/health", createHealthRoutes({ db }));
-    router.use("/users", createUserRoutes({ db }));
+    router.use("/users", createUserRoutes({ db, taskGenerationService }));
 
     if (googleOAuthService && tokenService) {
         router.use("/auth", createAuthRoutes({ db, googleOAuthService, tokenService }));

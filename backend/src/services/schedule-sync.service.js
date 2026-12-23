@@ -42,7 +42,8 @@ function isCalendarSelected(calendar, savedCalendarIds) {
  */
 export function createScheduleSyncService({
     calendarService,
-    defaultTimezone = "Asia/Kuala_Lumpur"
+    defaultTimezone = "Asia/Kuala_Lumpur",
+    onScheduleSynced = null
 }) {
     async function listUserCalendars(db, { userId }) {
         const [calendars, savedCalendarIds] = await Promise.all([
@@ -137,6 +138,13 @@ export function createScheduleSyncService({
             rangeEnd: matrix.rangeEnd,
             blocks: matrix.blocks
         });
+
+        // Trigger asynchronous background exercise preparation when new learning windows exist.
+        if (typeof onScheduleSynced === "function" && matrix.unallocatedBlocks.length > 0) {
+            Promise.resolve()
+                .then(() => onScheduleSynced({ db, userId }))
+                .catch(() => {});
+        }
 
         return {
             status: "synced",

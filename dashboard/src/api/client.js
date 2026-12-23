@@ -96,7 +96,21 @@ export const api = {
         if (status) params.set("status", status);
         return apiRequest(`/api/tasks/history?${params.toString()}`, { userId });
     },
+    updateTaskStatus: (userId, taskId, status) =>
+        apiRequest(`/api/tasks/${encodeURIComponent(taskId)}/status`, {
+            method: "PATCH",
+            userId,
+            body: { status }
+        }),
 
-    // Behavioural Analytics (WP2 F7)
-    getAnalytics: (userId) => apiRequest("/api/telemetry/analytics", { userId })
+    // Behavioural Analytics & Telemetry (WP2 F7)
+    getAnalytics: (userId, { range, timezone } = {}) => {
+        const params = new URLSearchParams();
+        if (range) params.set("range", range);
+        if (timezone) params.set("timezone", timezone);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        return apiRequest(`/api/telemetry/analytics${qs}`, { userId });
+    },
+    recordTelemetryEvent: (userId, payload) =>
+        apiRequest("/api/telemetry/events", { method: "POST", userId, body: payload })
 };
