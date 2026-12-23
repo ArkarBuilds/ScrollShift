@@ -15,7 +15,6 @@ const {
     TASK_STORE_NAME,
     TASK_CACHE_STATUS,
     TASK_SOURCE,
-    LOCAL_SEED_TASKS,
     TaskVaultError,
     normalizeMicroTask,
     buildCacheRecord,
@@ -23,18 +22,61 @@ const {
     applyTaskStatus,
     selectAvailableTask,
     toMicroTaskPayload,
-    getLocalFallbackTask,
     openTaskVault,
     initTaskVault,
+    cleanupLegacyFallbackTasks,
     insertTasks,
     upsertTasks,
-    seedLocalTasks,
     getAvailableTask,
     getTask,
     getAllTasks,
+    DEFAULT_SKIP_COOLDOWN_MS,
     markTaskStatus,
+    markTaskSkipped,
     closeTaskVault
 } = require("../task-vault.js");
+
+const SAMPLE_BACKEND_TASKS = [
+    {
+        task_id: "gemini_js_001",
+        user_id: null,
+        target_domain: "JavaScript",
+        skill_tier: "Week_1_Recall",
+        task_type: "multiple_choice",
+        prompt: "What is the output of `typeof null` in JavaScript?",
+        code_snippet: "console.log(typeof null);",
+        options: ["\"null\"", "\"object\"", "\"undefined\"", "\"boolean\""],
+        expected_answer: "\"object\"",
+        estimated_duration_sec: 15,
+        target_workspace_uri: "vscode://"
+    },
+    {
+        task_id: "gemini_js_002",
+        user_id: null,
+        target_domain: "JavaScript",
+        skill_tier: "Week_1_Recall",
+        task_type: "multiple_choice",
+        prompt: "What does `[1, 2, 3].length` return?",
+        code_snippet: "console.log([1, 2, 3].length);",
+        options: ["2", "3", "4", "undefined"],
+        expected_answer: "3",
+        estimated_duration_sec: 15,
+        target_workspace_uri: "vscode://"
+    },
+    {
+        task_id: "gemini_js_003",
+        user_id: null,
+        target_domain: "JavaScript",
+        skill_tier: "Week_1_Recall",
+        task_type: "multiple_choice",
+        prompt: "What is the result of `\"5\" + 2` in JavaScript?",
+        code_snippet: "console.log(\"5\" + 2);",
+        options: ["7", "\"52\"", "NaN", "TypeError"],
+        expected_answer: "\"52\"",
+        estimated_duration_sec: 15,
+        target_workspace_uri: "vscode://"
+    }
+];
 
 // ---------------------------------------------------------------------------
 // Minimal in-memory IndexedDB mock supporting the API used by task-vault.js.
@@ -209,6 +251,15 @@ function createFakeIndexedDB({ failOpen = false, failTransaction = false, failPu
                                     return key;
                                 });
                             },
+                            delete(key) {
+                                return schedule(() => {
+                                    if (mode !== "readwrite") {
+                                        throw makeDomError("ReadOnlyError", "Transaction is readonly");
+                                    }
+                                    storeMeta.records.delete(key);
+                                    return undefined;
+                                });
+                            },
                             put(value) {
                                 return schedule(() => {
                                     if (mode !== "readwrite") {
@@ -220,6 +271,15 @@ function createFakeIndexedDB({ failOpen = false, failTransaction = false, failPu
                                     const key = value[storeMeta.keyPath];
                                     storeMeta.records.set(key, structuredClone(value));
                                     return key;
+                                });
+                            },
+                            delete(key) {
+                                return schedule(() => {
+                                    if (mode !== "readwrite") {
+                                        throw makeDomError("ReadOnlyError", "Transaction is readonly");
+                                    }
+                                    storeMeta.records.delete(key);
+                                    return undefined;
                                 });
                             },
                             index(indexName) {
@@ -376,8 +436,8 @@ test("normalizeMicroTask handles flat, Listing 3.1 nested, and WP2 row shapes", 
 });
 
 test("buildCacheRecord, mergeTaskRecord, and applyTaskStatus preserve lifecycle timestamps", () => {
-    const payload = normalizeMicroTask(LOCAL_SEED_TASKS[0]);
-    const record = buildCacheRecord(payload, { source: TASK_SOURCE.SEED, now: 1000 });
+    const payload = normalizeMicroTask(SAMPLE_BACKEND_TASKS[0]);
+    const record = buildCacheRecord(payload, { source: TASK_SOURCE.BACKEND, now: 1000 });
     assert.equal(record.cache_status, TASK_CACHE_STATUS.AVAILABLE);
     assert.equal(record.cached_at, 1000);
     assert.equal(record.consumed_at, null);
@@ -423,29 +483,32 @@ test("selectAvailableTask filters by status/criteria and picks oldest determinis
     assert.equal(selectAvailableTask(records, { targetDomain: "Rust" }), null);
 });
 
-test("toMicroTaskPayload strips cache metadata and getLocalFallbackTask matches fallback_js_001", () => {
-    const record = buildCacheRecord(normalizeMicroTask(LOCAL_SEED_TASKS[0]), { source: TASK_SOURCE.SEED, now: 100 });
+test("toMicroTaskPayload strips cache metadata and selectAvailableTask excludes legacy seed tasks", () => {
+    const record = buildCacheRecord(normalizeMicroTask(SAMPLE_BACKEND_TASKS[0]), { source: TASK_SOURCE.BACKEND, now: 100 });
     const payload = toMicroTaskPayload(record);
 
-    assert.equal(payload.task_id, "fallback_js_001");
+    assert.equal(payload.task_id, "gemini_js_001");
     assert.equal("cache_status" in payload, false);
     assert.equal("cached_at" in payload, false);
 
-    const fallback = getLocalFallbackTask();
-    assert.equal(fallback.task_id, "fallback_js_001");
-    assert.equal(fallback.prompt, "What is the output of `typeof null` in JavaScript?");
+    const legacySeedRecord = buildCacheRecord(
+        normalizeMicroTask({ ...SAMPLE_BACKEND_TASKS[1], task_id: "fallback_js_001" }),
+        { source: TASK_SOURCE.SEED, now: 50 }
+    );
+    assert.equal(selectAvailableTask([legacySeedRecord]), null);
+    assert.equal(selectAvailableTask([legacySeedRecord, record]).task_id, "gemini_js_001");
 });
 
 // ---------------------------------------------------------------------------
 // 2. IndexedDB vault operations (via in-memory IndexedDB mock)
 // ---------------------------------------------------------------------------
 
-test("initTaskVault creates micro_tasks store, required indexes, and seeds without duplicates", async () => {
+test("initTaskVault creates micro_tasks store and required indexes without seeding hardcoded fallback tasks", async () => {
     const fakeIDB = createFakeIndexedDB();
 
     await withMockIndexedDB(fakeIDB, async () => {
-        const first = await initTaskVault();
-        assert.deepEqual(first, { inserted: 4, existing: 0, skipped: 0 });
+        const db = await initTaskVault();
+        assert.ok(db);
 
         const dbMeta = fakeIDB._getDatabaseMeta(TASK_VAULT_DB_NAME);
         assert.ok(dbMeta);
@@ -460,14 +523,9 @@ test("initTaskVault creates micro_tasks store, required indexes, and seeds witho
         assert.ok(storeMeta.indexes.has("task_type"));
         assert.ok(storeMeta.indexes.has("cache_status"));
 
-        // Re-running seeding must not duplicate records or overwrite existing status.
-        await markTaskStatus("fallback_js_001", TASK_CACHE_STATUS.COMPLETED, 5000);
-        const second = await seedLocalTasks(6000);
-        assert.deepEqual(second, { inserted: 0, existing: 4, skipped: 0 });
-
         const all = await getAllTasks();
-        assert.equal(all.length, 4);
-        assert.equal((await getTask("fallback_js_001")).cache_status, TASK_CACHE_STATUS.COMPLETED);
+        assert.equal(all.length, 0);
+        assert.equal(await getAvailableTask(), null);
     });
 });
 
@@ -512,14 +570,14 @@ test("closing and reopening vault simulates a service-worker restart without los
 
     await withMockIndexedDB(fakeIDB, async () => {
         await initTaskVault();
-        await markTaskStatus("fallback_js_001", TASK_CACHE_STATUS.COMPLETED, 1234);
+        await insertTasks(SAMPLE_BACKEND_TASKS, { source: TASK_SOURCE.BACKEND, now: 1000 });
+        await markTaskStatus("gemini_js_001", TASK_CACHE_STATUS.COMPLETED, 1234);
 
         await closeTaskVault();
 
-        const afterRestart = await initTaskVault();
-        assert.deepEqual(afterRestart, { inserted: 0, existing: 4, skipped: 0 });
-        assert.equal((await getTask("fallback_js_001")).cache_status, TASK_CACHE_STATUS.COMPLETED);
-        assert.equal((await getAvailableTask()).task_id, "fallback_js_002");
+        await initTaskVault();
+        assert.equal((await getTask("gemini_js_001")).cache_status, TASK_CACHE_STATUS.COMPLETED);
+        assert.equal((await getAvailableTask()).task_id, "gemini_js_002");
     });
 });
 
@@ -535,16 +593,17 @@ test("task vault handles missing indexedDB, open errors, ConstraintError, and ab
     });
 
     await withMockIndexedDB(createFakeIndexedDB({ forceConstraintOnAdd: true }), async () => {
-        const summary = await insertTasks([LOCAL_SEED_TASKS[0]], { source: TASK_SOURCE.SEED, now: 100 });
+        const summary = await insertTasks([SAMPLE_BACKEND_TASKS[0]], { source: TASK_SOURCE.BACKEND, now: 100 });
         assert.deepEqual(summary, { inserted: 0, existing: 1, skipped: 0 });
     });
 
     const failingPutIDB = createFakeIndexedDB({ failPut: true });
     await withMockIndexedDB(failingPutIDB, async () => {
         await initTaskVault();
-        await assert.rejects(() => markTaskStatus("fallback_js_001", TASK_CACHE_STATUS.COMPLETED, 200), TaskVaultError);
+        await insertTasks([SAMPLE_BACKEND_TASKS[0]], { source: TASK_SOURCE.BACKEND, now: 100 });
+        await assert.rejects(() => markTaskStatus("gemini_js_001", TASK_CACHE_STATUS.COMPLETED, 200), TaskVaultError);
         // Aborted transaction must leave the original record intact.
-        assert.equal((await getTask("fallback_js_001")).cache_status, TASK_CACHE_STATUS.AVAILABLE);
+        assert.equal((await getTask("gemini_js_001")).cache_status, TASK_CACHE_STATUS.AVAILABLE);
     });
 });
 
@@ -664,12 +723,13 @@ function createServiceWorkerHarness({ storageData = {}, indexedDBFactory = creat
     };
 }
 
-test("background integration: new session fetches & consumes task, reload resumes same task, outcomes update vault", async () => {
+test("background integration: new session fetches & consumes cached Gemini task, reload resumes same task, outcomes update vault", async () => {
     const MIN = 60 * 1000;
     const sw = createServiceWorkerHarness();
     await sw.fireInstalled();
+    await sw.prefetch(SAMPLE_BACKEND_TASKS);
 
-    // 1. Enter Shorts -> retrieves fallback_js_001 and marks it consumed.
+    // 1. Enter Shorts -> retrieves gemini_js_001 and marks it consumed.
     const d1 = await sw.sendMessage({
         type: "FEED_ENTERED",
         feedType: "YOUTUBE_SHORTS",
@@ -677,50 +737,50 @@ test("background integration: new session fetches & consumes task, reload resume
     }, 1);
     assert.equal(d1.isNewSession, true);
     assert.equal(d1.showIntervention, true);
-    assert.equal(d1.task.task_id, "fallback_js_001");
-    assert.equal((await sw.getVaultTask("fallback_js_001")).cache_status, "consumed");
-    assert.equal((await sw.getVaultTask("fallback_js_002")).cache_status, "available");
+    assert.equal(d1.task.task_id, "gemini_js_001");
+    assert.equal((await sw.getVaultTask("gemini_js_001")).cache_status, "consumed");
+    assert.equal((await sw.getVaultTask("gemini_js_002")).cache_status, "available");
 
-    // 2. Reload while pending -> resumes fallback_js_001 without touching fallback_js_002.
+    // 2. Reload while pending -> resumes gemini_js_001 without touching gemini_js_002.
     await sw.sendMessage({ type: "FEED_EXITED" }, 1);
     sw.advance(5_000);
     const d2 = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
     assert.equal(d2.isNewSession, false);
     assert.equal(d2.resumed, true);
-    assert.equal(d2.task.task_id, "fallback_js_001");
-    assert.equal((await sw.getVaultTask("fallback_js_002")).cache_status, "available");
+    assert.equal(d2.task.task_id, "gemini_js_001");
+    assert.equal((await sw.getVaultTask("gemini_js_002")).cache_status, "available");
 
     // 3. Complete task -> vault record becomes completed.
     const completeRes = await sw.sendMessage({
         type: "TASK_COMPLETED",
         sessionId: d1.sessionId,
-        taskId: "fallback_js_001"
+        taskId: "gemini_js_001"
     }, 1);
     assert.equal(completeRes.accepted, true);
-    assert.equal((await sw.getVaultTask("fallback_js_001")).cache_status, "completed");
+    assert.equal((await sw.getVaultTask("gemini_js_001")).cache_status, "completed");
 
-    // 4. Re-enter within 10 min -> no intervention, no extra task consumed.
+    // 4. Re-enter within inactivity window -> no intervention, no extra task consumed.
     await sw.sendMessage({ type: "FEED_EXITED" }, 1);
-    sw.advance(2 * MIN);
+    sw.advance(30_000);
     const d3 = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "INSTAGRAM_REELS" }, 1);
     assert.equal(d3.showIntervention, false);
-    assert.equal((await sw.getVaultTask("fallback_js_002")).cache_status, "available");
+    assert.equal((await sw.getVaultTask("gemini_js_002")).cache_status, "available");
 
-    // 5. Leave >10 min -> new session gets fallback_js_002; dismissing marks dismissed (never completed).
+    // 5. Leave past inactivity window -> new session gets gemini_js_002; dismissing marks dismissed (never completed).
     await sw.sendMessage({ type: "FEED_EXITED" }, 1);
     sw.advance(11 * MIN);
     const d4 = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "TIKTOK_FEED" }, 2);
     assert.equal(d4.isNewSession, true);
-    assert.equal(d4.task.task_id, "fallback_js_002");
-    assert.equal((await sw.getVaultTask("fallback_js_002")).cache_status, "consumed");
+    assert.equal(d4.task.task_id, "gemini_js_002");
+    assert.equal((await sw.getVaultTask("gemini_js_002")).cache_status, "consumed");
 
     const dismissRes = await sw.sendMessage({
         type: "TASK_DISMISSED",
         sessionId: d4.sessionId,
-        taskId: "fallback_js_002"
+        taskId: "gemini_js_002"
     }, 2);
     assert.equal(dismissRes.accepted, true);
-    assert.equal((await sw.getVaultTask("fallback_js_002")).cache_status, "dismissed");
+    assert.equal((await sw.getVaultTask("gemini_js_002")).cache_status, "dismissed");
 
     // 6. Simulate service-worker restart (new VM, same storage & IndexedDB, no onInstalled).
     const swRestarted = createServiceWorkerHarness({
@@ -730,32 +790,22 @@ test("background integration: new session fetches & consumes task, reload resume
     });
     const d5 = await swRestarted.sendMessage({ type: "FEED_ENTERED", feedType: "REDDIT_FEED" }, 3);
     assert.equal(d5.isNewSession, true);
-    assert.equal(d5.task.task_id, "fallback_js_003");
-    assert.equal((await swRestarted.getVaultTask("fallback_js_001")).cache_status, "completed");
-    assert.equal((await swRestarted.getVaultTask("fallback_js_002")).cache_status, "dismissed");
-    assert.equal((await swRestarted.getVaultTask("fallback_js_003")).cache_status, "consumed");
+    assert.equal(d5.task.task_id, "gemini_js_003");
+    assert.equal((await swRestarted.getVaultTask("gemini_js_001")).cache_status, "completed");
+    assert.equal((await swRestarted.getVaultTask("gemini_js_002")).cache_status, "dismissed");
+    assert.equal((await swRestarted.getVaultTask("gemini_js_003")).cache_status, "consumed");
 });
 
-test("background integration: exhausted vault uses fallback without overwriting history, and prefetch scaffold works", async () => {
+test("background integration: exhausted vault returns null task gracefully without inventing fallback tasks", async () => {
     const MIN = 60 * 1000;
     const sw = createServiceWorkerHarness();
     await sw.fireInstalled();
 
-    // Complete all 4 seeded tasks across 4 sessions.
-    for (let i = 1; i <= 4; i++) {
-        const d = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
-        assert.equal(d.task.task_id, `fallback_js_00${i}`);
-        await sw.sendMessage({ type: "TASK_COMPLETED", sessionId: d.sessionId, taskId: d.task.task_id }, 1);
-        await sw.sendMessage({ type: "FEED_EXITED" }, 1);
-        sw.advance(11 * MIN);
-    }
-
-    // 5th session: vault empty -> falls back to fallback_js_001; dismissing must NOT overwrite "completed".
-    const dFallback = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
-    assert.equal(dFallback.isNewSession, true);
-    assert.equal(dFallback.task.task_id, "fallback_js_001");
-    await sw.sendMessage({ type: "TASK_DISMISSED", sessionId: dFallback.sessionId, taskId: "fallback_js_001" }, 1);
-    assert.equal((await sw.getVaultTask("fallback_js_001")).cache_status, "completed");
+    // Empty vault does not invent fallback_js_001.
+    const dEmpty = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
+    assert.equal(dEmpty.isNewSession, true);
+    assert.equal(dEmpty.showIntervention, true);
+    assert.equal(dEmpty.task, null);
 
     // Pre-fetch placeholder with no backend returns not_configured.
     assert.deepEqual({ ...(await sw.prefetch()) }, { status: "not_configured", inserted: 0, updated: 0, skipped: 0 });
@@ -766,9 +816,15 @@ test("background integration: exhausted vault uses fallback without overwriting 
     ]);
     assert.deepEqual({ ...synced }, { status: "synced", inserted: 1, updated: 0, skipped: 0 });
     assert.equal((await sw.getVaultTask("gemini_001")).cache_status, "available");
+
+    await sw.sendMessage({ type: "FEED_EXITED" }, 1);
+    sw.advance(11 * MIN);
+
+    const dLoaded = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
+    assert.equal(dLoaded.task.task_id, "gemini_001");
 });
 
-test("background integration: IndexedDB failure fails safely without corrupting session state", async () => {
+test("background integration: IndexedDB failure fails safely without corrupting session state or fabricating tasks", async () => {
     const sw = createServiceWorkerHarness({
         indexedDBFactory: createFakeIndexedDB({ failOpen: true })
     });
@@ -776,17 +832,16 @@ test("background integration: IndexedDB failure fails safely without corrupting 
     const d = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
     assert.equal(d.isNewSession, true);
     assert.equal(d.showIntervention, true);
-    assert.equal(d.task.task_id, "fallback_js_001");
+    assert.equal(d.task, null);
     assert.equal(sw.storageData.feedSessionState.session.intervention.status, "pending");
 
-    // Task outcome still succeeds and updates session state even when IndexedDB is unavailable.
     const outcome = await sw.sendMessage({
-        type: "TASK_COMPLETED",
+        type: "TASK_DISMISSED",
         sessionId: d.sessionId,
-        taskId: "fallback_js_001"
+        taskId: null
     }, 1);
     assert.equal(outcome.accepted, true);
-    assert.equal(sw.storageData.feedSessionState.session.intervention.status, "completed");
+    assert.equal(sw.storageData.feedSessionState.session.intervention.status, "dismissed");
 });
 
 test("background integration: WP2 backend sync caches Gemini tasks, prefers them over seed tasks, and reports outcomes", async () => {
@@ -1060,4 +1115,162 @@ test("background integration: SUBMIT_TASK_ANSWER evaluates via centralised backe
     assert.equal(sw.storageData.feedSessionState.session.intervention.status, "completed");
     assert.equal(evalCalls.length, 3);
     assert.equal(evalCalls[2].source, "extension");
+});
+
+test("skip-for-now retains task as available with cooldown, avoids immediate repeat, and allows later re-delivery", async () => {
+    closeTaskVault();
+    globalThis.indexedDB = createFakeIndexedDB();
+
+    await initTaskVault();
+    await insertTasks(
+        [
+            {
+                task_id: "skip_t1",
+                target_domain: "JavaScript",
+                skill_tier: "Week_1_Recall",
+                task_type: "concept_recall",
+                prompt: "First task",
+                expected_answer: "1"
+            },
+            {
+                task_id: "skip_t2",
+                target_domain: "JavaScript",
+                skill_tier: "Week_1_Recall",
+                task_type: "concept_recall",
+                prompt: "Second task",
+                expected_answer: "2"
+            }
+        ],
+        { source: TASK_SOURCE.BACKEND, now: 1000 }
+    );
+
+    // Present skip_t1 -> consumed -> user clicks Skip for now at t = 2000
+    await markTaskStatus("skip_t1", TASK_CACHE_STATUS.CONSUMED, 1500);
+    assert.equal(await markTaskSkipped("skip_t1", 2000), true);
+
+    const skippedRecord = await getTask("skip_t1");
+    assert.equal(skippedRecord.cache_status, TASK_CACHE_STATUS.AVAILABLE);
+    assert.equal(skippedRecord.consumed_at, null);
+    assert.equal(skippedRecord.resolved_at, null);
+    assert.equal(skippedRecord.skipped_at, 2000);
+
+    // Next selection within cooldown picks skip_t2 instead of repeating skip_t1
+    const nextWithinCooldown = await getAvailableTask({ now: 3000 });
+    assert.equal(nextWithinCooldown.task_id, "skip_t2");
+
+    // Once skip_t2 is also skipped (or completed), skip_t1 is eligible again
+    await markTaskSkipped("skip_t2", 3500);
+    const afterCooldown = selectAvailableTask(
+        [skippedRecord, await getTask("skip_t2")],
+        { now: 2000 + DEFAULT_SKIP_COOLDOWN_MS + 1 }
+    );
+    assert.equal(afterCooldown.task_id, "skip_t1");
+
+    await markTaskStatus("skip_t2", TASK_CACHE_STATUS.COMPLETED, 4000);
+    const onlySkippedLeft = await getAvailableTask({ now: 5000 });
+    assert.equal(onlySkippedLeft.task_id, "skip_t1");
+    closeTaskVault();
+});
+
+test("cleanupLegacyFallbackTasks removes legacy fallback_js_ and seed records while preserving Gemini tasks and history", async () => {
+    const fakeIDB = createFakeIndexedDB();
+
+    await withMockIndexedDB(fakeIDB, async () => {
+        await initTaskVault();
+
+        // Insert legacy fallback records (both fallback_js_ prefix and seed source)
+        await insertTasks(
+            [
+                { task_id: "fallback_js_001", target_domain: "JavaScript", skill_tier: "Week_1_Recall", task_type: "multiple_choice", prompt: "Legacy 1", expected_answer: "1" },
+                { task_id: "fallback_js_002", target_domain: "JavaScript", skill_tier: "Week_1_Recall", task_type: "multiple_choice", prompt: "Legacy 2", expected_answer: "2" },
+                { task_id: "legacy_seed_other", target_domain: "JavaScript", skill_tier: "Week_1_Recall", task_type: "multiple_choice", prompt: "Legacy Seed", expected_answer: "3" }
+            ],
+            { source: TASK_SOURCE.SEED, now: 1000 }
+        );
+
+        // Insert legitimate Gemini/backend tasks in available, completed, dismissed, and skipped states
+        await insertTasks(
+            [
+                { task_id: "gem-avail", user_id: "u1", target_domain: "Backend Development", skill_tier: "Week_1_Recall", task_type: "concept_recall", prompt: "Gemini available", expected_answer: "a" },
+                { task_id: "gem-comp", user_id: "u1", target_domain: "Backend Development", skill_tier: "Week_1_Recall", task_type: "concept_recall", prompt: "Gemini completed", expected_answer: "b" },
+                { task_id: "gem-dism", user_id: "u1", target_domain: "Backend Development", skill_tier: "Week_1_Recall", task_type: "concept_recall", prompt: "Gemini dismissed", expected_answer: "c" },
+                { task_id: "gem-skip", user_id: "u1", target_domain: "Backend Development", skill_tier: "Week_1_Recall", task_type: "concept_recall", prompt: "Gemini skipped", expected_answer: "d" }
+            ],
+            { source: TASK_SOURCE.BACKEND, now: 2000 }
+        );
+        await markTaskStatus("gem-comp", TASK_CACHE_STATUS.COMPLETED, 2100);
+        await markTaskStatus("gem-dism", TASK_CACHE_STATUS.DISMISSED, 2200);
+        await markTaskSkipped("gem-skip", 2300);
+
+        // Re-initializing vault runs cleanup idempotently
+        await closeTaskVault();
+        await initTaskVault();
+
+        assert.equal(await getTask("fallback_js_001"), null);
+        assert.equal(await getTask("fallback_js_002"), null);
+        assert.equal(await getTask("legacy_seed_other"), null);
+
+        assert.equal((await getTask("gem-avail")).cache_status, TASK_CACHE_STATUS.AVAILABLE);
+        assert.equal((await getTask("gem-comp")).cache_status, TASK_CACHE_STATUS.COMPLETED);
+        assert.equal((await getTask("gem-dism")).cache_status, TASK_CACHE_STATUS.DISMISSED);
+        const skipped = await getTask("gem-skip");
+        assert.equal(skipped.cache_status, TASK_CACHE_STATUS.AVAILABLE);
+        assert.equal(skipped.skipped_at, 2300);
+
+        // Running cleanup again is safe and deletes 0 records
+        const secondPass = await cleanupLegacyFallbackTasks();
+        assert.deepEqual(secondPass, { deleted: 0 });
+        assert.equal((await getAllTasks()).length, 4);
+    });
+});
+
+test("selectAvailableTask filters by latest targetDomain case-insensitively without deleting historical tasks", () => {
+    const records = [
+        {
+            task_id: "old_be_avail",
+            user_id: "u1",
+            target_domain: "Backend Development",
+            skill_tier: "Week_1_Recall",
+            task_type: "concept_recall",
+            cache_status: TASK_CACHE_STATUS.AVAILABLE,
+            source: TASK_SOURCE.BACKEND,
+            cached_at: 100
+        },
+        {
+            task_id: "old_be_comp",
+            user_id: "u1",
+            target_domain: "Backend Development",
+            skill_tier: "Week_1_Recall",
+            task_type: "concept_recall",
+            cache_status: TASK_CACHE_STATUS.COMPLETED,
+            source: TASK_SOURCE.BACKEND,
+            cached_at: 50
+        },
+        {
+            task_id: "new_dsa_avail",
+            user_id: "u1",
+            target_domain: "Data Structures & Algorithms",
+            skill_tier: "Week_1_Recall",
+            task_type: "concept_recall",
+            cache_status: TASK_CACHE_STATUS.AVAILABLE,
+            source: TASK_SOURCE.BACKEND,
+            cached_at: 200
+        }
+    ];
+
+    // Even before reconcileBackendVault prunes old_be_avail, filtering by targetDomain excludes it.
+    const selected = selectAvailableTask(records, {
+        userId: "u1",
+        targetDomain: "data structures & algorithms",
+        allowSeedFallback: false
+    });
+    assert.equal(selected.task_id, "new_dsa_avail");
+
+    // If no new-domain tasks have arrived yet, old-domain available tasks are NOT selected.
+    const noneYet = selectAvailableTask([records[0], records[1]], {
+        userId: "u1",
+        targetDomain: "Data Structures & Algorithms",
+        allowSeedFallback: false
+    });
+    assert.equal(noneYet, null);
 });

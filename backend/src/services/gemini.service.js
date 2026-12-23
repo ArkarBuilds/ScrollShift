@@ -67,7 +67,7 @@ function deduplicateAcceptedAnswers(expectedAnswer, acceptedAnswers) {
  */
 export function buildMicroTaskPrompt(context) {
     const weekProfile = getShapingWeekProfile(context.shapingWeek);
-    const taskCount = Math.min(5, Math.max(1, Number(context.count) || 1));
+    const taskCount = Math.min(6, Math.max(1, Number(context.count) || 1));
 
     const existingPromptNote =
         Array.isArray(context.existingPrompts) && context.existingPrompts.length > 0

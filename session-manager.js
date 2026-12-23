@@ -15,7 +15,7 @@
 
 const SESSION_CONFIG = Object.freeze({
     // A new session starts if the user has been away from ALL targeted feeds longer than this.
-    INACTIVITY_LIMIT_MS: 1 * 60 * 1000,
+    INACTIVITY_LIMIT_MS: 10 * 60 * 1000,
     // A new session starts on the next feed entry once the session is this old (measured from startedAt).
     MAX_SESSION_DURATION_MS: 60 * 60 * 1000,
     // How often a visible feed tab reports that it is still active.
@@ -23,7 +23,9 @@ const SESSION_CONFIG = Object.freeze({
     // A registered tab that has not reported for this long is treated as gone (crash, sleep, lost exit event).
     ACTIVE_TAB_STALE_MS: 90 * 1000,
     // Brief gap allowed across immediate page reloads / tab switches without resetting continuous streak.
-    STREAK_RESET_GAP_MS: 60 * 1000
+    STREAK_RESET_GAP_MS: 60 * 1000,
+    // Maximum single micro-task attempt duration credited as T2 to prevent abandoned-tab inflation.
+    MAX_TASK_PRACTICE_MS: 10 * 60 * 1000
 });
 
 const INTERVENTION_STATUS = Object.freeze({
@@ -49,11 +51,20 @@ function createEmptyReflectionStreak() {
     };
 }
 
+function createEmptyTelemetryState() {
+    return {
+        t1PendingMs: 0,
+        t1SegmentStartAt: null,
+        lastT1TickAt: null
+    };
+}
+
 function createEmptySessionState() {
     return {
         session: null,
         activeTabs: {},
-        reflectionStreak: createEmptyReflectionStreak()
+        reflectionStreak: createEmptyReflectionStreak(),
+        telemetry: createEmptyTelemetryState()
     };
 }
 
@@ -65,7 +76,10 @@ function cloneState(state) {
         activeTabs: base.activeTabs ? structuredClone(base.activeTabs) : {},
         reflectionStreak: base.reflectionStreak
             ? structuredClone(base.reflectionStreak)
-            : createEmptyReflectionStreak()
+            : createEmptyReflectionStreak(),
+        telemetry: base.telemetry
+            ? structuredClone(base.telemetry)
+            : createEmptyTelemetryState()
     };
 }
 
@@ -85,13 +99,80 @@ function pruneStaleTabs(state, now, config = SESSION_CONFIG) {
             delete state.activeTabs[tabId];
         }
     }
-    if (Object.keys(state.activeTabs).length === 0 && state.reflectionStreak) {
-        state.reflectionStreak.lastTickAt = null;
+    if (Object.keys(state.activeTabs).length === 0) {
+        if (state.reflectionStreak) {
+            state.reflectionStreak.lastTickAt = null;
+        }
+        if (state.telemetry) {
+            state.telemetry.lastT1TickAt = null;
+        }
     }
 }
 
 function hasOtherActiveTabs(state, tabId) {
     return Object.keys(state.activeTabs).some((id) => id !== String(tabId));
+}
+
+function advanceDistractionTime(state, now, config = SESSION_CONFIG) {
+    const telemetry = state.telemetry || createEmptyTelemetryState();
+    state.telemetry = telemetry;
+
+    const hasActiveTabs = Object.keys(state.activeTabs).length > 0;
+    const interventionPending = state.session?.intervention?.status === INTERVENTION_STATUS.PENDING;
+    if (!hasActiveTabs || interventionPending) {
+        telemetry.lastT1TickAt = null;
+        return;
+    }
+
+    if (!Number.isFinite(telemetry.lastT1TickAt) || now <= telemetry.lastT1TickAt) {
+        telemetry.lastT1TickAt = now;
+        if (!Number.isFinite(telemetry.t1SegmentStartAt)) {
+            telemetry.t1SegmentStartAt = now;
+        }
+        return;
+    }
+
+    const rawDelta = Math.max(0, now - telemetry.lastT1TickAt);
+    const boundedDelta = Math.min(rawDelta, config.ACTIVE_TAB_STALE_MS);
+    if (!Number.isFinite(telemetry.t1SegmentStartAt)) {
+        telemetry.t1SegmentStartAt = telemetry.lastT1TickAt;
+    }
+    telemetry.t1PendingMs += boundedDelta;
+    telemetry.lastT1TickAt = now;
+}
+
+function drainPendingT1Telemetry(prevState, { minDurationMs = 1000, now = Date.now() } = {}) {
+    const state = cloneState(prevState);
+    const telemetry = state.telemetry;
+    if (!telemetry || !Number.isFinite(telemetry.t1PendingMs) || telemetry.t1PendingMs < minDurationMs) {
+        return { state, sessionPayload: null };
+    }
+
+    const durationMs = telemetry.t1PendingMs;
+    const startMs = Number.isFinite(telemetry.t1SegmentStartAt)
+        ? telemetry.t1SegmentStartAt
+        : Math.max(0, now - durationMs);
+    const endMs = Math.max(startMs, now);
+    const t1DistractionMin = Number((durationMs / 60_000).toFixed(2));
+
+    telemetry.t1PendingMs = 0;
+    telemetry.t1SegmentStartAt = Number.isFinite(telemetry.lastT1TickAt) ? now : null;
+
+    if (t1DistractionMin <= 0) {
+        return { state, sessionPayload: null };
+    }
+
+    return {
+        state,
+        sessionPayload: {
+            startTimestamp: new Date(startMs).toISOString(),
+            endTimestamp: new Date(endMs).toISOString(),
+            t1DistractionMin,
+            t2EducationalMin: 0,
+            t3WorkspaceMin: 0,
+            wlrFlag: false
+        }
+    };
 }
 
 function advanceContinuousStreak(state, now, config = SESSION_CONFIG) {
@@ -172,6 +253,7 @@ function evaluateFeedEntry(
     const wasAnyTabActive = Object.keys(state.activeTabs).length > 0;
     if (wasAnyTabActive) {
         advanceContinuousStreak(state, now, config);
+        advanceDistractionTime(state, now, config);
     } else {
         const streak = state.reflectionStreak;
         const resetGap = config.STREAK_RESET_GAP_MS ?? 60 * 1000;
@@ -294,6 +376,8 @@ function evaluateFeedEntry(
         }
     }
 
+    advanceDistractionTime(state, now, config);
+
     return { state, decision, events };
 }
 
@@ -324,6 +408,7 @@ function recordFeedHeartbeat(
     }
 
     advanceContinuousStreak(state, now, config);
+    advanceDistractionTime(state, now, config);
 
     state.activeTabs[key] = { feedType, lastSeenAt: now };
 
@@ -358,6 +443,7 @@ function recordFeedExit(prevState, { tabId, now }, config = SESSION_CONFIG) {
 
     if (wasRegistered) {
         advanceContinuousStreak(state, now, config);
+        advanceDistractionTime(state, now, config);
     }
 
     delete state.activeTabs[key];
@@ -370,6 +456,7 @@ function recordFeedExit(prevState, { tabId, now }, config = SESSION_CONFIG) {
     if (Object.keys(state.activeTabs).length === 0) {
         state.reflectionStreak.lastTickAt = null;
         state.reflectionStreak.lastExitedAt = now;
+        state.telemetry.lastT1TickAt = null;
     }
 
     return { state, wasRegistered, continuousMs: state.reflectionStreak.continuousMs };
@@ -497,12 +584,32 @@ function resolveIntervention(
                 ? "TASK_BYPASSED"
                 : "TASK_DISMISSED";
 
+    const maxPracticeMs = SESSION_CONFIG.MAX_TASK_PRACTICE_MS || 10 * 60 * 1000;
+    const rawAttemptMs = Number.isFinite(intervention.presentedAt)
+        ? Math.max(0, now - intervention.presentedAt)
+        : 0;
+    const practiceDurationMs =
+        outcome === INTERVENTION_STATUS.COMPLETED ? Math.min(rawAttemptMs, maxPracticeMs) : 0;
+
+    if (
+        Object.keys(state.activeTabs || {}).length > 0 &&
+        !intervention.postTaskPending &&
+        state.telemetry
+    ) {
+        state.telemetry.lastT1TickAt = now;
+        if (!Number.isFinite(state.telemetry.t1SegmentStartAt)) {
+            state.telemetry.t1SegmentStartAt = now;
+        }
+    }
+
     const events = [{
         type: eventType,
         sessionId,
         taskId: intervention.taskId,
         feedType: intervention.feedType,
         timestamp: now,
+        presentedAt: intervention.presentedAt,
+        practiceDurationMs,
         responseLatencyMs: now - intervention.presentedAt
     }];
 
@@ -551,6 +658,8 @@ if (typeof module !== "undefined" && module.exports) {
         REFLECTION_CHOICE,
         createEmptySessionState,
         createEmptyReflectionStreak,
+        createEmptyTelemetryState,
+        drainPendingT1Telemetry,
         evaluateFeedEntry,
         recordFeedHeartbeat,
         recordFeedExit,

@@ -5,7 +5,9 @@ const assert = require("node:assert/strict");
 
 const {
     SESSION_CONFIG,
+    INTERVENTION_STATUS,
     createEmptySessionState,
+    drainPendingT1Telemetry,
     evaluateFeedEntry,
     recordFeedHeartbeat,
     recordFeedExit,
@@ -582,4 +584,105 @@ test("WP3 Batch 3: continuous streak tracking, Week 1-4 thresholds, leaving feed
         newSessionId: "s4-pivot"
     });
     assert.equal(pivoted.state.session.intervention.status, "pending");
+});
+
+test("WP3 Batch 5: T1 distraction duration tracks non-blocking browsing without multi-tab double-counting and drains idempotently, while T2 tracks real completed attempt duration only", () => {
+    const {
+        resolveProgressionProfile
+    } = require("../progression-config.js");
+    const ref = resolveProgressionProfile({ shapingWeek: 1 }).reflection;
+
+    // 1. Entry with pending intervention: waiting 45s before completing counts 45s of T2, 0s of T1
+    let state = createEmptySessionState();
+    const entered = evaluateFeedEntry(state, {
+        tabId: 1,
+        feedType: "YOUTUBE_SHORTS",
+        now: 0,
+        candidateTask: TASK,
+        newSessionId: "s-t12",
+        reflectionConfig: ref
+    });
+    state = entered.state;
+    assert.equal(state.telemetry.t1PendingMs, 0);
+
+    // Heartbeat while pending must not accumulate T1 distraction time
+    state = recordFeedHeartbeat(state, {
+        tabId: 1,
+        feedType: "YOUTUBE_SHORTS",
+        now: 30_000,
+        reflectionConfig: ref
+    }).state;
+    assert.equal(state.telemetry.t1PendingMs, 0);
+
+    // Complete task at t=45_000 -> practiceDurationMs = 45_000 (not estimated_duration_sec = 15s)
+    const completed = resolveIntervention(state, {
+        sessionId: "s-t12",
+        taskId: TASK.task_id,
+        outcome: INTERVENTION_STATUS.COMPLETED,
+        now: 45_000
+    });
+    assert.equal(completed.accepted, true);
+    assert.equal(completed.events[0].practiceDurationMs, 45_000);
+    state = completed.state;
+
+    // Duplicate completion attempt rejected -> 0 extra T2
+    const dup = resolveIntervention(state, {
+        sessionId: "s-t12",
+        taskId: TASK.task_id,
+        outcome: INTERVENTION_STATUS.COMPLETED,
+        now: 50_000
+    });
+    assert.equal(dup.accepted, false);
+
+    // Open second feed tab while scrolling -> no double-counting of T1
+    state = recordFeedHeartbeat(state, {
+        tabId: 1,
+        feedType: "YOUTUBE_SHORTS",
+        now: 75_000,
+        reflectionConfig: ref
+    }).state;
+    state = evaluateFeedEntry(state, {
+        tabId: 2,
+        feedType: "TIKTOK_FEED",
+        now: 75_000,
+        candidateTask: TASK,
+        newSessionId: "ignored",
+        reflectionConfig: ref
+    }).state;
+    state = recordFeedHeartbeat(state, {
+        tabId: 2,
+        feedType: "TIKTOK_FEED",
+        now: 105_000,
+        reflectionConfig: ref
+    }).state;
+
+    // Exit tab 1 (tab 2 stays active) -> T1 accumulated is 60_000ms (105_000 - 45_000)
+    state = recordFeedExit(state, { tabId: 1, now: 105_000 }).state;
+    state = recordFeedExit(state, { tabId: 2, now: 165_000 }).state;
+    assert.equal(state.telemetry.t1PendingMs, 120_000);
+
+    // Drain once -> 2.00 min T1; draining a second time emits null (no duplicate telemetry)
+    const firstDrain = drainPendingT1Telemetry(state, { minDurationMs: 1000, now: 165_000 });
+    assert.equal(firstDrain.sessionPayload.t1DistractionMin, 2);
+    assert.equal(firstDrain.sessionPayload.t2EducationalMin, 0);
+    const secondDrain = drainPendingT1Telemetry(firstDrain.state, { minDurationMs: 1000, now: 165_000 });
+    assert.equal(secondDrain.sessionPayload, null);
+
+    // Bypassed/dismissed task records 0 practiceDurationMs
+    const bypassed = resolveIntervention(
+        evaluateFeedEntry(createEmptySessionState(), {
+            tabId: 1,
+            feedType: "INSTAGRAM_REELS",
+            now: 0,
+            candidateTask: TASK,
+            newSessionId: "s-byp"
+        }).state,
+        {
+            sessionId: "s-byp",
+            taskId: TASK.task_id,
+            outcome: INTERVENTION_STATUS.BYPASSED,
+            now: 20_000
+        }
+    );
+    assert.equal(bypassed.events[0].practiceDurationMs, 0);
 });

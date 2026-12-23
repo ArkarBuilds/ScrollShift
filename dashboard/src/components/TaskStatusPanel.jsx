@@ -64,13 +64,38 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
             setPrepNotice("Preparing a few more exercises for your upcoming learning windows.");
             try {
                 const res = await api.generateTasks(user.userId, isRetry ? { count: 2 } : {});
-                const refreshed = await fetchPracticeData();
+                let refreshed = await fetchPracticeData();
+
+                // If profile-update replenishment is still in flight, poll briefly with bounded retries.
+                if (
+                    res?.status === "already_in_progress" ||
+                    refreshed.statusRes?.replenishmentInProgress
+                ) {
+                    const maxPolls = 4;
+                    for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+                        await new Promise((resolve) => setTimeout(resolve, 1500));
+                        refreshed = await fetchPracticeData();
+                        if (
+                            !refreshed.statusRes?.replenishmentInProgress ||
+                            (Number(refreshed.statusRes?.counts?.available) || 0) > 0
+                        ) {
+                            break;
+                        }
+                    }
+                }
+
                 setStatus(refreshed.statusRes);
                 setTasks(refreshed.collection);
                 setAnalytics(refreshed.analyticsRes);
 
-                if (res?.generatedCount > 0) {
+                const availableAfter = Number(refreshed.statusRes?.counts?.available) || 0;
+                if (res?.generatedCount > 0 || (res?.status === "already_in_progress" && availableAfter > 0)) {
                     setPrepNotice("Your next exercises are ready.");
+                } else if (refreshed.statusRes?.replenishmentInProgress || refreshed.statusRes?.lastGenerationError) {
+                    setPrepNotice("");
+                    setPrepError(
+                        "We couldn't prepare new exercises just now. Your saved exercises are still ready to use."
+                    );
                 } else {
                     setPrepNotice("Your practice collection is up to date.");
                 }
@@ -117,10 +142,10 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
                 }
 
                 // Automatically top up the exercise collection when inventory is below target
+                // (or wait for an in-flight profile-update replenishment to finish).
                 if (
                     statusRes?.generationActive &&
-                    !statusRes?.replenishmentInProgress &&
-                    availableCount < targetCount &&
+                    (availableCount < targetCount || statusRes?.replenishmentInProgress) &&
                     autoPreparedForUserRef.current !== prepKey
                 ) {
                     autoPreparedForUserRef.current = prepKey;

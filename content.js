@@ -144,98 +144,73 @@ function showHardBlockOverlay(feedType, commitment = null) {
             inset: 0;
             display: grid;
             place-items: center;
-            padding: 24px;
+            padding: 20px;
             background: rgba(15, 23, 42, 0.84);
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+            overflow-y: auto;
         }
 
         .card {
+            position: relative;
+            overflow: hidden;
             width: min(460px, 100%);
-            padding: 32px;
-            border-radius: 16px;
+            padding: 36px 32px;
+            border-radius: 12px;
             background: #1c3b2a;
-            color: #f1faf3;
-            border: 1px solid rgba(179, 224, 194, 0.22);
+            color: #ffffff;
+            border: 1px solid rgba(179, 224, 194, 0.18);
             box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
         }
 
-        .eyebrow {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            margin-bottom: 18px;
-            font-size: 12px;
-            font-weight: 500;
-            color: #b3e0c2;
+        .grain {
+            pointer-events: none;
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            opacity: 0.4;
+            mix-blend-mode: overlay;
         }
 
-        .status-pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 4px 10px;
-            border-radius: 999px;
-            background: rgba(241, 250, 243, 0.1);
-            border: 1px solid rgba(179, 224, 194, 0.25);
-            color: #f1faf3;
-            font-size: 11px;
-            font-weight: 600;
-        }
-
-        .dot {
-            width: 6px;
-            height: 6px;
-            border-radius: 999px;
-            background: #4ade80;
-            display: inline-block;
+        .content {
+            position: relative;
+            z-index: 1;
         }
 
         .card h2 {
             margin: 0 0 12px;
-            font-size: 22px;
+            font-size: 24px;
             font-weight: 600;
-            line-height: 1.3;
-            letter-spacing: -0.01em;
+            line-height: 1.25;
+            letter-spacing: -0.015em;
             color: #ffffff;
         }
 
         .card p {
             margin: 0;
-            font-size: 14px;
+            font-size: 14.5px;
             line-height: 1.6;
-            color: #d7f0df;
+            color: rgba(215, 240, 223, 0.92);
         }
 
-        .time-box {
-            margin-top: 20px;
-            padding: 14px 16px;
-            border-radius: 10px;
-            background: rgba(18, 40, 28, 0.7);
-            border: 1px solid rgba(179, 224, 194, 0.2);
+        .commitment-window {
+            margin-top: 22px;
+            padding-top: 16px;
+            border-top: 1px solid rgba(179, 224, 194, 0.22);
         }
 
         .time-label {
-            font-size: 11px;
+            font-size: 12px;
             font-weight: 500;
             color: #b3e0c2;
             margin-bottom: 4px;
         }
 
         .time-value {
-            font-size: 17px;
+            font-size: 16px;
             font-weight: 600;
             color: #ffffff;
             font-variant-numeric: tabular-nums;
-        }
-
-        .footnote {
-            margin-top: 20px;
-            padding-top: 16px;
-            border-top: 1px solid rgba(179, 224, 194, 0.16);
-            font-size: 12px;
-            line-height: 1.5;
-            color: #b3e0c2;
         }
     `;
 
@@ -248,19 +223,38 @@ function showHardBlockOverlay(feedType, commitment = null) {
     card.setAttribute("aria-modal", "true");
     card.setAttribute("aria-labelledby", "dsc-hard-block-title");
 
-    const eyebrow = document.createElement("div");
-    eyebrow.className = "eyebrow";
+    if (typeof document.createElementNS === "function") {
+        const svgNs = "http://www.w3.org/2000/svg";
+        const grainSvg = document.createElementNS(svgNs, "svg");
+        grainSvg.setAttribute("aria-hidden", "true");
+        grainSvg.setAttribute("class", "grain");
 
-    const pill = document.createElement("span");
-    pill.className = "status-pill";
-    const dot = document.createElement("span");
-    dot.className = "dot";
-    dot.setAttribute("aria-hidden", "true");
-    pill.append(dot, document.createTextNode("Scheduled commitment"));
+        const filter = document.createElementNS(svgNs, "filter");
+        filter.setAttribute("id", "scrollshift-hardblock-grain");
 
-    const brand = document.createElement("span");
-    brand.textContent = "ScrollShift";
-    eyebrow.append(pill, brand);
+        const turbulence = document.createElementNS(svgNs, "feTurbulence");
+        turbulence.setAttribute("type", "fractalNoise");
+        turbulence.setAttribute("baseFrequency", "0.85");
+        turbulence.setAttribute("numOctaves", "4");
+        turbulence.setAttribute("stitchTiles", "stitch");
+
+        const colorMatrix = document.createElementNS(svgNs, "feColorMatrix");
+        colorMatrix.setAttribute("type", "saturate");
+        colorMatrix.setAttribute("values", "0");
+
+        filter.append(turbulence, colorMatrix);
+
+        const rect = document.createElementNS(svgNs, "rect");
+        rect.setAttribute("width", "100%");
+        rect.setAttribute("height", "100%");
+        rect.setAttribute("filter", "url(#scrollshift-hardblock-grain)");
+
+        grainSvg.append(filter, rect);
+        card.appendChild(grainSvg);
+    }
+
+    const content = document.createElement("div");
+    content.className = "content";
 
     const title = document.createElement("h2");
     title.id = "dsc-hard-block-title";
@@ -270,11 +264,11 @@ function showHardBlockOverlay(feedType, commitment = null) {
     body.textContent =
         "Access to distracting feeds is paused during your scheduled commitment so you can stay focused.";
 
-    card.append(eyebrow, title, body);
+    content.append(title, body);
 
     if (commitment && typeof commitment.timeRangeLabel === "string" && commitment.timeRangeLabel.trim()) {
-        const timeBox = document.createElement("div");
-        timeBox.className = "time-box";
+        const windowInfo = document.createElement("div");
+        windowInfo.className = "commitment-window";
 
         const timeLabel = document.createElement("div");
         timeLabel.className = "time-label";
@@ -284,17 +278,11 @@ function showHardBlockOverlay(feedType, commitment = null) {
         timeValue.className = "time-value";
         timeValue.textContent = commitment.timeRangeLabel;
 
-        timeBox.append(timeLabel, timeValue);
-        card.appendChild(timeBox);
+        windowInfo.append(timeLabel, timeValue);
+        content.appendChild(windowInfo);
     }
 
-    const footnote = document.createElement("div");
-    footnote.className = "footnote";
-    footnote.textContent =
-        commitment?.endTimeLabel
-            ? `Access will reopen after ${commitment.endTimeLabel}, or you can close this tab and return to your commitment.`
-            : "Access will reopen once your scheduled commitment ends.";
-    card.appendChild(footnote);
+    card.appendChild(content);
 
     backdrop.appendChild(card);
     shadowRoot.append(style, backdrop);
@@ -426,83 +414,85 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
             inset: 0;
             display: grid;
             place-items: center;
-            padding: 20px;
-            background: rgba(0, 0, 0, 0.72);
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            padding: 16px;
+            background: rgba(15, 23, 42, 0.72);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+            overflow-y: auto;
         }
 
         .modal {
-            width: min(500px, 100%);
-            padding: 28px;
-            border-radius: 18px;
-            background: #f1faf3;
-            color: #1c3b2a;
-            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+            width: min(560px, 100%);
+            max-height: calc(100vh - 32px);
+            overflow-y: auto;
+            padding: 24px 28px;
+            border-radius: 12px;
+            border: 1px solid #e2e8f0;
+            background: #ffffff;
+            color: #0f172a;
+            box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
         }
 
         .meta-row {
             display: flex;
             align-items: center;
-            justify-content: space-between;
-            gap: 10px;
-            margin-bottom: 14px;
+            gap: 6px;
             flex-wrap: wrap;
+            margin-bottom: 12px;
+            font-size: 12px;
+            color: #64748b;
         }
 
-        .badge {
-            display: inline-block;
-            padding: 4px 10px;
-            border-radius: 999px;
-            background: #d7f0df;
-            color: #1d6b42;
-            font-size: 12px;
+        .meta-domain {
             font-weight: 600;
+            color: #0f172a;
         }
 
-        .platform {
-            color: #268653;
-            font-size: 12px;
-            font-weight: 600;
-            text-transform: capitalize;
+        .meta-duration {
+            font-variant-numeric: tabular-nums;
         }
 
         .modal h2 {
-            margin: 0 0 12px;
-            font-size: 20px;
-            line-height: 1.35;
+            margin: 0 0 16px;
+            font-size: 18px;
+            font-weight: 600;
+            line-height: 1.45;
+            letter-spacing: -0.01em;
+            color: #1c3b2a;
         }
 
         .modal p {
-            margin: 0 0 14px;
+            margin: 0 0 16px;
             font-size: 14px;
-            line-height: 1.55;
+            line-height: 1.6;
+            color: #334155;
         }
 
         .code-container {
             margin: 0 0 16px;
-            border-radius: 10px;
+            border-radius: 8px;
             overflow: hidden;
-            border: 1px solid #c9e6d3;
+            border: 1px solid #e2e8f0;
         }
 
         .code-header {
-            padding: 6px 12px;
-            background: #e3f4e9;
-            color: #1c3b2a;
+            padding: 6px 14px;
+            background: #f8fafc;
+            border-bottom: 1px solid #e2e8f0;
+            color: #64748b;
             font-size: 11px;
-            font-weight: 600;
-            letter-spacing: 0.01em;
+            font-weight: 500;
         }
 
         .code-block {
             margin: 0;
-            padding: 12px 14px;
-            background: #17241d;
-            color: #e6f4ea;
+            padding: 14px;
+            background: #0f172a;
+            color: #f1f5f9;
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-            font-size: 13px;
-            line-height: 1.5;
-            overflow-x: auto;
+            font-size: 12.5px;
+            line-height: 1.55;
+            max-height: 260px;
+            overflow: auto;
             white-space: pre;
             tab-size: 4;
         }
@@ -516,13 +506,13 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
             margin-bottom: 6px;
             font-size: 12px;
             font-weight: 600;
-            color: #234b35;
+            color: #334155;
         }
 
         .input-hint {
-            margin-top: 5px;
+            margin-top: 6px;
             font-size: 11px;
-            color: #4b6b59;
+            color: #64748b;
         }
 
         .choices {
@@ -535,33 +525,34 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
             width: 100%;
             text-align: left;
             padding: 10px 14px;
-            border: 1.5px solid #b8dfc6;
+            border: 1px solid #e2e8f0;
             border-radius: 8px;
             background: #ffffff;
-            color: #1c3b2a;
+            color: #0f172a;
             font-size: 14px;
+            line-height: 1.4;
             cursor: pointer;
-            transition: border-color 0.15s, background-color 0.15s;
-        }
-
-        .choice-btn:hover {
-            border-color: #278653;
-            background: #e9f7ee;
         }
 
         .choice-btn.selected {
-            border-color: #278653;
-            background: #d7f0df;
+            border-color: #1c3b2a;
+            background: #f1faf3;
+            color: #1c3b2a;
             font-weight: 600;
+        }
+
+        .choice-btn:focus-visible {
+            outline: 2px solid #1c3b2a;
+            outline-offset: 1px;
         }
 
         .answer-input {
             width: 100%;
             padding: 10px 12px;
-            border: 1.5px solid #b8dfc6;
+            border: 1px solid #cbd5e1;
             border-radius: 8px;
             background: #ffffff;
-            color: #1c3b2a;
+            color: #0f172a;
             font-size: 14px;
             font-family: inherit;
         }
@@ -573,21 +564,23 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
         }
 
         .answer-input.multiline {
-            min-height: 78px;
+            min-height: 82px;
             resize: vertical;
         }
 
         .answer-input:focus {
-            outline: none;
-            border-color: #278653;
+            outline: 2px solid #1c3b2a;
+            outline-offset: 1px;
+            border-color: #1c3b2a;
         }
 
         .feedback {
-            margin-bottom: 14px;
+            margin-bottom: 16px;
             padding: 10px 12px;
             border-radius: 8px;
             font-size: 13px;
             font-weight: 500;
+            line-height: 1.5;
             display: none;
         }
 
@@ -596,18 +589,19 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
         }
 
         .feedback.success {
-            background: #d7f0df;
-            color: #175c37;
+            background: #f1faf3;
+            color: #1c3b2a;
+            border: 1px solid #b3e0c2;
         }
 
         .feedback.error {
-            background: #fef3c7;
-            color: #78350f;
-            border: 1px solid #fde68a;
+            background: #fef2f2;
+            color: #991b1b;
+            border: 1px solid #fecaca;
         }
 
         .feedback.neutral {
-            background: #f1f5f9;
+            background: #f8fafc;
             color: #334155;
             border: 1px solid #e2e8f0;
         }
@@ -615,7 +609,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
         .feedback-reflection {
             margin-top: 6px;
             font-weight: 400;
-            color: #1c3b2a;
+            color: #334155;
         }
 
         .btn-primary:disabled,
@@ -632,23 +626,37 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
 
         .btn-primary,
         .btn-secondary {
-            padding: 11px 18px;
-            border: none;
+            min-height: 38px;
+            padding: 9px 16px;
             border-radius: 8px;
-            font-size: 14px;
+            font-size: 13.5px;
             font-weight: 600;
+            line-height: 1.25;
             cursor: pointer;
         }
 
         .btn-primary {
-            background: #278653;
+            background: #1c3b2a;
             color: #ffffff;
+            border: 1px solid #1c3b2a;
         }
 
         .btn-secondary {
-            background: transparent;
-            color: #234b35;
-            border: 1.5px solid #b8dfc6;
+            background: #ffffff;
+            color: #334155;
+            border: 1px solid #cbd5e1;
+        }
+
+        .btn-primary:focus-visible,
+        .btn-secondary:focus-visible {
+            outline: 2px solid #1c3b2a;
+            outline-offset: 2px;
+        }
+
+        @media (max-width: 480px) {
+            .modal {
+                padding: 20px;
+            }
         }
     `;
 
@@ -665,20 +673,23 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
     const metaRow = document.createElement("div");
     metaRow.className = "meta-row";
 
-    const platform = document.createElement("span");
-    platform.className = "platform";
-    platform.textContent = "Detected: " + feedType.replace(/_/g, " ").toLowerCase();
-
     if (isValidMicroTask(microTask)) {
         const typeConfig = getTaskTypeConfig(microTask);
-        const badge = document.createElement("span");
-        badge.className = "badge";
-        const domain = microTask.target_domain || "Technical Practice";
-        const duration = microTask.estimated_duration_sec
-            ? ` • ${microTask.estimated_duration_sec}s`
-            : "";
-        badge.textContent = `${domain} • ${typeConfig.label}${duration}`;
-        metaRow.append(badge, platform);
+        const domainSpan = document.createElement("span");
+        domainSpan.className = "meta-domain";
+        domainSpan.textContent = microTask.target_domain || "Technical Practice";
+
+        const typeSpan = document.createElement("span");
+        typeSpan.textContent = typeConfig.label;
+
+        metaRow.append(domainSpan, document.createTextNode(" · "), typeSpan);
+
+        if (microTask.estimated_duration_sec) {
+            const durationSpan = document.createElement("span");
+            durationSpan.className = "meta-duration";
+            durationSpan.textContent = `~${microTask.estimated_duration_sec}s`;
+            metaRow.append(document.createTextNode(" · "), durationSpan);
+        }
 
         const title = document.createElement("h2");
         title.id = "dsc-overlay-title";
@@ -787,16 +798,6 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
         submitButton.className = "btn-primary";
         submitButton.textContent = "Submit Answer";
 
-        const dismissButton = document.createElement("button");
-        dismissButton.type = "button";
-        dismissButton.className = "btn-secondary";
-        dismissButton.textContent = "Dismiss";
-        // [Session Mgmt] Record dismissal as its own outcome (never as a completion).
-        dismissButton.addEventListener("click", () => {
-            reportTaskOutcome("TASK_DISMISSED");
-            removeInterventionOverlay();
-        });
-
         let isCompleted = Boolean(overlayOptions?.postTaskPending);
         let isSubmitting = false;
 
@@ -823,11 +824,11 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
             }
         };
 
-        const bypassButton = document.createElement("button");
-        bypassButton.type = "button";
-        bypassButton.className = "btn-secondary";
-        bypassButton.textContent = "Continue browsing";
-        bypassButton.addEventListener("click", () => {
+        const skipButton = document.createElement("button");
+        skipButton.type = "button";
+        skipButton.className = "btn-secondary";
+        skipButton.textContent = "Skip for now";
+        skipButton.addEventListener("click", () => {
             reportTaskOutcome("TASK_BYPASSED");
             removeInterventionOverlay();
         });
@@ -1385,12 +1386,15 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
                 taskId: activeIntervention ? activeIntervention.taskId : microTask.task_id || null
             });
         } else {
-            actions.append(submitButton, dismissButton, bypassButton);
+            actions.append(submitButton, skipButton);
         }
         modal.appendChild(actions);
     } else {
         // Safe fallback: never lock the page if no valid micro-task is available
-        metaRow.append(platform);
+        const fallbackLabel = document.createElement("span");
+        fallbackLabel.className = "meta-domain";
+        fallbackLabel.textContent = "ScrollShift";
+        metaRow.append(fallbackLabel);
 
         const title = document.createElement("h2");
         title.id = "dsc-overlay-title";

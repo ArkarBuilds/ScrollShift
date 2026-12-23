@@ -1,0 +1,48 @@
+{
+  "name": "scrollshift-companion",
+  "displayName": "ScrollShift T3 Companion",
+  "description": "Tracks active VS Code coding time (T3) when focused and idle-free, syncing telemetry to ScrollShift.",
+  "version": "0.1.0",
+  "publisher": "scrollshift",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "scrollshift.connectAccount",
+        "title": "ScrollShift: Connect Account"
+      },
+      {
+        "command": "scrollshift.flushNow",
+        "title": "ScrollShift: Sync T3 Session Now"
+      },
+      {
+        "command": "scrollshift.disconnectAccount",
+        "title": "ScrollShift: Disconnect Account"
+      }
+    ],
+    "configuration": {
+      "title": "ScrollShift",
+      "properties": {
+        "scrollshift.backendUrl": {
+          "type": "string",
+          "default": "http://localhost:4000",
+          "description": "ScrollShift backend API base URL."
+        },
+        "scrollshift.userId": {
+          "type": "string",
+          "default": "",
+          "description": "Authenticated ScrollShift application user UUID."
+        }
+      }
+    }
+  }
+}

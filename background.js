@@ -299,6 +299,23 @@ async function flushPendingActions({ force = false } = {}) {
                     throw new Error(`Telemetry HTTP ${telRes.status}`);
                 }
                 flushed += 1;
+            } else if (item.type === "TELEMETRY_SESSION") {
+                const sesRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/sessions`, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                        startTimestamp: item.startTimestamp,
+                        endTimestamp: item.endTimestamp || null,
+                        t1DistractionMin: Number(item.t1DistractionMin) || 0,
+                        t2EducationalMin: Number(item.t2EducationalMin) || 0,
+                        t3WorkspaceMin: Number(item.t3WorkspaceMin) || 0,
+                        wlrFlag: Boolean(item.wlrFlag)
+                    })
+                });
+                if (!sesRes.ok && sesRes.status !== 400) {
+                    throw new Error(`Telemetry session HTTP ${sesRes.status}`);
+                }
+                flushed += 1;
             }
         } catch (error) {
             const attempts = (Number(item.attempts) || 0) + 1;
@@ -332,6 +349,7 @@ async function selectCandidateTaskForNewSession() {
             // never bundled JS demonstration seed tasks.
             let cachedTask = await getAvailableTask({
                 userId: syncConfig.userId,
+                targetDomain: syncConfig.targetDomain || undefined,
                 allowSeedFallback: false
             });
 
@@ -341,6 +359,7 @@ async function selectCandidateTaskForNewSession() {
                 if (syncResult?.status === "synced") {
                     cachedTask = await getAvailableTask({
                         userId: syncConfig.userId,
+                        targetDomain: syncConfig.targetDomain || undefined,
                         allowSeedFallback: false
                     });
                 }
@@ -356,21 +375,16 @@ async function selectCandidateTaskForNewSession() {
             return { task: null, fromVault: false };
         }
 
-        // Unconfigured standalone/offline development mode: allow local seed tasks.
-        const cachedTask = await getAvailableTask({ allowSeedFallback: true });
+        // Unconfigured or offline without backend tasks: never invent hardcoded fallback tasks.
+        const cachedTask = await getAvailableTask({ allowSeedFallback: false });
         if (cachedTask) {
             return { task: cachedTask, fromVault: true };
         }
-
-        console.warn("[Background][TaskVault] No available cached task; using local fallback.");
     } catch (error) {
         console.error("[Background][TaskVault] Failed to retrieve cached task:", error);
-        if (isConnectedAccount) {
-            return { task: null, fromVault: false };
-        }
     }
 
-    return { task: getLocalFallbackTask(), fromVault: false };
+    return { task: null, fromVault: false };
 }
 
 async function syncResolvedTaskStatus(taskId, outcome, now) {
@@ -382,7 +396,7 @@ async function syncResolvedTaskStatus(taskId, outcome, now) {
         outcome === INTERVENTION_STATUS.COMPLETED
             ? TASK_CACHE_STATUS.COMPLETED
             : outcome === INTERVENTION_STATUS.BYPASSED
-                ? TASK_CACHE_STATUS.BYPASSED
+                ? TASK_CACHE_STATUS.AVAILABLE
                 : TASK_CACHE_STATUS.DISMISSED;
 
     try {
@@ -398,7 +412,11 @@ async function syncResolvedTaskStatus(taskId, outcome, now) {
             return;
         }
 
-        await markTaskStatus(taskId, vaultStatus, now);
+        if (outcome === INTERVENTION_STATUS.BYPASSED) {
+            await markTaskSkipped(taskId, now);
+        } else {
+            await markTaskStatus(taskId, vaultStatus, now);
+        }
     } catch (error) {
         console.error("[Background][TaskVault] Failed to update task status:", taskId, vaultStatus, error);
     }
@@ -425,6 +443,10 @@ async function loadSyncConfig() {
     return {
         backendUrl: String(config.backendUrl).replace(/\/+$/, ""),
         userId: String(config.userId).trim(),
+        targetDomain:
+            typeof config.targetDomain === "string" && config.targetDomain.trim()
+                ? config.targetDomain.trim()
+                : null,
         shapingWeek,
         shapingWeekProfile,
         preferredWorkspaceUri:
@@ -437,11 +459,16 @@ async function loadSyncConfig() {
 async function saveSyncConfig({
     backendUrl,
     userId,
+    targetDomain,
     shapingWeek,
     shapingWeekProfile = null,
     preferredWorkspaceUri
 }) {
     const existing = await loadSyncConfig();
+    const resolvedDomain =
+        targetDomain !== undefined
+            ? (typeof targetDomain === "string" && targetDomain.trim() ? targetDomain.trim() : null)
+            : existing?.targetDomain ?? null;
     const resolvedWeek = normalizeExtensionShapingWeek(
         shapingWeekProfile && shapingWeekProfile.week !== undefined
             ? shapingWeekProfile.week
@@ -456,6 +483,7 @@ async function saveSyncConfig({
     const normalized = {
         backendUrl: String(backendUrl || "").trim().replace(/\/+$/, ""),
         userId: String(userId || "").trim(),
+        targetDomain: resolvedDomain,
         shapingWeek: resolvedWeek,
         shapingWeekProfile:
             shapingWeekProfile && typeof shapingWeekProfile === "object"
@@ -673,7 +701,31 @@ async function recordHardBlockTelemetry({ feedType, commitment, displayed = true
 
 // Fetches available Gemini-generated micro-tasks asynchronously from the WP2 backend
 // and authoritatively reconciles IndexedDB against PostgreSQL.
-async function prefetchTasksFromBackend(fetchedTasks = null) {
+let replenishmentRetryTimer = null;
+let replenishmentRetryCount = 0;
+const MAX_REPLENISHMENT_SYNC_RETRIES = 2;
+const REPLENISHMENT_SYNC_RETRY_MS = 3500;
+
+function clearReplenishmentSyncRetry() {
+    if (replenishmentRetryTimer !== null) {
+        clearTimeout(replenishmentRetryTimer);
+        replenishmentRetryTimer = null;
+    }
+    replenishmentRetryCount = 0;
+}
+
+function scheduleReplenishmentSyncRetry() {
+    if (replenishmentRetryTimer !== null || replenishmentRetryCount >= MAX_REPLENISHMENT_SYNC_RETRIES) {
+        return;
+    }
+    replenishmentRetryCount += 1;
+    replenishmentRetryTimer = setTimeout(() => {
+        replenishmentRetryTimer = null;
+        prefetchTasksFromBackend(null, { fromRetry: true }).catch(() => {});
+    }, REPLENISHMENT_SYNC_RETRY_MS);
+}
+
+async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false } = {}) {
     await initTaskVault();
 
     if (Array.isArray(fetchedTasks) && fetchedTasks.length > 0) {
@@ -710,6 +762,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
         const availableTaskIds = Array.isArray(data?.availableTaskIds) ? data.availableTaskIds : null;
         const resolvedTasks = Array.isArray(data?.resolvedTasks) ? data.resolvedTasks : [];
         if (
+            data?.targetDomain !== undefined ||
             (data?.shapingWeek !== undefined && data?.shapingWeek !== null) ||
             data?.shapingWeekProfile ||
             data?.preferredWorkspaceUri !== undefined
@@ -717,6 +770,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
             await saveSyncConfig({
                 backendUrl: syncConfig.backendUrl,
                 userId: syncConfig.userId,
+                targetDomain: data?.targetDomain,
                 shapingWeek: data?.shapingWeek ?? syncConfig.shapingWeek,
                 shapingWeekProfile: data?.shapingWeekProfile ?? null,
                 preferredWorkspaceUri: data?.preferredWorkspaceUri ?? null
@@ -727,11 +781,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
         const pendingActions = await loadPendingActions();
         const pendingDismissedIds = new Set(
             pendingActions
-                .filter(
-                    (a) =>
-                        (a.type === "TASK_DISMISSED" || a.type === "TASK_BYPASSED") &&
-                        a.taskId
-                )
+                .filter((a) => a.type === "TASK_DISMISSED" && a.taskId)
                 .map((a) => String(a.taskId))
         );
 
@@ -759,6 +809,12 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
                 skipped: 0,
                 ...reconcileSummary
             };
+        }
+
+        if (data?.replenishmentInProgress) {
+            scheduleReplenishmentSyncRetry();
+        } else if (fromRetry || eligibleTasks.length > 0) {
+            clearReplenishmentSyncRetry();
         }
 
         const summary = await upsertTasks(eligibleTasks, { source: TASK_SOURCE.BACKEND, now });
@@ -896,7 +952,10 @@ async function handleFeedEntered(message, tabId) {
             },
             reflectionStreak: state.reflectionStreak
                 ? { ...structuredClone(state.reflectionStreak), lastTickAt: null }
-                : createEmptyReflectionStreak()
+                : createEmptyReflectionStreak(),
+            telemetry: state.telemetry
+                ? { ...structuredClone(state.telemetry), lastT1TickAt: null }
+                : createEmptyTelemetryState()
         };
         await saveSessionState(nextState);
 
@@ -1091,6 +1150,57 @@ async function syncReflectionToBackendOrQueue(payload) {
     }
 }
 
+async function syncTelemetrySessionToBackendOrQueue(payload) {
+    const syncConfig = await loadSyncConfig();
+    if (!syncConfig || typeof fetch !== "function" || !payload) {
+        return { synced: false, configured: false };
+    }
+
+    try {
+        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/sessions`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-user-id": syncConfig.userId
+            },
+            body: JSON.stringify({
+                startTimestamp: payload.startTimestamp,
+                endTimestamp: payload.endTimestamp || null,
+                t1DistractionMin: Number(payload.t1DistractionMin) || 0,
+                t2EducationalMin: Number(payload.t2EducationalMin) || 0,
+                t3WorkspaceMin: Number(payload.t3WorkspaceMin) || 0,
+                wlrFlag: Boolean(payload.wlrFlag)
+            })
+        });
+
+        if (!response.ok && response.status !== 400) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        return { synced: response.ok, configured: true };
+    } catch (error) {
+        console.warn("[Background][Telemetry] Offline or unreachable; queueing telemetry session:", error);
+        const kind =
+            (Number(payload.t2EducationalMin) || 0) > 0
+                ? "t2"
+                : (Number(payload.t3WorkspaceMin) || 0) > 0
+                    ? "t3"
+                    : "t1";
+        await enqueuePendingAction({
+            actionId: `telemetry:${syncConfig.userId}:${kind}:${payload.startTimestamp}:${payload.endTimestamp || ""}`,
+            type: "TELEMETRY_SESSION",
+            userId: syncConfig.userId,
+            startTimestamp: payload.startTimestamp,
+            endTimestamp: payload.endTimestamp || null,
+            t1DistractionMin: Number(payload.t1DistractionMin) || 0,
+            t2EducationalMin: Number(payload.t2EducationalMin) || 0,
+            t3WorkspaceMin: Number(payload.t3WorkspaceMin) || 0,
+            wlrFlag: Boolean(payload.wlrFlag)
+        });
+        return { synced: false, configured: true, queued: true };
+    }
+}
+
 async function handleFeedHeartbeat(message, tabId) {
     const now = Date.now();
     const [state, enforcement, syncConfig] = await Promise.all([
@@ -1101,8 +1211,20 @@ async function handleFeedHeartbeat(message, tabId) {
 
     const progression = getActiveProgression(syncConfig);
 
-    // During an active Allocated hard-block, pause continuous streak tracking and suppress reflection prompts.
+    // During an active Allocated hard-block, pause continuous streak and T1 tracking.
     if (enforcement.hardBlock) {
+        if (state?.telemetry?.lastT1TickAt || state?.reflectionStreak?.lastTickAt) {
+            const pausedState = {
+                ...state,
+                reflectionStreak: state.reflectionStreak
+                    ? { ...state.reflectionStreak, lastTickAt: null }
+                    : createEmptyReflectionStreak(),
+                telemetry: state.telemetry
+                    ? { ...state.telemetry, lastT1TickAt: null }
+                    : createEmptyTelemetryState()
+            };
+            await saveSessionState(pausedState);
+        }
         return {
             registered: Boolean(state.activeTabs?.[String(tabId)]),
             enforcementMode: enforcement.mode,
@@ -1125,7 +1247,12 @@ async function handleFeedHeartbeat(message, tabId) {
         newReflectionId: crypto.randomUUID()
     });
 
-    await saveSessionState(result.state);
+    const drainedT1 = drainPendingT1Telemetry(result.state, { minDurationMs: 60_000, now });
+    await saveSessionState(drainedT1.state);
+
+    if (drainedT1.sessionPayload) {
+        await syncTelemetrySessionToBackendOrQueue(drainedT1.sessionPayload);
+    }
 
     let reflectionDecision = null;
     if (result.reflectionDecision?.showReflection) {
@@ -1370,12 +1497,21 @@ async function handleReflectionResponse(message, senderTabId) {
 }
 
 async function handleFeedExited(tabId) {
+    const now = Date.now();
     const state = await loadSessionState();
-    const result = recordFeedExit(state, { tabId, now: Date.now() });
+    const result = recordFeedExit(state, { tabId, now });
 
     // Closing or leaving a tab that was never on a feed needs no storage write.
     if (result.wasRegistered) {
-        await saveSessionState(result.state);
+        const allTabsLeft = Object.keys(result.state.activeTabs || {}).length === 0;
+        const drainedT1 = allTabsLeft
+            ? drainPendingT1Telemetry(result.state, { minDurationMs: 1000, now })
+            : { state: result.state, sessionPayload: null };
+
+        await saveSessionState(drainedT1.state);
+        if (drainedT1.sessionPayload) {
+            await syncTelemetrySessionToBackendOrQueue(drainedT1.sessionPayload);
+        }
     }
 
     return { ok: true };
@@ -1405,6 +1541,22 @@ async function finalizeCompletedTaskLocally({
         await saveSessionState(result.state);
         await appendEvents(result.events);
         await syncResolvedTaskStatus(taskId, INTERVENTION_STATUS.COMPLETED, now);
+
+        const completedEvent = result.events[0];
+        const practiceMs = Number(completedEvent?.practiceDurationMs) || 0;
+        if (practiceMs >= 1000 && Number.isFinite(completedEvent?.presentedAt)) {
+            const t2EducationalMin = Number((practiceMs / 60_000).toFixed(2));
+            if (t2EducationalMin > 0) {
+                await syncTelemetrySessionToBackendOrQueue({
+                    startTimestamp: new Date(completedEvent.presentedAt).toISOString(),
+                    endTimestamp: new Date(now).toISOString(),
+                    t1DistractionMin: 0,
+                    t2EducationalMin,
+                    t3WorkspaceMin: 0,
+                    wlrFlag: false
+                });
+            }
+        }
 
         for (const tabId of Object.keys(result.state.activeTabs)) {
             if (tabId === String(senderTabId)) {
@@ -1611,9 +1763,6 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
         localTask = await getTask(taskId);
     } catch {
         localTask = null;
-    }
-    if (!localTask) {
-        localTask = LOCAL_SEED_TASKS.find((t) => t.task_id === taskId) || null;
     }
     if (!localTask || typeof localTask.expected_answer !== "string") {
         return {

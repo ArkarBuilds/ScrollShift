@@ -10,7 +10,7 @@ const TASK_STATUSES = ["available", "consumed", "completed", "dismissed"];
 const generateBodySchema = z
     .object({
         userId: z.string().uuid().optional(),
-        count: z.number().int().min(1).max(5).optional(),
+        count: z.number().int().min(1).max(6).optional(),
         taskType: z.enum(SUPPORTED_TASK_TYPES).optional(),
         force: z.boolean().optional()
     })

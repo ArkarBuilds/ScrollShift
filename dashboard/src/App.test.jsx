@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App.jsx";
+import { TaskStatusPanel } from "./components/TaskStatusPanel.jsx";
 import { DEFAULT_TIMEZONE, detectBrowserTimeZone } from "./utils/timezone.js";
 
 function createMockApi(overrides = {}) {
@@ -1184,4 +1185,46 @@ describe("ScrollShift React Dashboard", () => {
             screen.getByText(/1 of 2 VS Code handoff attempts opened externally \(focus session time not yet recorded\)\./i)
         ).toBeInTheDocument();
     });
+
+    it("polls Practice data when generateTasks returns already_in_progress until new-domain tasks appear", async () => {
+        let statusCalls = 0;
+
+        const dsaTask = {
+            task_id: "dsa-1",
+            target_domain: "Data Structures & Algorithms",
+            skill_tier: "Week_1_Recall_beginner",
+            task_type: "concept_recall",
+            prompt: "What is the time complexity of binary search?",
+            estimated_duration_sec: 15,
+            status: "available"
+        };
+
+        const api = createMockApi({
+            getTaskStatus: vi.fn(async () => {
+                statusCalls += 1;
+                const ready = statusCalls >= 3;
+                return {
+                    generationActive: true,
+                    counts: { available: ready ? 1 : 0, completed: 0, dismissed: 0 },
+                    upcomingLearningWindows: 2,
+                    replenishmentInProgress: !ready,
+                    shapingWeek: 1,
+                    recentTasks: ready ? [dsaTask] : []
+                };
+            }),
+            getTaskHistory: vi.fn(async () => ({
+                tasks: statusCalls >= 2 ? [dsaTask] : []
+            })),
+            generateTasks: vi.fn(async () => ({
+                status: "already_in_progress",
+                generatedCount: 0,
+                tasks: []
+            }))
+        });
+
+        render(<TaskStatusPanel api={api} user={{ userId: "u1", targetDomain: "Data Structures & Algorithms" }} refreshSignal={0} />);
+
+        expect(await screen.findByText("What is the time complexity of binary search?", {}, { timeout: 5000 })).toBeInTheDocument();
+        expect(screen.getByText("Your next exercises are ready.")).toBeInTheDocument();
+    }, 10000);
 });

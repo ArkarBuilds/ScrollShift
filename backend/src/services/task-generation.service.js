@@ -93,11 +93,7 @@ export function createTaskGenerationService({
             };
         }
 
-        // Determine desired count based on available learning windows and inventory buffer.
-        const windowTarget = upcomingWindows.length > 0
-            ? Math.min(upcomingWindows.length, targetBufferSize)
-            : targetBufferSize;
-        const neededToFillBuffer = Math.max(0, windowTarget - counts.available);
+const neededToFillBuffer = Math.max(0, targetBufferSize - counts.available);
 
         if (!force && count === undefined && neededToFillBuffer === 0) {
             return {
@@ -112,7 +108,8 @@ export function createTaskGenerationService({
         }
 
         const requestedCount = count !== undefined ? Number(count) : Math.max(1, neededToFillBuffer);
-        const batchCount = Math.min(5, remainingCapacity, Math.max(1, requestedCount));
+        const maxBatchSize = Math.max(DEFAULT_TARGET_BUFFER, targetBufferSize);
+        const batchCount = Math.min(maxBatchSize, remainingCapacity, Math.max(1, requestedCount));
 
         // Calculate representative available window minutes from upcoming Unallocated blocks.
         const firstWindow = upcomingWindows[0];
@@ -466,6 +463,8 @@ export function createTaskGenerationService({
         return {
             status: "synced",
             userId,
+            targetDomain: user?.target_domain ?? null,
+            replenishmentInProgress: inFlightByUser.has(userId),
             shapingWeek: weekProfile.week,
             preferredWorkspaceUri: user?.preferred_workspace_uri ?? null,
             shapingWeekProfile: toClientProgressionProfile(weekProfile.week),

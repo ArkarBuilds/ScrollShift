@@ -842,7 +842,10 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         }, 1);
         expect(dupOutcome.accepted).toBe(false);
 
-        // 2. Bypassed outcome in new session
+        // 2. Bypassed ("Skip for now") outcome in new session:
+        //    - records exactly one 'bypassed' event (never 'dismissed' or 'completed')
+        //    - keeps task 'available' in PostgreSQL and eligible in IndexedDB with cooldown
+        //    - does not immediately repeat the skipped task when other eligible tasks exist
         await sw.sendTabMessage({ type: "FEED_EXITED" }, 1);
         sw.advance(15 * 60 * 1000);
         const d2 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "INSTAGRAM_REELS" }, 1);
@@ -855,7 +858,22 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         expect(bypassRes.accepted).toBe(true);
         expect(bypassRes.outcome).toBe("bypassed");
         expect(bypassRes.syncedToBackend).toBe(true);
-        expect((await sw.getVaultTask(bypassedTaskId)).cache_status).toBe("bypassed");
+
+        const bypassedVaultRecord = await sw.getVaultTask(bypassedTaskId);
+        expect(bypassedVaultRecord.cache_status).toBe("available");
+        expect(typeof bypassedVaultRecord.skipped_at).toBe("number");
+
+        const pgBypassedTask = await db.query(
+            `SELECT status FROM micro_tasks WHERE task_id = $1`,
+            [bypassedTaskId]
+        );
+        expect(pgBypassedTask.rows[0].status).toBe("available");
+
+        const bypassEventsBeforeOffline = await db.query(
+            `SELECT interaction_status FROM interception_events WHERE user_id = $1 AND task_id = $2`,
+            [userId, bypassedTaskId]
+        );
+        expect(bypassEventsBeforeOffline.rows.map((r) => r.interaction_status)).toEqual(["bypassed"]);
 
         // 3. Week 3 written justification enforcement & persistence across reload
         await db.query(`UPDATE users SET current_shaping_week = 3 WHERE user_id = $1`, [userId]);
@@ -865,6 +883,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         const d3 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "TIKTOK_FEED" }, 1);
         const w3TaskId = d3.task.task_id;
+        expect(w3TaskId).not.toBe(bypassedTaskId);
         const w3Correct = await sw.sendTabMessage({
             type: "SUBMIT_TASK_ANSWER",
             sessionId: d3.sessionId,
@@ -1352,5 +1371,216 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
             [userId]
         );
         expect(sessionsRes.rows[0].count).toBe(0);
+    });
+
+    it("Skip for now offline queue syncs bypass event, keeps task available in PostgreSQL & IndexedDB, avoids immediate repeat, and allows later re-delivery", async () => {
+        const userId = await onboard("skip-offline@sunway.edu.my", "JavaScript");
+        mockGeminiService.generateMicroTasks.mockResolvedValue([]);
+        const tasks = await insertMicroTasks(db, userId, [
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1_Recall_beginner",
+                task_type: "concept_recall",
+                prompt_text: "Skip Task A: what keyword declares a constant?",
+                expected_answer: "const",
+                est_duration_sec: 15
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1_Recall_beginner",
+                task_type: "concept_recall",
+                prompt_text: "Skip Task B: what operator checks strict equality?",
+                expected_answer: "===",
+                est_duration_sec: 15
+            }
+        ]);
+
+        const offlineRef = { offline: false };
+        const sw = createRealExtensionHarness({
+            startTime: Date.parse("2026-12-23T02:00:00.000Z"),
+            isOfflineRef: offlineRef
+        });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+
+        // 1. Present first task and skip it while offline
+        const d1 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
+        const skippedTaskId = d1.task.task_id;
+        const otherTaskId = tasks.find((t) => t.task_id !== skippedTaskId).task_id;
+
+        offlineRef.offline = true;
+        const offlineBypass = await sw.sendTabMessage({
+            type: "TASK_BYPASSED",
+            sessionId: d1.sessionId,
+            taskId: skippedTaskId
+        }, 1);
+        expect(offlineBypass.accepted).toBe(true);
+        expect(offlineBypass.outcome).toBe("bypassed");
+        expect(offlineBypass.syncedToBackend).toBe(false);
+        expect(offlineBypass.pendingSync).toBe(true);
+        expect((await sw.getVaultTask(skippedTaskId)).cache_status).toBe("available");
+
+        // 2. Restore connectivity & sync: pending bypass flushes once, task stays available in PostgreSQL & IndexedDB
+        offlineRef.offline = false;
+        await sw.sendDashboardMessage({ type: "SYNC_TASKS_NOW" });
+
+        const pgTask = await db.query(`SELECT status FROM micro_tasks WHERE task_id = $1`, [skippedTaskId]);
+        expect(pgTask.rows[0].status).toBe("available");
+        expect((await sw.getVaultTask(skippedTaskId)).cache_status).toBe("available");
+
+        const events = await db.query(
+            `SELECT interaction_status FROM interception_events WHERE user_id = $1 AND task_id = $2`,
+            [userId, skippedTaskId]
+        );
+        expect(events.rows.map((r) => r.interaction_status)).toEqual(["bypassed"]);
+
+        const analytics = await request(app).get("/api/telemetry/analytics").set("x-user-id", userId);
+        expect(analytics.status).toBe(200);
+        expect(analytics.body.overall.tasksCompleted).toBe(0);
+        expect(analytics.body.interventions.bypassed).toBe(1);
+        expect(analytics.body.interventions.dismissed).toBe(0);
+
+        // 3. Next intervention does not immediately repeat the skipped task; it picks the other eligible task
+        await sw.sendTabMessage({ type: "FEED_EXITED" }, 1);
+        sw.advance(15 * 60 * 1000);
+        const d2 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "INSTAGRAM_REELS" }, 1);
+        expect(d2.task.task_id).toBe(otherTaskId);
+
+        // Complete the second task so only the skipped task remains
+        const completeOther = await sw.sendTabMessage({
+            type: "SUBMIT_TASK_ANSWER",
+            sessionId: d2.sessionId,
+            taskId: otherTaskId,
+            submittedAnswer: otherTaskId === tasks[0].task_id ? "const" : "===",
+            feedType: "INSTAGRAM_REELS"
+        }, 1);
+        expect(completeOther.isCorrect).toBe(true);
+
+        // 4. After cooldown, the previously skipped task can be presented again
+        await sw.sendTabMessage({ type: "FEED_EXITED" }, 1);
+        sw.advance(20 * 60 * 1000);
+        const d3 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "TIKTOK_FEED" }, 1);
+        expect(d3.task.task_id).toBe(skippedTaskId);
+    });
+
+    it("WP3 Batch 5 End-to-End Telemetry Validation: T1, T2, T3, reflections, workspace launches, shaping week, offline sync, and analytics agreement", async () => {
+        const userId = await onboard("wp3-batch5-e2e@sunway.edu.my", "Backend Development");
+        mockGeminiService.generateMicroTasks.mockResolvedValue([]);
+        await db.query(`UPDATE users SET current_shaping_week = 3 WHERE user_id = $1`, [userId]);
+
+        const [task1, task2] = await insertMicroTasks(db, userId, [
+            {
+                target_domain: "Backend Development",
+                skill_tier: "Week_3_Construction_beginner",
+                task_type: "code_reading",
+                prompt_text: "What HTTP status indicates Created?",
+                expected_answer: "201",
+                est_duration_sec: 60
+            },
+            {
+                target_domain: "Backend Development",
+                skill_tier: "Week_3_Construction_beginner",
+                task_type: "concept_recall",
+                prompt_text: "What header carries JSON media type?",
+                expected_answer: "Content-Type",
+                est_duration_sec: 45
+            }
+        ]);
+
+        const offlineRef = { offline: false };
+        const sw = createRealExtensionHarness({
+            startTime: Date.parse("2026-12-23T04:00:00.000Z"),
+            isOfflineRef: offlineRef
+        });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+
+        // 1. T2 real attempt duration (45s elapsed even though est_duration_sec=60s) -> 0.75 min T2
+        const d1 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
+        expect(d1.shapingWeek).toBe(3);
+        expect(d1.task.task_id).toBe(task1.task_id);
+
+        sw.advance(45 * 1000);
+        const eval1 = await sw.sendTabMessage({
+            type: "SUBMIT_TASK_ANSWER",
+            sessionId: d1.sessionId,
+            taskId: task1.task_id,
+            submittedAnswer: "201",
+            feedType: "YOUTUBE_SHORTS"
+        }, 1);
+        expect(eval1.isCorrect).toBe(true);
+        expect(eval1.shapingWeek).toBe(3);
+
+        // 2. Offline T1 scrolling (2 minutes) + VS Code launch event -> queued & synced on reconnect
+        offlineRef.offline = true;
+        await sw.sendTabMessage({ type: "FEED_HEARTBEAT", feedType: "YOUTUBE_SHORTS" }, 1);
+        sw.advance(60 * 1000);
+        await sw.sendTabMessage({ type: "FEED_HEARTBEAT", feedType: "YOUTUBE_SHORTS" }, 1);
+        sw.advance(60 * 1000);
+        await sw.sendTabMessage({ type: "FEED_EXITED" }, 1);
+
+        await sw.sendTabMessage({
+            type: "WORKSPACE_LAUNCH_EVENT",
+            launchId: "b5-launch-1",
+            taskId: task1.task_id,
+            sessionId: d1.sessionId,
+            shapingWeek: 3,
+            targetFeed: "YOUTUBE_SHORTS",
+            launchOutcome: "apparently_opened",
+            initiatedAt: "2026-12-23T04:01:00.000Z",
+            resolvedAt: "2026-12-23T04:01:01.000Z"
+        }, 1);
+
+        expect(sw.storageData.pendingSyncActions.some((a) => a.type === "TELEMETRY_SESSION")).toBe(true);
+        offlineRef.offline = false;
+        await sw.sendDashboardMessage({ type: "SYNC_TASKS_NOW" });
+        expect(sw.storageData.pendingSyncActions).toHaveLength(0);
+
+        // 3. T3 active VS Code coding time (1.25 min active after 2m idle cap in tracker.js)
+        const { createT3ActivityTracker } = require("../../vscode-extension/tracker.js");
+        const t3Tracker = createT3ActivityTracker({ idleThresholdMs: 120_000, minFlushMs: 6000 });
+        const t0 = Date.parse("2026-12-23T04:10:00.000Z");
+        t3Tracker.onActivity(t0);
+        t3Tracker.onFocusChange(false, t0 + 75_000); // 1.25 min active, then unfocused 5m ignored
+        t3Tracker.tick(t0 + 375_000);
+        const t3Payload = t3Tracker.drainSession(t0 + 375_000, { force: true });
+        expect(t3Payload.t3WorkspaceMin).toBe(1.25);
+
+        const t3Res = await request(app)
+            .post("/api/telemetry/sessions")
+            .set("x-user-id", userId)
+            .send(t3Payload);
+        expect(t3Res.status).toBe(201);
+
+        // 4. Verify PostgreSQL telemetry_sessions + analytics endpoint exact math:
+        //    T1 = 2.00 min, T2 = 0.75 min (real elapsed), T3 = 1.25 min => Practice Time = 2.00 min
+        //    FSI = ((1.0*0.75 + 2.5*1.25) / (2.00 + 0.75 + 1.25)) * 100 = (3.875 / 4.0) * 100 = 96.9
+        const pgSessions = await db.query(
+            `SELECT t1_distraction_min, t2_educational_min, t3_workspace_min, wlr_flag
+             FROM telemetry_sessions WHERE user_id = $1 ORDER BY created_at ASC`,
+            [userId]
+        );
+        // 4 rows: 1 T2 session (0.75m), 2 T1 chunks (1.0m on 60s heartbeat + 1.0m on exit = 2.0m), 1 T3 session (1.25m)
+        expect(pgSessions.rows).toHaveLength(4);
+
+        const analytics = await request(app)
+            .get("/api/telemetry/analytics")
+            .set("x-user-id", userId);
+        expect(analytics.status).toBe(200);
+        expect(analytics.body.engagement.t1DistractionMin).toBe(2);
+        expect(analytics.body.engagement.t2EducationalMin).toBe(0.75);
+        expect(analytics.body.engagement.t3WorkspaceMin).toBe(1.25);
+        expect(analytics.body.overall.practiceTimeMin).toBe(2);
+        expect(analytics.body.overall.focusStaminaIndex).toBe(96.9);
+        expect(analytics.body.overall.tasksCompleted).toBe(1);
+        expect(analytics.body.overall.workspaceLaunches).toBe(1);
+        expect(analytics.body.workspaceHandoffs.apparentlyOpened).toBe(1);
+
+        // Second sync does not duplicate completed or session counts
+        await sw.sendDashboardMessage({ type: "SYNC_TASKS_NOW" });
+        const analyticsAfterResync = await request(app)
+            .get("/api/telemetry/analytics")
+            .set("x-user-id", userId);
+        expect(analyticsAfterResync.body.overall.practiceTimeMin).toBe(2);
+        expect(analyticsAfterResync.body.overall.tasksCompleted).toBe(1);
+        expect(task2.task_id).toBeTruthy();
     });
 });

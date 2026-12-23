@@ -847,4 +847,84 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         expect(completedHistory.body.count).toBe(2);
         expect(completedHistory.body.tasks.every((t) => t.target_domain === "JavaScript")).toBe(true);
     });
+
+    it("maintains a 6-task Gemini-only pool per user on onboarding and replenishes without creating fallback tasks", async () => {
+        let counter = 0;
+        const geminiRequests = [];
+        const mockGeminiService = {
+            isConfigured: () => true,
+            getModel: () => "gemini-3.5-flash-lite",
+            async generateMicroTasks(ctx) {
+                geminiRequests.push({
+                    targetDomain: ctx.targetDomain,
+                    skillLevel: ctx.skillLevel,
+                    shapingWeek: ctx.shapingWeek,
+                    taskType: ctx.taskType,
+                    durationSec: ctx.durationSec,
+                    count: ctx.count
+                });
+                const batch = [];
+                for (let i = 0; i < ctx.count; i += 1) {
+                    counter += 1;
+                    batch.push({
+                        task_type: ctx.taskType,
+                        difficulty: "easy",
+                        estimated_duration_sec: ctx.durationSec,
+                        prompt: `Backend Dev Task #${counter}: Explain HTTP status ${200 + counter}`,
+                        code_snippet: null,
+                        options: ["Option A", "Option B", "Option C", "Option D"],
+                        expected_answer: "Option A",
+                        accepted_answers: [],
+                        evaluation_criteria: null,
+                        explanation: "Backend HTTP explanation.",
+                        reflection_prompt: null,
+                        target_workspace_uri: "vscode://",
+                        target_domain: ctx.targetDomain,
+                        skill_tier: `Week_${ctx.shapingWeek}_Recall_${ctx.skillLevel}`,
+                        shaping_week: ctx.shapingWeek,
+                        source: "gemini"
+                    });
+                }
+                return batch;
+            }
+        };
+
+        const defaultPoolService = createTaskGenerationService({
+            geminiService: mockGeminiService
+        });
+
+        const app = createApp({
+            db,
+            config: { CORS_ORIGINS: ["http://localhost:5173"] },
+            services: {
+                geminiService: mockGeminiService,
+                taskGenerationService: defaultPoolService
+            }
+        });
+
+        const onboardRes = await request(app).post("/api/users/onboard").send({
+            email: "sixpool@sunway.edu.my",
+            displayName: "Six Pool User",
+            targetDomain: "Backend Development",
+            skillLevel: "intermediate",
+            learningObjective: "Build REST APIs"
+        });
+        expect(onboardRes.status).toBe(201);
+        const userId = onboardRes.body.user.userId;
+
+        await defaultPoolService.waitForInFlightReplenishment(userId);
+        expect(geminiRequests).toHaveLength(1);
+        expect(geminiRequests[0]).toMatchObject({
+            targetDomain: "Backend Development",
+            skillLevel: "intermediate",
+            shapingWeek: 1,
+            durationSec: 15,
+            count: 6
+        });
+
+        const avail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        expect(avail.body.count).toBe(6);
+        expect(avail.body.tasks.every((t) => t.target_domain === "Backend Development")).toBe(true);
+        expect(avail.body.tasks.some((t) => String(t.task_id).startsWith("fallback_"))).toBe(false);
+    });
 });
