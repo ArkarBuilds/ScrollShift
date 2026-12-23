@@ -76,6 +76,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
             focusStaminaIndex: null,
             interventions: 0,
             interventionsCompleted: 0,
+            dashboardPracticeCompleted: 0,
             workspaceLaunchRate: null,
             sessionCount: 0
         });
@@ -390,5 +391,152 @@ describe("Phase 4 Behavioural Analytics API", () => {
             .query({ range: "7d", timezone: "Mars/Olympus" })
             .set("x-user-id", userId);
         expect(badTz.status).toBe(400);
+    });
+
+    it("distinguishes 4 dashboard practice completions from 1 extension intervention completion", async () => {
+        const userId = await onboardUser("attribution@sunway.edu.my");
+
+        const tasks = await insertMicroTasks(db, userId, [
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "concept_recall",
+                prompt_text: "Dashboard Task 1",
+                expected_answer: "const",
+                est_duration_sec: 15
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "concept_recall",
+                prompt_text: "Dashboard Task 2",
+                expected_answer: "let",
+                est_duration_sec: 15
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "code_reading",
+                prompt_text: "Dashboard Task 3",
+                expected_answer: "2",
+                est_duration_sec: 30
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "multiple_choice",
+                prompt_text: "Dashboard Task 4",
+                options: ["map", "forEach"],
+                expected_answer: "map",
+                est_duration_sec: 15
+            },
+            {
+                target_domain: "JavaScript",
+                skill_tier: "Week_1",
+                task_type: "output_prediction",
+                prompt_text: "Extension Intervention Task 5",
+                expected_answer: "42",
+                est_duration_sec: 30
+            }
+        ]);
+
+        // 4 tasks completed directly through the dashboard Practice page
+        const dashboardAnswers = ["const", "let", "2", "map"];
+        for (let i = 0; i < 4; i += 1) {
+            const evalRes = await request(app)
+                .post(`/api/tasks/${tasks[i].task_id}/evaluate`)
+                .set("x-user-id", userId)
+                .send({ submittedAnswer: dashboardAnswers[i], source: "dashboard" });
+            expect(evalRes.status).toBe(200);
+            expect(evalRes.body.isCorrect).toBe(true);
+        }
+
+        // 1 task completed through a Chrome extension intervention on YouTube Shorts
+        const extEvalRes = await request(app)
+            .post(`/api/tasks/${tasks[4].task_id}/evaluate`)
+            .set("x-user-id", userId)
+            .send({
+                submittedAnswer: "42",
+                source: "extension",
+                targetUrl: "YOUTUBE_SHORTS",
+                responseLatencyMs: 1800
+            });
+        expect(extEvalRes.status).toBe(200);
+        expect(extEvalRes.body.isCorrect).toBe(true);
+
+        // Verify dashboard completions did not insert interception_events rows
+        const eventRows = await db.query(
+            `SELECT target_url, interaction_status FROM interception_events WHERE user_id = $1`,
+            [userId]
+        );
+        expect(eventRows.rows).toHaveLength(1);
+        expect(eventRows.rows[0].target_url).toBe("YOUTUBE_SHORTS");
+
+        // Also simulate a legacy DASHBOARD_PRACTICE row to ensure historical data is excluded too
+        await db.query(
+            `INSERT INTO interception_events (user_id, task_id, target_url, interaction_status)
+             VALUES ($1, $2, 'DASHBOARD_PRACTICE', 'completed')`,
+            [userId, tasks[0].task_id]
+        );
+
+        const analyticsRes = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "7d" })
+            .set("x-user-id", userId);
+
+        expect(analyticsRes.status).toBe(200);
+        expect(analyticsRes.body.overall.tasksCompleted).toBe(5);
+        expect(analyticsRes.body.overall.attemptedTasks).toBe(5);
+        expect(analyticsRes.body.overall.taskCompletionRate).toBe(100);
+        expect(analyticsRes.body.overall.interventions).toBe(1);
+        expect(analyticsRes.body.overall.interventionsCompleted).toBe(1);
+        expect(analyticsRes.body.overall.dashboardPracticeCompleted).toBe(4);
+        expect(analyticsRes.body.interventions.total).toBe(1);
+        expect(analyticsRes.body.interventions.completedExercises).toBe(1);
+        expect(analyticsRes.body.period.tasksCompleted).toBe(5);
+        expect(analyticsRes.body.period.interventions).toBe(1);
+        expect(analyticsRes.body.period.interventionsCompleted).toBe(1);
+        expect(analyticsRes.body.period.dashboardPracticeCompleted).toBe(4);
+    });
+
+    it("surfaces workspace_launch_events in workspaceHandoffs without fabricating telemetry_sessions", async () => {
+        const userId = await onboardUser("ws-handoff-analytics@sunway.edu.my");
+
+        await request(app)
+            .post("/api/telemetry/workspace-launches")
+            .set("x-user-id", userId)
+            .send({
+                launchId: "launch-a1",
+                shapingWeek: 1,
+                workspaceUri: "vscode://",
+                launchOutcome: "apparently_opened"
+            });
+
+        await request(app)
+            .post("/api/telemetry/workspace-launches")
+            .set("x-user-id", userId)
+            .send({
+                launchId: "launch-a2",
+                shapingWeek: 1,
+                workspaceUri: "vscode://",
+                launchOutcome: "outcome_unknown"
+            });
+
+        const res = await request(app)
+            .get("/api/telemetry/analytics")
+            .set("x-user-id", userId);
+
+        expect(res.status).toBe(200);
+        expect(res.body.hasData).toBe(true);
+        expect(res.body.workspaceHandoffs).toEqual({
+            totalAttempts: 2,
+            apparentlyOpened: 1,
+            returnedToBrowser: 0,
+            outcomeUnknown: 1,
+            failed: 0,
+            initiatedOnly: 0
+        });
+        expect(res.body.overall.workspaceLaunches).toBe(0);
+        expect(res.body.overall.workspaceLaunchRate).toBeNull();
     });
 });

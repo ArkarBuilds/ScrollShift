@@ -64,6 +64,9 @@ export function ProfileView({ api, user, onUserUpdated }) {
     const [preferredDuration, setPreferredDuration] = useState(
         user.preferredTaskDurationSec ? String(user.preferredTaskDurationSec) : "auto"
     );
+    const [preferredWorkspaceUri, setPreferredWorkspaceUri] = useState(
+        user.preferredWorkspaceUri || ""
+    );
 
     const [fieldErrors, setFieldErrors] = useState({});
     const [saving, setSaving] = useState(false);
@@ -83,6 +86,7 @@ export function ProfileView({ api, user, onUserUpdated }) {
         setPreferredDuration(
             user.preferredTaskDurationSec ? String(user.preferredTaskDurationSec) : "auto"
         );
+        setPreferredWorkspaceUri(user.preferredWorkspaceUri || "");
     }, [user]);
 
     useEffect(() => {
@@ -140,6 +144,14 @@ export function ProfileView({ api, user, onUserUpdated }) {
         if (preferredTaskTypes.length === 0) {
             errors.preferredTaskTypes = "Select at least one micro-task type.";
         }
+        const trimmedWs = preferredWorkspaceUri.trim();
+        if (
+            trimmedWs &&
+            !/^(vscode(-insiders)?:\/\/|[a-zA-Z]:[\\/]|\/)/i.test(trimmedWs)
+        ) {
+            errors.preferredWorkspaceUri =
+                "Enter a vscode:// URI or an absolute project folder path, or leave blank to open VS Code.";
+        }
 
         setFieldErrors(errors);
         return Object.keys(errors).length === 0;
@@ -163,7 +175,8 @@ export function ProfileView({ api, user, onUserUpdated }) {
             targetDomain: resolvedDomain,
             skillLevel,
             learningObjective: learningObjective.trim(),
-            preferredTaskTypes
+            preferredTaskTypes,
+            preferredWorkspaceUri: preferredWorkspaceUri.trim() || null
         };
 
         if (preferredDuration !== "auto") {
@@ -177,6 +190,15 @@ export function ProfileView({ api, user, onUserUpdated }) {
             const res = await api.updateMyProfile(user.userId, payload);
             onUserUpdated(res.user);
             setSuccessMessage("Profile and learning preferences saved.");
+            if (typeof window !== "undefined") {
+                window.postMessage(
+                    {
+                        source: "scrollshift-dashboard",
+                        type: "EXTENSION_SYNC_NOW"
+                    },
+                    window.location.origin
+                );
+            }
         } catch (err) {
             setErrorMessage(err.message || "Could not save profile changes. Please try again.");
         } finally {
@@ -448,6 +470,39 @@ export function ProfileView({ api, user, onUserUpdated }) {
                                     className="mt-1.5 text-xs text-red-600"
                                 >
                                     {fieldErrors.learningObjective}
+                                </p>
+                            )}
+                        </div>
+
+                        <div>
+                            <label
+                                htmlFor="profile-workspace-uri"
+                                className="block text-sm font-medium text-slate-800 mb-1.5"
+                            >
+                                VS Code workspace destination (optional)
+                            </label>
+                            <input
+                                id="profile-workspace-uri"
+                                type="text"
+                                value={preferredWorkspaceUri}
+                                onChange={(e) => {
+                                    setPreferredWorkspaceUri(e.target.value);
+                                    setSuccessMessage("");
+                                    clearFieldError("preferredWorkspaceUri");
+                                }}
+                                aria-invalid={Boolean(fieldErrors.preferredWorkspaceUri)}
+                                placeholder="Leave blank to launch VS Code, or enter a folder path or vscode:// URI"
+                                className={
+                                    fieldErrors.preferredWorkspaceUri ? INPUT_ERROR_CLASS : INPUT_CLASS
+                                }
+                            />
+                            {fieldErrors.preferredWorkspaceUri ? (
+                                <p role="alert" className="mt-1.5 text-xs text-red-600">
+                                    {fieldErrors.preferredWorkspaceUri}
+                                </p>
+                            ) : (
+                                <p className="mt-1.5 text-xs text-slate-500">
+                                    When set, ScrollShift opens this project folder or URI in VS Code after micro-tasks.
                                 </p>
                             )}
                         </div>

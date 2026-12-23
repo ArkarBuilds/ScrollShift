@@ -3,9 +3,13 @@ import { getUserProfileById } from "../queries/user.queries.js";
 import {
     getInterceptionEventsForAnalytics,
     getResolvedMicroTasksForAnalytics,
+    getScrollReflectionEventsForUser,
     getTelemetrySessionsForAnalytics,
+    getWorkspaceLaunchEventsForUser,
     insertInterceptionEvent,
-    insertTelemetrySession
+    insertTelemetrySession,
+    upsertScrollReflectionEvent,
+    upsertWorkspaceLaunchEvent
 } from "../queries/telemetry.queries.js";
 import {
     addCalendarDays,
@@ -97,6 +101,10 @@ function computeFsi(t1, t2, t3) {
 function computeRate(numerator, denominator) {
     if (!denominator || denominator <= 0) return null;
     return Number(((numerator / denominator) * 100).toFixed(1));
+}
+
+function isDashboardPracticeEvent(event) {
+    return String(event?.target_url || "").trim().toUpperCase() === "DASHBOARD_PRACTICE";
 }
 
 function buildBuckets({ range, todayKey, earliestActivityKey }) {
@@ -192,6 +200,31 @@ export function createAnalyticsService({
         return insertTelemetrySession(db, payload);
     }
 
+    async function recordReflectionEvent(db, payload) {
+        if (payload?.requireTaskPivot && payload?.responseChoice === "intentional_browsing") {
+            throw new AppError(
+                "Task pivot is required for Week 4 reflection prompts.",
+                {
+                    statusCode: 400,
+                    code: "TASK_PIVOT_REQUIRED"
+                }
+            );
+        }
+        return upsertScrollReflectionEvent(db, payload);
+    }
+
+    async function getReflectionEvents(db, { userId, limit = 50 }) {
+        return getScrollReflectionEventsForUser(db, userId, limit);
+    }
+
+    async function recordWorkspaceLaunchEvent(db, payload) {
+        return upsertWorkspaceLaunchEvent(db, payload);
+    }
+
+    async function getWorkspaceLaunchEvents(db, { userId, limit = 50 }) {
+        return getWorkspaceLaunchEventsForUser(db, userId, limit);
+    }
+
     async function getBehaviouralAnalytics(db, { userId, range = "7d", timezone = null }) {
         const normalizedRange = range || "7d";
         if (!VALID_RANGES.has(normalizedRange)) {
@@ -201,13 +234,15 @@ export function createAnalyticsService({
             });
         }
 
-        const [userProfile, events, sessions, taskCounts, resolvedTasks] = await Promise.all([
-            getUserProfileById(db, userId),
-            getInterceptionEventsForAnalytics(db, userId),
-            getTelemetrySessionsForAnalytics(db, userId),
-            getTaskCountsForUser(db, userId),
-            getResolvedMicroTasksForAnalytics(db, userId)
-        ]);
+        const [userProfile, events, sessions, taskCounts, resolvedTasks, workspaceLaunchEvents] =
+            await Promise.all([
+                getUserProfileById(db, userId),
+                getInterceptionEventsForAnalytics(db, userId),
+                getTelemetrySessionsForAnalytics(db, userId),
+                getTaskCountsForUser(db, userId),
+                getResolvedMicroTasksForAnalytics(db, userId),
+                getWorkspaceLaunchEventsForUser(db, userId, 200)
+            ]);
 
         const resolvedTimezone = timezone || userProfile?.timezone || defaultTimezone;
         assertValidTimeZone(resolvedTimezone);
@@ -215,6 +250,10 @@ export function createAnalyticsService({
         const nowDate = nowFn();
         const nowMs = nowDate instanceof Date ? nowDate.getTime() : Number(nowDate);
         const todayKey = getLocalDayKey(new Date(nowMs), resolvedTimezone);
+
+        // Exclude non-extension dashboard practice events (including any legacy rows)
+        // so Interventions and Completed-after-intervention reflect only Chrome extension feed prompts.
+        const extensionEvents = events.filter((event) => !isDashboardPracticeEvent(event));
 
         // 1. Raw interception status counts & latency
         const statusCounts = {
@@ -228,14 +267,14 @@ export function createAnalyticsService({
         let latencySum = 0;
         let latencyCount = 0;
 
-        // Deduplicated task outcome tracking across both interception_events and micro_tasks.
+        // Deduplicated task outcome tracking across both extension interception_events and micro_tasks.
         // Keyed by `task:<task_id>` when a task_id exists, or `event:<event_id>` otherwise.
         // Precedence: "completed" supersedes any non-completed attempt for the same task_id.
         const outcomeMap = new Map();
         const completedInterventionKeys = new Map(); // key -> earliest localDayKey
         const allActivityDayKeys = [];
 
-        for (const event of events) {
+        for (const event of extensionEvents) {
             const status = event.interaction_status;
             if (status in statusCounts) {
                 statusCounts[status] += 1;
@@ -343,15 +382,19 @@ export function createAnalyticsService({
             return { ...session, t1, t2, t3, wlr, dayKey };
         });
 
-        const totalInterceptions = events.length;
+        const totalInterceptions = extensionEvents.length;
         const sessionCount = sessionsWithDay.length;
 
         let deduplicatedCompleted = 0;
         let deduplicatedAttempted = 0;
-        for (const outcome of outcomeMap.values()) {
+        let dashboardPracticeCompleted = 0;
+        for (const [outcomeKey, outcome] of outcomeMap.entries()) {
             deduplicatedAttempted += 1;
             if (outcome.status === "completed") {
                 deduplicatedCompleted += 1;
+                if (!completedInterventionKeys.has(outcomeKey)) {
+                    dashboardPracticeCompleted += 1;
+                }
             }
         }
 
@@ -361,11 +404,35 @@ export function createAnalyticsService({
         const practiceTimeMin = Number((t2Total + t3Total).toFixed(2));
         const interventionsCompleted = completedInterventionKeys.size;
 
+        const workspaceHandoffs = {
+            totalAttempts: workspaceLaunchEvents.length,
+            apparentlyOpened: 0,
+            returnedToBrowser: 0,
+            outcomeUnknown: 0,
+            failed: 0,
+            initiatedOnly: 0
+        };
+        for (const wsEvent of workspaceLaunchEvents) {
+            if (wsEvent.launch_outcome === "apparently_opened") {
+                workspaceHandoffs.apparentlyOpened += 1;
+            } else if (wsEvent.launch_outcome === "returned_to_browser") {
+                workspaceHandoffs.apparentlyOpened += 1;
+                workspaceHandoffs.returnedToBrowser += 1;
+            } else if (wsEvent.launch_outcome === "outcome_unknown") {
+                workspaceHandoffs.outcomeUnknown += 1;
+            } else if (wsEvent.launch_outcome === "failed") {
+                workspaceHandoffs.failed += 1;
+            } else if (wsEvent.launch_outcome === "initiated") {
+                workspaceHandoffs.initiatedOnly += 1;
+            }
+        }
+
         const hasData =
             totalInterceptions > 0 ||
             sessionCount > 0 ||
             taskCounts.completed > 0 ||
-            taskCounts.dismissed > 0;
+            taskCounts.dismissed > 0 ||
+            workspaceHandoffs.totalAttempts > 0;
 
         // 3. Timezone-aware dailyProgress (last 14 active days, backward-compatible with OverviewView)
         const dailyMap = new Map();
@@ -376,7 +443,7 @@ export function createAnalyticsService({
             return dailyMap.get(dayKey);
         };
 
-        for (const event of events) {
+        for (const event of extensionEvents) {
             const dayKey = getLocalDayKey(event.trigger_timestamp, resolvedTimezone);
             if (!dayKey) continue;
             const entry = ensureDaily(dayKey);
@@ -400,7 +467,7 @@ export function createAnalyticsService({
             .sort((a, b) => a.day.localeCompare(b.day))
             .slice(-14);
 
-        const recentEvents = events.slice(-20).reverse();
+        const recentEvents = extensionEvents.slice(-20).reverse();
 
         // 4. Period-scoped series for Learning Activity & Behavioural Improvement
         const earliestActivityKey =
@@ -422,6 +489,7 @@ export function createAnalyticsService({
                 practiceTimeMin: 0,
                 interventions: 0,
                 interventionsCompleted: 0,
+                dashboardPracticeCompleted: 0,
                 sessionCount: 0,
                 workspaceLaunches: 0,
                 t1DistractionMin: 0,
@@ -438,15 +506,18 @@ export function createAnalyticsService({
             return bucketMap.get(lookupKey) || null;
         };
 
-        for (const outcome of outcomeMap.values()) {
+        for (const [outcomeKey, outcome] of outcomeMap.entries()) {
             if (outcome.status !== "completed" || !outcome.dayKey) continue;
             const bucket = findBucket(outcome.dayKey);
             if (bucket) {
                 bucket.tasksCompleted += 1;
+                if (!completedInterventionKeys.has(outcomeKey)) {
+                    bucket.dashboardPracticeCompleted += 1;
+                }
             }
         }
 
-        for (const event of events) {
+        for (const event of extensionEvents) {
             const dayKey = getLocalDayKey(event.trigger_timestamp, resolvedTimezone);
             const bucket = findBucket(dayKey);
             if (bucket) {
@@ -480,6 +551,7 @@ export function createAnalyticsService({
         let periodTasksCompleted = 0;
         let periodInterventions = 0;
         let periodInterventionsCompleted = 0;
+        let periodDashboardPracticeCompleted = 0;
         let periodSessionCount = 0;
         let periodWorkspaceLaunches = 0;
         let periodT1 = 0;
@@ -491,6 +563,7 @@ export function createAnalyticsService({
             periodTasksCompleted += bucket.tasksCompleted;
             periodInterventions += bucket.interventions;
             periodInterventionsCompleted += bucket.interventionsCompleted;
+            periodDashboardPracticeCompleted += bucket.dashboardPracticeCompleted;
             periodSessionCount += bucket.sessionCount;
             periodWorkspaceLaunches += bucket.workspaceLaunches;
             periodT1 += bucket.t1DistractionMin;
@@ -505,7 +578,8 @@ export function createAnalyticsService({
                 tasksCompleted: bucket.tasksCompleted,
                 practiceTimeMin: roundedPracticeMin,
                 interventions: bucket.interventions,
-                interventionsCompleted: bucket.interventionsCompleted
+                interventionsCompleted: bucket.interventionsCompleted,
+                dashboardPracticeCompleted: bucket.dashboardPracticeCompleted
             });
 
             if (bucket.sessionCount > 0) {
@@ -570,6 +644,7 @@ export function createAnalyticsService({
                 completedExercises: interventionsCompleted
             },
             tasks: taskCounts,
+            workspaceHandoffs,
             engagement: {
                 sessionCount,
                 t1DistractionMin: Number(t1Total.toFixed(2)),
@@ -588,6 +663,7 @@ export function createAnalyticsService({
                 focusStaminaIndex,
                 interventions: totalInterceptions,
                 interventionsCompleted,
+                dashboardPracticeCompleted,
                 workspaceLaunchRate,
                 sessionCount
             },
@@ -600,6 +676,7 @@ export function createAnalyticsService({
                 practiceTimeMin: Number((periodT2 + periodT3).toFixed(2)),
                 interventions: periodInterventions,
                 interventionsCompleted: periodInterventionsCompleted,
+                dashboardPracticeCompleted: periodDashboardPracticeCompleted,
                 sessionCount: periodSessionCount,
                 workspaceLaunches: periodWorkspaceLaunches,
                 focusStaminaIndex: computeFsi(periodT1, periodT2, periodT3),
@@ -616,6 +693,10 @@ export function createAnalyticsService({
     return {
         recordInterceptionEvent,
         recordTelemetrySession,
+        recordReflectionEvent,
+        getReflectionEvents,
+        recordWorkspaceLaunchEvent,
+        getWorkspaceLaunchEvents,
         getBehaviouralAnalytics
     };
 }

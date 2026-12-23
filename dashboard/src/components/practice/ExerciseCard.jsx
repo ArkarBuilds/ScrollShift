@@ -24,7 +24,7 @@ const SNIPPET_HEADINGS = {
 const STATUS_BADGE_MAP = {
     available: { label: "Ready", className: "bg-forest-800 text-slate-200 border-forest-100" },
     consumed: { label: "In progress", className: "bg-slate-100 text-slate-700 border-slate-200" },
-    completed: { label: "Completed", className: "bg-forest-50 text-forest-800 border-forest-100" },
+    completed: { label: "Completed", className: "bg-forest-800 text-slate-200 border-forest-100" },
     dismissed: { label: "Dismissed", className: "bg-slate-100 text-slate-500 border-slate-200" }
 };
 

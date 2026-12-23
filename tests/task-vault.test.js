@@ -913,9 +913,9 @@ test("background integration: tasks completed on the dashboard are reconciled in
     assert.equal(secondSync.reconciled, 1);
     assert.equal((await sw.context.getTask(dashboardCompletedId)).cache_status, "completed");
 
-    // 3. Feed entry must NOT present the already-completed dashboard task.
+    // 3. Feed entry must NOT present the already-completed dashboard task or leak a demo task.
     const d = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
-    assert.notEqual(d.task.task_id, dashboardCompletedId);
+    assert.equal(d.task, null);
 });
 
 test("background integration: SUBMIT_TASK_ANSWER evaluates via centralised backend, strips expected_answer, and only completes when backend confirms isCorrect", async () => {

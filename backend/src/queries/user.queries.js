@@ -6,8 +6,8 @@ const USER_PROFILE_COLUMNS = `
     user_id, email, display_name, target_domain, skill_level, learning_objective,
     preferred_task_types, preferred_task_duration_sec, wake_up_time, timezone,
     stamina_baseline_sec, current_shaping_week, selected_calendar_ids,
-    onboarding_completed, last_task_generation_at, last_task_generation_error,
-    created_at, updated_at
+    preferred_workspace_uri, onboarding_completed, last_task_generation_at,
+    last_task_generation_error, created_at, updated_at
 `;
 
 export async function getUserProfileById(db, userId) {
@@ -43,7 +43,8 @@ export async function upsertOnboardedUser(
         wakeUpTime,
         timezone,
         currentShapingWeek,
-        staminaBaselineSec
+        staminaBaselineSec,
+        preferredWorkspaceUri = null
     }
 ) {
     const existing = await getUserProfileByEmail(db, email);
@@ -61,6 +62,7 @@ export async function upsertOnboardedUser(
                  timezone = COALESCE($9, timezone),
                  current_shaping_week = COALESCE($10, current_shaping_week),
                  stamina_baseline_sec = COALESCE($11, stamina_baseline_sec),
+                 preferred_workspace_uri = COALESCE($12, preferred_workspace_uri),
                  onboarding_completed = TRUE,
                  updated_at = NOW()
              WHERE user_id = $1
@@ -76,7 +78,8 @@ export async function upsertOnboardedUser(
                 wakeUpTime ?? null,
                 timezone ?? null,
                 currentShapingWeek ?? null,
-                staminaBaselineSec ?? null
+                staminaBaselineSec ?? null,
+                preferredWorkspaceUri ?? null
             ]
         );
         return { user: result.rows[0], isNewUser: false };
@@ -86,8 +89,8 @@ export async function upsertOnboardedUser(
         `INSERT INTO users (
             email, display_name, target_domain, skill_level, learning_objective,
             preferred_task_types, preferred_task_duration_sec, wake_up_time, timezone,
-            current_shaping_week, stamina_baseline_sec, onboarding_completed
-        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, TRUE)
+            current_shaping_week, stamina_baseline_sec, preferred_workspace_uri, onboarding_completed
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, TRUE)
         RETURNING ${USER_PROFILE_COLUMNS}`,
         [
             email.trim(),
@@ -100,7 +103,8 @@ export async function upsertOnboardedUser(
             wakeUpTime ?? "08:00",
             timezone ?? "Asia/Kuala_Lumpur",
             currentShapingWeek ?? 1,
-            staminaBaselineSec ?? 0
+            staminaBaselineSec ?? 0,
+            preferredWorkspaceUri ?? null
         ]
     );
 
@@ -121,6 +125,7 @@ export async function updateUserProfile(
         timezone,
         currentShapingWeek,
         staminaBaselineSec,
+        preferredWorkspaceUri,
         onboardingCompleted
     }
 ) {
@@ -150,6 +155,7 @@ export async function updateUserProfile(
     addField("timezone", timezone);
     addField("current_shaping_week", currentShapingWeek);
     addField("stamina_baseline_sec", staminaBaselineSec);
+    addField("preferred_workspace_uri", preferredWorkspaceUri);
     addField("onboarding_completed", onboardingCompleted);
 
     if (sets.length === 0) {

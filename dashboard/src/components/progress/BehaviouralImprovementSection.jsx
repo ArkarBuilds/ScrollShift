@@ -86,6 +86,7 @@ export function BehaviouralImprovementSection({
     overall,
     engagement,
     interventions,
+    workspaceHandoffs,
     behaviouralTrend
 }) {
     const trendList = Array.isArray(behaviouralTrend) ? behaviouralTrend : [];
@@ -235,7 +236,15 @@ export function BehaviouralImprovementSection({
                                 ? `${workspaceLaunches} of ${sessionCount} recorded focus ${
                                       sessionCount === 1 ? "session" : "sessions"
                                   } led to opening your coding workspace.`
-                                : "Percentage of recorded focus sessions that lead to launching your coding workspace."}
+                                : workspaceHandoffs?.totalAttempts > 0
+                                  ? `${workspaceHandoffs.apparentlyOpened} of ${
+                                        workspaceHandoffs.totalAttempts
+                                    } VS Code handoff ${
+                                        workspaceHandoffs.totalAttempts === 1
+                                            ? "attempt"
+                                            : "attempts"
+                                    } opened externally (focus session time not yet recorded).`
+                                  : "Percentage of recorded focus sessions that lead to launching your coding workspace."}
                         </p>
                     </div>
 

@@ -25,7 +25,7 @@
         "https://*.instagram.com/*",
         "https://*.reddit.com/*"
       ],
-      "js": ["content.js"],
+      "js": ["workspace-launcher.js", "content.js"],
       "run_at": "document_idle"
     },
     {

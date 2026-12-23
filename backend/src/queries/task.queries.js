@@ -181,6 +181,20 @@ export async function updateMicroTaskStatus(db, { userId, taskId, status, allowe
     return result.rows[0] || null;
 }
 
+export async function incrementMicroTaskAttemptCount(db, { userId, taskId }) {
+    const result = await db.query(
+        `UPDATE micro_tasks
+         SET attempt_count = attempt_count + 1,
+             updated_at = NOW()
+         WHERE user_id = $1
+           AND task_id = $2
+         RETURNING attempt_count`,
+        [userId, taskId]
+    );
+
+    return result.rows[0]?.attempt_count ?? null;
+}
+
 export async function deleteAvailableTasksForOtherDomain(db, { userId, targetDomain }) {
     const result = await db.query(
         `DELETE FROM micro_tasks
@@ -192,6 +206,18 @@ export async function deleteAvailableTasksForOtherDomain(db, { userId, targetDom
     );
 
     return result.rows.length;
+}
+
+export async function getAvailableTaskIdsForUser(db, userId) {
+    const result = await db.query(
+        `SELECT task_id
+         FROM micro_tasks
+         WHERE user_id = $1
+           AND status = 'available'`,
+        [userId]
+    );
+
+    return result.rows.map((row) => row.task_id);
 }
 
 export async function getResolvedTaskStatusesForUser(db, { userId, limit = 100 } = {}) {

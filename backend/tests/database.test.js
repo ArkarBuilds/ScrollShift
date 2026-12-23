@@ -78,7 +78,10 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "001_initial_schema.sql",
             "002_user_calendar_preferences.sql",
             "003_learning_profile_and_gemini_tasks.sql",
-            "004_task_evaluation_fields.sql"
+            "004_task_evaluation_fields.sql",
+            "005_task_completion_router.sql",
+            "006_scroll_reflection_events.sql",
+            "007_workspace_launch_events.sql"
         ]);
         expect(firstRun.skipped).toEqual([]);
 
@@ -88,7 +91,10 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "001_initial_schema.sql",
             "002_user_calendar_preferences.sql",
             "003_learning_profile_and_gemini_tasks.sql",
-            "004_task_evaluation_fields.sql"
+            "004_task_evaluation_fields.sql",
+            "005_task_completion_router.sql",
+            "006_scroll_reflection_events.sql",
+            "007_workspace_launch_events.sql"
         ]);
 
         const tablesResult = await db.query(
@@ -106,8 +112,10 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "micro_tasks",
             "oauth_credentials",
             "schema_migrations",
+            "scroll_reflection_events",
             "telemetry_sessions",
-            "users"
+            "users",
+            "workspace_launch_events"
         ]);
     });
 

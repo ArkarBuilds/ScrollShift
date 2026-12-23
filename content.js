@@ -309,7 +309,74 @@ function showHardBlockOverlay(feedType, commitment = null) {
     });
 }
 
-function showInterventionOverlay(feedType, microTask = null) {
+const OVERLAY_TASK_TYPES = Object.freeze({
+    multiple_choice: {
+        label: "Multiple-Choice Quiz",
+        snippetHeading: "Reference snippet",
+        inputMode: "options",
+        inputLabel: "Choose an answer",
+        placeholder: ""
+    },
+    concept_recall: {
+        label: "Concept & Syntax Recall",
+        snippetHeading: "Example",
+        inputMode: "text",
+        inputLabel: "Your answer",
+        placeholder: "Write a concise answer..."
+    },
+    code_reading: {
+        label: "Code Reading",
+        snippetHeading: "Code to read",
+        inputMode: "text",
+        inputLabel: "Your answer",
+        placeholder: "What does this code evaluate to or do?"
+    },
+    output_prediction: {
+        label: "Output Prediction",
+        snippetHeading: "Predict the output",
+        inputMode: "multiline",
+        inputLabel: "Predicted output",
+        placeholder: "Enter the expected output..."
+    },
+    fill_in_blank: {
+        label: "Fill-in-the-Blank",
+        snippetHeading: "Complete the blank",
+        inputMode: "code_line",
+        inputLabel: "Missing code",
+        placeholder: "Type the missing code or keyword..."
+    },
+    bug_fix: {
+        label: "Bug Fixing",
+        snippetHeading: "Spot and fix the bug",
+        inputMode: "multiline",
+        inputLabel: "Corrected code",
+        placeholder: "Write the corrected code or fixed line..."
+    },
+    logic_exercise: {
+        label: "Logic Exercises",
+        snippetHeading: "Code context",
+        inputMode: "text",
+        inputLabel: "Your answer",
+        placeholder: "Enter your answer or reasoning..."
+    }
+});
+
+function getTaskTypeConfig(task) {
+    const base = OVERLAY_TASK_TYPES[task?.task_type] || {
+        label: "Coding Exercise",
+        snippetHeading: "Code snippet",
+        inputMode: "text",
+        inputLabel: "Your answer",
+        placeholder: "Enter your answer..."
+    };
+    const hasOptions = Array.isArray(task?.options) && task.options.length > 0;
+    return {
+        ...base,
+        inputMode: hasOptions ? "options" : base.inputMode === "options" ? "text" : base.inputMode
+    };
+}
+
+function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}) {
     // Prevent duplicate overlays for the same feed
     const existingHost = document.getElementById(OVERLAY_HOST_ID);
 
@@ -411,17 +478,51 @@ function showInterventionOverlay(feedType, microTask = null) {
             line-height: 1.55;
         }
 
-        .code-block {
+        .code-container {
             margin: 0 0 16px;
-            padding: 12px 14px;
             border-radius: 10px;
+            overflow: hidden;
+            border: 1px solid #c9e6d3;
+        }
+
+        .code-header {
+            padding: 6px 12px;
+            background: #e3f4e9;
+            color: #1c3b2a;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.01em;
+        }
+
+        .code-block {
+            margin: 0;
+            padding: 12px 14px;
             background: #17241d;
             color: #e6f4ea;
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
             font-size: 13px;
             line-height: 1.5;
             overflow-x: auto;
-            white-space: pre-wrap;
+            white-space: pre;
+            tab-size: 4;
+        }
+
+        .input-group {
+            margin-bottom: 16px;
+        }
+
+        .input-label {
+            display: block;
+            margin-bottom: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            color: #234b35;
+        }
+
+        .input-hint {
+            margin-top: 5px;
+            font-size: 11px;
+            color: #4b6b59;
         }
 
         .choices {
@@ -457,12 +558,23 @@ function showInterventionOverlay(feedType, microTask = null) {
         .answer-input {
             width: 100%;
             padding: 10px 12px;
-            margin-bottom: 16px;
             border: 1.5px solid #b8dfc6;
             border-radius: 8px;
             background: #ffffff;
             color: #1c3b2a;
             font-size: 14px;
+            font-family: inherit;
+        }
+
+        .answer-input.code-input {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 13px;
+            line-height: 1.45;
+        }
+
+        .answer-input.multiline {
+            min-height: 78px;
+            resize: vertical;
         }
 
         .answer-input:focus {
@@ -558,13 +670,14 @@ function showInterventionOverlay(feedType, microTask = null) {
     platform.textContent = "Detected: " + feedType.replace(/_/g, " ").toLowerCase();
 
     if (isValidMicroTask(microTask)) {
+        const typeConfig = getTaskTypeConfig(microTask);
         const badge = document.createElement("span");
         badge.className = "badge";
         const domain = microTask.target_domain || "Technical Practice";
         const duration = microTask.estimated_duration_sec
             ? ` • ${microTask.estimated_duration_sec}s`
             : "";
-        badge.textContent = `${domain}${duration}`;
+        badge.textContent = `${domain} • ${typeConfig.label}${duration}`;
         metaRow.append(badge, platform);
 
         const title = document.createElement("h2");
@@ -574,32 +687,46 @@ function showInterventionOverlay(feedType, microTask = null) {
         modal.append(metaRow, title);
 
         if (typeof microTask.code_snippet === "string" && microTask.code_snippet.trim().length > 0) {
+            const codeContainer = document.createElement("div");
+            codeContainer.className = "code-container";
+
+            const codeHeader = document.createElement("div");
+            codeHeader.className = "code-header";
+            codeHeader.textContent = typeConfig.snippetHeading;
+
             const codeBlock = document.createElement("pre");
             codeBlock.className = "code-block";
             const codeEl = document.createElement("code");
             codeEl.textContent = microTask.code_snippet;
             codeBlock.appendChild(codeEl);
-            modal.appendChild(codeBlock);
+
+            codeContainer.append(codeHeader, codeBlock);
+            modal.appendChild(codeContainer);
         }
 
         let selectedAnswer = "";
         let answerInput = null;
 
-        if (Array.isArray(microTask.options) && microTask.options.length > 0) {
+        if (typeConfig.inputMode === "options") {
             const choicesContainer = document.createElement("div");
             choicesContainer.className = "choices";
+            choicesContainer.setAttribute("role", "radiogroup");
+            choicesContainer.setAttribute("aria-label", typeConfig.inputLabel);
 
             microTask.options.forEach((optionText) => {
                 const choiceBtn = document.createElement("button");
                 choiceBtn.type = "button";
                 choiceBtn.className = "choice-btn";
+                choiceBtn.setAttribute("aria-pressed", "false");
                 choiceBtn.textContent = optionText;
 
                 choiceBtn.addEventListener("click", () => {
                     choicesContainer.querySelectorAll(".choice-btn").forEach((btn) => {
                         btn.classList.remove("selected");
+                        btn.setAttribute("aria-pressed", "false");
                     });
                     choiceBtn.classList.add("selected");
+                    choiceBtn.setAttribute("aria-pressed", "true");
                     selectedAnswer = optionText;
                 });
 
@@ -608,11 +735,44 @@ function showInterventionOverlay(feedType, microTask = null) {
 
             modal.appendChild(choicesContainer);
         } else {
-            answerInput = document.createElement("input");
-            answerInput.type = "text";
-            answerInput.className = "answer-input";
-            answerInput.placeholder = "Enter your answer...";
-            modal.appendChild(answerInput);
+            const inputGroup = document.createElement("div");
+            inputGroup.className = "input-group";
+
+            const label = document.createElement("label");
+            label.className = "input-label";
+            label.htmlFor = "dsc-answer-input";
+            label.textContent = typeConfig.inputLabel;
+            inputGroup.appendChild(label);
+
+            if (typeConfig.inputMode === "multiline") {
+                answerInput = document.createElement("textarea");
+                answerInput.rows = 3;
+                answerInput.className = "answer-input code-input multiline";
+                answerInput.spellcheck = false;
+            } else {
+                answerInput = document.createElement("input");
+                answerInput.type = "text";
+                answerInput.className =
+                    typeConfig.inputMode === "code_line"
+                        ? "answer-input code-input"
+                        : "answer-input";
+                if (typeConfig.inputMode === "code_line") {
+                    answerInput.spellcheck = false;
+                }
+            }
+
+            answerInput.id = "dsc-answer-input";
+            answerInput.placeholder = typeConfig.placeholder;
+            inputGroup.appendChild(answerInput);
+
+            if (typeConfig.inputMode === "multiline") {
+                const hint = document.createElement("div");
+                hint.className = "input-hint";
+                hint.textContent = "Press Ctrl+Enter (or Cmd+Enter) to submit.";
+                inputGroup.appendChild(hint);
+            }
+
+            modal.appendChild(inputGroup);
         }
 
         const feedback = document.createElement("div");
@@ -637,7 +797,7 @@ function showInterventionOverlay(feedType, microTask = null) {
             removeInterventionOverlay();
         });
 
-        let isCompleted = false;
+        let isCompleted = Boolean(overlayOptions?.postTaskPending);
         let isSubmitting = false;
 
         const showFeedback = (variant, mainText, extraExplanation = null, reflectionPrompt = null) => {
@@ -661,6 +821,412 @@ function showInterventionOverlay(feedType, microTask = null) {
                 refPara.textContent = `Reflection: ${reflectionPrompt}`;
                 feedback.appendChild(refPara);
             }
+        };
+
+        const bypassButton = document.createElement("button");
+        bypassButton.type = "button";
+        bypassButton.className = "btn-secondary";
+        bypassButton.textContent = "Continue browsing";
+        bypassButton.addEventListener("click", () => {
+            reportTaskOutcome("TASK_BYPASSED");
+            removeInterventionOverlay();
+        });
+
+        const WORKSPACE_CONFIRM_TIMEOUT_MS = 1200;
+
+        const resolveDestination = (rawUri) => {
+            if (typeof buildWorkspaceUri === "function") {
+                return buildWorkspaceUri(rawUri);
+            }
+            const trimmed = typeof rawUri === "string" ? rawUri.trim() : "";
+            if (!trimmed) {
+                return { valid: true, uri: "vscode://", mode: "app_default", error: null };
+            }
+            if (/^vscode(-insiders)?:\/\//i.test(trimmed)) {
+                return { valid: true, uri: trimmed, mode: "app_default", error: null };
+            }
+            return {
+                valid: false,
+                uri: null,
+                mode: "invalid",
+                error: "Malformed VS Code workspace URI."
+            };
+        };
+
+        const reportWorkspaceTelemetry = ({
+            launchId,
+            sessionId = null,
+            taskId = null,
+            shapingWeek = 1,
+            workspaceUri,
+            launchOutcome,
+            failureReason = null,
+            initiatedAt,
+            resolvedAt = null,
+            returnedAt = null
+        }) => {
+            sendSessionMessage({
+                type: "WORKSPACE_LAUNCH_EVENT",
+                launchId,
+                sessionId,
+                taskId,
+                shapingWeek,
+                targetFeed: feedType,
+                workspaceUri,
+                launchSource: "post_task_overlay",
+                launchOutcome,
+                failureReason,
+                initiatedAt,
+                resolvedAt,
+                returnedAt
+            });
+        };
+
+        const invokeExternalProtocol = (validatedUri) => {
+            if (typeof window.__scrollshiftProtocolLauncher === "function") {
+                window.__scrollshiftProtocolLauncher(validatedUri);
+                return;
+            }
+            const link = document.createElement("a");
+            link.href = validatedUri;
+            link.rel = "noopener";
+            link.style.display = "none";
+            document.body?.appendChild(link);
+            link.click();
+            link.remove();
+        };
+
+        const launchWorkspaceWithObservation = ({
+            rawUri,
+            shapingWeek,
+            sessionId,
+            taskId,
+            onApparentlyOpened,
+            onUnconfirmedOrFailed
+        }) => {
+            const launchId =
+                typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                    ? crypto.randomUUID()
+                    : `launch-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            const initiatedAt = new Date().toISOString();
+            const destination = resolveDestination(rawUri);
+
+            if (!destination.valid) {
+                reportWorkspaceTelemetry({
+                    launchId,
+                    sessionId,
+                    taskId,
+                    shapingWeek,
+                    workspaceUri: String(rawUri || "invalid://"),
+                    launchOutcome: "failed",
+                    failureReason: "invalid_workspace_uri",
+                    initiatedAt,
+                    resolvedAt: initiatedAt
+                });
+                onUnconfirmedOrFailed({
+                    outcome: "failed",
+                    message:
+                        destination.error ||
+                        "The configured VS Code workspace destination isn't valid. Check your Profile setting or try Continue Browsing."
+                });
+                return;
+            }
+
+            reportWorkspaceTelemetry({
+                launchId,
+                sessionId,
+                taskId,
+                shapingWeek,
+                workspaceUri: destination.uri,
+                launchOutcome: "initiated",
+                initiatedAt
+            });
+
+            let settled = false;
+            let timerId = null;
+
+            const cleanupListeners = () => {
+                window.removeEventListener("blur", handleBlurOrHide);
+                document.removeEventListener("visibilitychange", handleVisibility);
+                if (timerId !== null) {
+                    clearTimeout(timerId);
+                    timerId = null;
+                }
+            };
+
+            const attachReturnListener = () => {
+                const handleReturn = () => {
+                    if (document.visibilityState === "hidden") {
+                        return;
+                    }
+                    window.removeEventListener("focus", handleReturn);
+                    document.removeEventListener("visibilitychange", handleReturn);
+                    reportWorkspaceTelemetry({
+                        launchId,
+                        sessionId,
+                        taskId,
+                        shapingWeek,
+                        workspaceUri: destination.uri,
+                        launchOutcome: "returned_to_browser",
+                        initiatedAt,
+                        returnedAt: new Date().toISOString()
+                    });
+                };
+                window.addEventListener("focus", handleReturn);
+                document.addEventListener("visibilitychange", handleReturn);
+            };
+
+            const handleBlurOrHide = () => {
+                if (settled) return;
+                settled = true;
+                cleanupListeners();
+                reportWorkspaceTelemetry({
+                    launchId,
+                    sessionId,
+                    taskId,
+                    shapingWeek,
+                    workspaceUri: destination.uri,
+                    launchOutcome: "apparently_opened",
+                    initiatedAt,
+                    resolvedAt: new Date().toISOString()
+                });
+                attachReturnListener();
+                onApparentlyOpened();
+            };
+
+            const handleVisibility = () => {
+                if (document.visibilityState === "hidden") {
+                    handleBlurOrHide();
+                }
+            };
+
+            window.addEventListener("blur", handleBlurOrHide);
+            document.addEventListener("visibilitychange", handleVisibility);
+
+            timerId = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                cleanupListeners();
+                reportWorkspaceTelemetry({
+                    launchId,
+                    sessionId,
+                    taskId,
+                    shapingWeek,
+                    workspaceUri: destination.uri,
+                    launchOutcome: "outcome_unknown",
+                    failureReason: "no_focus_change_observed",
+                    initiatedAt,
+                    resolvedAt: new Date().toISOString()
+                });
+                onUnconfirmedOrFailed({
+                    outcome: "outcome_unknown",
+                    message:
+                        "Couldn't open VS Code automatically. Make sure Visual Studio Code is installed, then try again."
+                });
+            }, WORKSPACE_CONFIRM_TIMEOUT_MS);
+
+            try {
+                invokeExternalProtocol(destination.uri);
+            } catch {
+                if (settled) return;
+                settled = true;
+                cleanupListeners();
+                reportWorkspaceTelemetry({
+                    launchId,
+                    sessionId,
+                    taskId,
+                    shapingWeek,
+                    workspaceUri: destination.uri,
+                    launchOutcome: "failed",
+                    failureReason: "protocol_invocation_error",
+                    initiatedAt,
+                    resolvedAt: new Date().toISOString()
+                });
+                onUnconfirmedOrFailed({
+                    outcome: "failed",
+                    message:
+                        "Couldn't open VS Code automatically. Make sure Visual Studio Code is installed, then try again."
+                });
+            }
+        };
+
+        const getPostTaskRoutingConfig = (week, progressionObj = null) => {
+            if (progressionObj?.postTaskRouting && typeof progressionObj.postTaskRouting === "object") {
+                return progressionObj.postTaskRouting;
+            }
+            const w = Math.min(4, Math.max(1, Number(week) || 1));
+            if (w === 3) {
+                return {
+                    primaryAction: "open_vscode",
+                    requireWrittenJustification: true,
+                    persistChoiceAcrossReload: true,
+                    handoffToWorkspace: false
+                };
+            }
+            if (w === 4) {
+                return {
+                    primaryAction: "workspace_handoff",
+                    requireWrittenJustification: false,
+                    persistChoiceAcrossReload: false,
+                    handoffToWorkspace: true
+                };
+            }
+            return {
+                primaryAction: "open_vscode",
+                requireWrittenJustification: false,
+                persistChoiceAcrossReload: false,
+                handoffToWorkspace: false
+            };
+        };
+
+        const renderPostTaskRouting = ({
+            shapingWeek = 1,
+            progression = null,
+            targetWorkspaceUri = "vscode://",
+            sessionId = null,
+            taskId = null
+        }) => {
+            const resolvedWeek = Math.min(4, Math.max(1, Number(shapingWeek) || 1));
+            const routing = getPostTaskRoutingConfig(resolvedWeek, progression);
+            actions.textContent = "";
+
+            const sendPostTask = (action, justificationText = null, onDone = null) => {
+                sendSessionMessage(
+                    {
+                        type: "POST_TASK_ACTION",
+                        sessionId,
+                        taskId,
+                        action,
+                        justificationText
+                    },
+                    (res) => {
+                        if (res && res.ok === false && res.code === "JUSTIFICATION_REQUIRED") {
+                            showFeedback("error", res.error || "Please enter a brief written justification.");
+                            return;
+                        }
+                        if (onDone) {
+                            onDone(res);
+                        }
+                    }
+                );
+            };
+
+            const isWorkspaceHandoff =
+                routing.handoffToWorkspace || routing.primaryAction === "workspace_handoff";
+            const openVsCodeBtn = document.createElement("button");
+            openVsCodeBtn.type = "button";
+            openVsCodeBtn.className = "btn-primary";
+            openVsCodeBtn.textContent =
+                isWorkspaceHandoff ? "Open VS Code Workspace" : "Open VS Code";
+
+            let isLaunchingWorkspace = false;
+
+            openVsCodeBtn.addEventListener("click", () => {
+                if (isLaunchingWorkspace) {
+                    return;
+                }
+                isLaunchingWorkspace = true;
+                const action = isWorkspaceHandoff ? "workspace_handoff" : "open_vscode";
+                openVsCodeBtn.disabled = true;
+                openVsCodeBtn.textContent = "Opening VS Code...";
+                showFeedback("neutral", "Opening Visual Studio Code...");
+
+                // Start the native protocol launch synchronously within the user gesture,
+                // and record the post-task choice without immediately claiming verified success.
+                sendPostTask(action);
+                launchWorkspaceWithObservation({
+                    rawUri: targetWorkspaceUri,
+                    shapingWeek: resolvedWeek,
+                    sessionId,
+                    taskId,
+                    onApparentlyOpened: () => {
+                        isLaunchingWorkspace = false;
+                        activeIntervention = null;
+                        removeInterventionOverlay();
+                    },
+                    onUnconfirmedOrFailed: ({ message }) => {
+                        isLaunchingWorkspace = false;
+                        openVsCodeBtn.disabled = false;
+                        openVsCodeBtn.textContent = "Try Again";
+                        showFeedback("error", message);
+                    }
+                });
+            });
+
+            if (routing.requireWrittenJustification) {
+                const justificationContainer = document.createElement("div");
+                justificationContainer.className = "input-group";
+                justificationContainer.style.display = "none";
+                justificationContainer.style.width = "100%";
+                justificationContainer.style.marginTop = "12px";
+
+                const jLabel = document.createElement("label");
+                jLabel.className = "input-label";
+                jLabel.htmlFor = "dsc-week3-justification";
+                jLabel.textContent = "Written justification (required to continue browsing)";
+
+                const jInput = document.createElement("textarea");
+                jInput.id = "dsc-week3-justification";
+                jInput.rows = 2;
+                jInput.className = "answer-input multiline";
+                jInput.placeholder = "Briefly explain why you are continuing to browse instead of opening VS Code...";
+
+                const jError = document.createElement("div");
+                jError.className = "input-hint";
+                jError.style.color = "#991b1b";
+                jError.style.display = "none";
+
+                const confirmContinueBtn = document.createElement("button");
+                confirmContinueBtn.type = "button";
+                confirmContinueBtn.className = "btn-secondary";
+                confirmContinueBtn.style.marginTop = "8px";
+                confirmContinueBtn.textContent = "Confirm & Continue Browsing";
+
+                confirmContinueBtn.addEventListener("click", () => {
+                    const text = jInput.value.trim();
+                    if (!text) {
+                        jError.textContent = "Please write a brief justification before continuing.";
+                        jError.style.display = "block";
+                        jInput.focus();
+                        return;
+                    }
+                    jError.style.display = "none";
+                    confirmContinueBtn.disabled = true;
+                    sendPostTask("continue_browsing", text, () => {
+                        activeIntervention = null;
+                        removeInterventionOverlay();
+                    });
+                });
+
+                justificationContainer.append(jLabel, jInput, jError, confirmContinueBtn);
+
+                const continueBtn = document.createElement("button");
+                continueBtn.type = "button";
+                continueBtn.className = "btn-secondary";
+                continueBtn.textContent = "Continue Browsing";
+                continueBtn.addEventListener("click", () => {
+                    justificationContainer.style.display = "block";
+                    continueBtn.style.display = "none";
+                    jInput.focus();
+                });
+
+                actions.append(openVsCodeBtn, continueBtn, justificationContainer);
+                return;
+            }
+
+            const continueBtn = document.createElement("button");
+            continueBtn.type = "button";
+            continueBtn.className = "btn-secondary";
+            continueBtn.textContent = "Continue Browsing";
+            continueBtn.addEventListener("click", () => {
+                continueBtn.disabled = true;
+                sendPostTask("continue_browsing", null, () => {
+                    activeIntervention = null;
+                    removeInterventionOverlay();
+                });
+            });
+
+            actions.append(openVsCodeBtn, continueBtn);
         };
 
         const handleSubmit = () => {
@@ -705,19 +1271,51 @@ function showInterventionOverlay(feedType, microTask = null) {
                     return;
                 }
 
+                if (response.hardBlock === true || response.outcome === "hard_blocked") {
+                    activeIntervention = null;
+                    showHardBlockOverlay(feedType, response.commitment || null);
+                    return;
+                }
+
                 if (response.isCorrect === true) {
                     isCompleted = true;
-                    activeIntervention = null;
+                    const resolvedProgression =
+                        response.progression || overlayOptions?.progression || null;
+                    const resolvedWeek =
+                        Number(response.shapingWeek) ||
+                        Number(overlayOptions?.shapingWeek) ||
+                        1;
+                    const resolvedSessionId = activeIntervention ? activeIntervention.sessionId : null;
+                    const resolvedTaskId = activeIntervention
+                        ? activeIntervention.taskId
+                        : microTask.task_id || null;
+                    const shouldPersistPostTask = Boolean(
+                        resolvedProgression?.postTaskRouting?.persistChoiceAcrossReload ??
+                            (resolvedWeek === 3)
+                    );
+                    if (!shouldPersistPostTask) {
+                        activeIntervention = null;
+                    }
                     showFeedback(
                         "success",
                         response.feedback || "Correct! Micro-task completed.",
                         response.explanation || null,
                         response.reflectionPrompt || null
                     );
-                    submitButton.textContent = "Continue Browsing";
                     if (answerInput) {
                         answerInput.disabled = true;
                     }
+                    renderPostTaskRouting({
+                        shapingWeek: resolvedWeek,
+                        progression: resolvedProgression,
+                        targetWorkspaceUri:
+                            response.targetWorkspaceUri ||
+                            overlayOptions?.preferredWorkspaceUri ||
+                            microTask.target_workspace_uri ||
+                            "vscode://",
+                        sessionId: resolvedSessionId,
+                        taskId: resolvedTaskId
+                    });
                     return;
                 }
 
@@ -750,14 +1348,45 @@ function showInterventionOverlay(feedType, microTask = null) {
         submitButton.addEventListener("click", handleSubmit);
 
         if (answerInput) {
+            const isTextarea = answerInput.tagName === "TEXTAREA";
             answerInput.addEventListener("keydown", (event) => {
-                if (event.key === "Enter") {
+                if (isTextarea) {
+                    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                        event.preventDefault();
+                        handleSubmit();
+                    }
+                } else if (event.key === "Enter") {
+                    event.preventDefault();
                     handleSubmit();
                 }
             });
         }
 
-        actions.append(submitButton, dismissButton);
+        if (overlayOptions?.postTaskPending) {
+            if (answerInput) {
+                answerInput.disabled = true;
+            }
+            const postData = overlayOptions.postTaskData || {};
+            showFeedback(
+                "success",
+                postData.feedback || "Micro-task completed. Choose your next step.",
+                postData.explanation || null,
+                postData.reflectionPrompt || null
+            );
+            renderPostTaskRouting({
+                shapingWeek: overlayOptions.shapingWeek || 3,
+                progression: overlayOptions.progression || null,
+                targetWorkspaceUri:
+                    postData.targetWorkspaceUri ||
+                    overlayOptions?.preferredWorkspaceUri ||
+                    microTask.target_workspace_uri ||
+                    "vscode://",
+                sessionId: activeIntervention ? activeIntervention.sessionId : null,
+                taskId: activeIntervention ? activeIntervention.taskId : microTask.task_id || null
+            });
+        } else {
+            actions.append(submitButton, dismissButton, bypassButton);
+        }
         modal.appendChild(actions);
     } else {
         // Safe fallback: never lock the page if no valid micro-task is available
@@ -791,6 +1420,237 @@ function showInterventionOverlay(feedType, microTask = null) {
     shadowRoot.append(style, backdrop);
 
     // Insert host into webpage
+    document.documentElement.appendChild(host);
+}
+
+function showReflectionOverlay(feedType, reflectionDecision) {
+    if (!reflectionDecision || !reflectionDecision.reflectionId) {
+        return;
+    }
+
+    const existingHost = document.getElementById(OVERLAY_HOST_ID);
+    if (
+        existingHost &&
+        existingHost.dataset.overlayMode === "reflection" &&
+        existingHost.dataset.reflectionId === reflectionDecision.reflectionId
+    ) {
+        return;
+    }
+
+    // Never override an active hard-block or pending micro-task overlay.
+    if (
+        existingHost &&
+        (existingHost.dataset.overlayMode === "hard_block" ||
+            existingHost.dataset.overlayMode === "micro_task")
+    ) {
+        return;
+    }
+
+    if (existingHost) {
+        existingHost.remove();
+    }
+
+    pauseBackgroundMedia();
+
+    const host = document.createElement("div");
+    host.id = OVERLAY_HOST_ID;
+    host.dataset.feedType = feedType;
+    host.dataset.overlayMode = "reflection";
+    host.dataset.reflectionId = reflectionDecision.reflectionId;
+
+    host.style.cssText = `
+        all: initial;
+        position: fixed;
+        inset: 0;
+        display: block;
+        z-index: 2147483647;
+    `;
+
+    const shadowRoot = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = `
+        *, *::before, *::after { box-sizing: border-box; }
+        .backdrop {
+            position: fixed;
+            inset: 0;
+            display: grid;
+            place-items: center;
+            padding: 24px;
+            background: rgba(15, 23, 42, 0.76);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        }
+        .card {
+            width: min(460px, 100%);
+            padding: 28px;
+            border-radius: 16px;
+            background: #ffffff;
+            color: #0f172a;
+            border: 1px solid #e2e8f0;
+            box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
+        }
+        .eyebrow {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 14px;
+            font-size: 12px;
+            font-weight: 600;
+            color: #195a37;
+        }
+        .pill {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: #f1faf3;
+            border: 1px solid #b3e0c2;
+            color: #195a37;
+            font-size: 11px;
+        }
+        .card h2 {
+            margin: 0 0 10px;
+            font-size: 20px;
+            font-weight: 600;
+            color: #0f172a;
+        }
+        .card p {
+            margin: 0 0 18px;
+            font-size: 14px;
+            line-height: 1.55;
+            color: #475569;
+        }
+        .error-text {
+            margin: 0 0 12px;
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: #fef2f2;
+            color: #b91c1c;
+            font-size: 12px;
+            display: none;
+        }
+        .error-text.visible { display: block; }
+        .actions {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .btn-primary, .btn-secondary {
+            padding: 10px 16px;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-primary {
+            border: none;
+            background: #1f6f44;
+            color: #ffffff;
+        }
+        .btn-secondary {
+            background: #ffffff;
+            color: #334155;
+            border: 1px solid #cbd5e1;
+        }
+        .btn-primary:disabled, .btn-secondary:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+    `;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "backdrop";
+
+    const card = document.createElement("section");
+    card.className = "card";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-labelledby", "dsc-reflection-title");
+
+    const continuousMin = Math.max(1, Math.round((reflectionDecision.continuousMs || 0) / 60000));
+    const requirePivot = Boolean(reflectionDecision.requireTaskPivot);
+
+    const eyebrow = document.createElement("div");
+    eyebrow.className = "eyebrow";
+    const pill = document.createElement("span");
+    pill.className = "pill";
+    pill.textContent = requirePivot
+        ? "Week 4 Check-in • Task Pivot Required"
+        : `Scroll Check-in • ${continuousMin} min`;
+    const brand = document.createElement("span");
+    brand.textContent = "ScrollShift";
+    eyebrow.append(pill, brand);
+
+    const title = document.createElement("h2");
+    title.id = "dsc-reflection-title";
+    title.textContent = requirePivot
+        ? "Time to pivot back to focused practice."
+        : "Quick check-in: is this browsing still intentional?";
+
+    const body = document.createElement("p");
+    body.textContent = requirePivot
+        ? `You've been scrolling for ${continuousMin} minutes. In Week 4, switching into a productive micro-task is required before continuing.`
+        : `You've spent ${continuousMin} minutes continuously on this feed. Would you like to switch to a quick micro-task, or confirm that continuing is intentional?`;
+
+    const errorBox = document.createElement("div");
+    errorBox.className = "error-text";
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const submitChoice = (choice, btnToDisable) => {
+        if (btnToDisable) btnToDisable.disabled = true;
+        sendSessionMessage(
+            {
+                type: "REFLECTION_RESPONSE",
+                reflectionId: reflectionDecision.reflectionId,
+                feedType,
+                choice
+            },
+            (res) => {
+                if (!res || res.ok === false) {
+                    if (btnToDisable) btnToDisable.disabled = false;
+                    errorBox.textContent =
+                        res?.error || "Could not process check-in response right now.";
+                    errorBox.classList.add("visible");
+                    return;
+                }
+
+                removeInterventionOverlay();
+                if (res.showTaskOverlay) {
+                    activeIntervention = {
+                        sessionId: res.sessionId,
+                        taskId: res.task ? res.task.task_id || null : null
+                    };
+                    showInterventionOverlay(feedType, res.task, {
+                        shapingWeek: res.shapingWeek || 1,
+                        progression: res.progression || null
+                    });
+                }
+            }
+        );
+    };
+
+    const pivotBtn = document.createElement("button");
+    pivotBtn.type = "button";
+    pivotBtn.className = "btn-primary";
+    pivotBtn.textContent = requirePivot ? "Start Productive Micro-Task" : "Switch to micro-task";
+    pivotBtn.addEventListener("click", () => submitChoice("task_pivot", pivotBtn));
+    actions.appendChild(pivotBtn);
+
+    if (!requirePivot) {
+        const intentionalBtn = document.createElement("button");
+        intentionalBtn.type = "button";
+        intentionalBtn.className = "btn-secondary";
+        intentionalBtn.textContent = "Yes, browsing is intentional";
+        intentionalBtn.addEventListener("click", () =>
+            submitChoice("intentional_browsing", intentionalBtn)
+        );
+        actions.appendChild(intentionalBtn);
+    }
+
+    card.append(eyebrow, title, body, errorBox, actions);
+    backdrop.appendChild(card);
+    shadowRoot.append(style, backdrop);
     document.documentElement.appendChild(host);
 }
 
@@ -868,6 +1728,11 @@ function startFeedHeartbeat() {
             // Re-announce it as an entry so the inactivity / max-duration rules are applied.
             if (response.registered === false) {
                 announceFeedEntry(registeredFeedType);
+                return;
+            }
+
+            if (response.reflectionDecision?.showReflection === true) {
+                showReflectionOverlay(registeredFeedType, response.reflectionDecision);
             }
         });
     }, FEED_HEARTBEAT_INTERVAL_MS);
@@ -913,8 +1778,12 @@ function applyInterventionDecision(feedType, decision) {
     }
 
     if (!decision.showIntervention) {
-        // Nothing is pending in the current session: clear any obsolete overlay in this tab.
+        // Nothing is pending in the current session, unless a reflection check-in is active.
         activeIntervention = null;
+        if (decision.reflectionDecision?.showReflection === true) {
+            showReflectionOverlay(feedType, decision.reflectionDecision);
+            return;
+        }
         removeInterventionOverlay();
         return;
     }
@@ -936,7 +1805,13 @@ function applyInterventionDecision(feedType, decision) {
     );
 
     // A null task renders the existing safe fallback (never locks the page).
-    showInterventionOverlay(feedType, decision.task);
+    showInterventionOverlay(feedType, decision.task, {
+        shapingWeek: decision.shapingWeek || 1,
+        progression: decision.progression || null,
+        preferredWorkspaceUri: decision.preferredWorkspaceUri || null,
+        postTaskPending: Boolean(decision.postTaskPending),
+        postTaskData: decision.postTaskData || null
+    });
 }
 
 function reportTaskOutcome(type) {
@@ -1007,6 +1882,18 @@ chrome.runtime.onMessage.addListener((message) => {
     ) {
         activeIntervention = null;
         removeInterventionOverlay();
+        return;
+    }
+
+    if (message.type === "REFLECTION_RESOLVED") {
+        const host = document.getElementById(OVERLAY_HOST_ID);
+        if (
+            host &&
+            host.dataset.overlayMode === "reflection" &&
+            (!message.reflectionId || host.dataset.reflectionId === message.reflectionId)
+        ) {
+            removeInterventionOverlay();
+        }
         return;
     }
 

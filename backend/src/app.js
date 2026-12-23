@@ -13,12 +13,21 @@ import { createAnalyticsService } from "./services/analytics.service.js";
 import { AppError } from "./utils/app-error.js";
 
 function buildCorsOptions(corsOrigins = []) {
-    const allowAll = corsOrigins.includes("*");
+    const normalizedOrigins = Array.from(
+        new Set(
+            corsOrigins
+                .map((origin) => String(origin || "").trim().replace(/\/+$/, ""))
+                .filter(Boolean)
+        )
+    );
+    const allowAll = normalizedOrigins.includes("*");
 
     return {
         origin(origin, callback) {
+            const normalizedOrigin = origin ? String(origin).trim().replace(/\/+$/, "") : "";
+
             // Allow non-browser / same-origin / CLI requests with no Origin header.
-            if (!origin || allowAll || corsOrigins.includes(origin)) {
+            if (!normalizedOrigin || allowAll || normalizedOrigins.includes(normalizedOrigin)) {
                 return callback(null, true);
             }
 
@@ -29,7 +38,10 @@ function buildCorsOptions(corsOrigins = []) {
                 })
             );
         },
-        credentials: true
+        methods: ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+        allowedHeaders: ["Content-Type", "X-User-Id", "Authorization", "Accept"],
+        credentials: true,
+        optionsSuccessStatus: 204
     };
 }
 
@@ -48,7 +60,11 @@ export function createApp({
     services = {},
     extraRoutes = null
 } = {}) {
-    const resolvedCorsOrigins = corsOrigins ?? env.CORS_ORIGINS ?? [];
+    const resolvedCorsOrigins =
+        corsOrigins ?? [
+            ...(env.CORS_ORIGINS ?? []),
+            ...(env.EXTENSION_CORS_ORIGINS ?? [])
+        ];
     const resolvedNodeEnv = nodeEnv ?? env.NODE_ENV ?? "development";
     const resolvedTimezone = env.DEFAULT_TIMEZONE || "Asia/Kuala_Lumpur";
 
@@ -120,9 +136,11 @@ export function createApp({
         });
 
     const app = express();
+    const corsMiddleware = cors(buildCorsOptions(resolvedCorsOrigins));
 
     app.disable("x-powered-by");
-    app.use(cors(buildCorsOptions(resolvedCorsOrigins)));
+    app.use(corsMiddleware);
+    app.options("*", corsMiddleware);
     app.use(express.json({ limit: "1mb" }));
 
     app.use(

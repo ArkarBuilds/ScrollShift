@@ -22,6 +22,19 @@
         type: "SCROLLSHIFT_EXTENSION_READY"
     });
 
+    // Forward real-time extension events (e.g. task completed/dismissed in browser) to the dashboard.
+    if (chrome.runtime?.onMessage) {
+        chrome.runtime.onMessage.addListener((message) => {
+            if (message && message.type === "EXTENSION_TASK_RESOLVED_IN_BROWSER") {
+                postToDashboard({
+                    type: "EXTENSION_TASK_RESOLVED_IN_BROWSER",
+                    taskId: message.taskId,
+                    status: message.status
+                });
+            }
+        });
+    }
+
     window.addEventListener("message", (event) => {
         if (event.source !== window || event.origin !== window.location.origin) {
             return;
@@ -54,7 +67,7 @@
             return;
         }
 
-        if (msg.type === "EXTENSION_CONNECT") {
+        if (msg.type === "EXTENSION_CONNECT" || msg.type === "EXTENSION_SYNC_USER") {
             chrome.runtime.sendMessage(
                 {
                     type: "CONFIGURE_SYNC",
@@ -78,6 +91,26 @@
                     });
                 }
             );
+            return;
+        }
+
+        if (msg.type === "EXTENSION_DISCONNECT") {
+            chrome.runtime.sendMessage({ type: "DISCONNECT_SYNC" }, (response) => {
+                if (chrome.runtime.lastError) {
+                    postToDashboard({
+                        type: "EXTENSION_RESPONSE",
+                        requestId,
+                        ok: false,
+                        error: chrome.runtime.lastError.message
+                    });
+                    return;
+                }
+                postToDashboard({
+                    type: "EXTENSION_RESPONSE",
+                    requestId,
+                    ...(response || { ok: true, connected: false })
+                });
+            });
             return;
         }
 

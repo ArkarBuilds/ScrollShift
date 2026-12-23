@@ -230,7 +230,7 @@ export function BrowserExtensionSection({ user, onSynced }) {
                             >
                                 Browser extension
                             </h2>
-                            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-forest-50 text-forest-800 border border-forest-100">
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-green-300 text-forest-800 border border-forest-100">
                                 Connected
                             </span>
                         </div>

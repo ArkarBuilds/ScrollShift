@@ -31,6 +31,7 @@ const envSchema = z.object({
     PG_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30000),
     PG_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(500).default(5000),
     CORS_ORIGIN: z.string().trim().default("http://localhost:5173"),
+    EXTENSION_ORIGINS: optionalNonEmptyString,
 
     // WP2 Section C: Google Calendar OAuth 2.0 & AES-256-GCM encryption
     GOOGLE_CLIENT_ID: optionalNonEmptyString,
@@ -85,11 +86,27 @@ const envSchema = z.object({
         .default("http://localhost:5173")
 });
 
+const DEFAULT_DEV_EXTENSION_ORIGIN = "chrome-extension://mplfmdpbegcgpeijajhjjceadicmiafk";
+
 export function parseCorsOrigins(rawOrigins) {
-    return rawOrigins
+    return String(rawOrigins || "")
         .split(",")
-        .map((origin) => origin.trim())
+        .map((origin) => origin.trim().replace(/\/+$/, ""))
         .filter(Boolean);
+}
+
+export function parseExtensionOrigins(rawOrigins, nodeEnv = "development") {
+    if (!rawOrigins) {
+        return nodeEnv === "development" ? [DEFAULT_DEV_EXTENSION_ORIGIN] : [];
+    }
+
+    return String(rawOrigins)
+        .split(",")
+        .map((entry) => entry.trim().replace(/\/+$/, ""))
+        .filter(Boolean)
+        .map((entry) =>
+            entry.includes("://") ? entry : `chrome-extension://${entry}`
+        );
 }
 
 /**
@@ -111,6 +128,10 @@ export function loadEnv(rawEnv = process.env, { skipDotenv = false } = {}) {
 
     return Object.freeze({
         ...parsed.data,
-        CORS_ORIGINS: parseCorsOrigins(parsed.data.CORS_ORIGIN)
+        CORS_ORIGINS: parseCorsOrigins(parsed.data.CORS_ORIGIN),
+        EXTENSION_CORS_ORIGINS: parseExtensionOrigins(
+            parsed.data.EXTENSION_ORIGINS,
+            parsed.data.NODE_ENV
+        )
     });
 }

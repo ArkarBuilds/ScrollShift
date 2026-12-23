@@ -1054,4 +1054,134 @@ describe("ScrollShift React Dashboard", () => {
         );
         expect(await screen.findByText(/Completed micro-tasks per week · All time/i)).toBeInTheDocument();
     });
+
+    it("distinguishes 4 dashboard practice completions from 1 extension intervention on Progress", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+
+        const api = createMockApi({
+            getAnalytics: vi.fn(async () => ({
+                hasData: true,
+                range: "7d",
+                timezone: "Asia/Kuala_Lumpur",
+                focusStaminaIndex: null,
+                taskCompletionRate: 100,
+                workspaceLaunchRate: null,
+                interventions: { total: 1, completedExercises: 1 },
+                tasks: { available: 0, consumed: 0, completed: 5, dismissed: 0, total: 5 },
+                overall: {
+                    tasksCompleted: 5,
+                    attemptedTasks: 5,
+                    taskCompletionRate: 100,
+                    practiceTimeMin: 0,
+                    workspaceLaunches: 0,
+                    focusStaminaIndex: null,
+                    interventions: 1,
+                    interventionsCompleted: 1,
+                    dashboardPracticeCompleted: 4,
+                    workspaceLaunchRate: null,
+                    sessionCount: 0
+                },
+                period: {
+                    range: "7d",
+                    granularity: "day",
+                    tasksCompleted: 5,
+                    practiceTimeMin: 0,
+                    interventions: 1,
+                    interventionsCompleted: 1,
+                    dashboardPracticeCompleted: 4,
+                    hasPracticeTime: false
+                },
+                activitySeries: [],
+                behaviouralTrend: [],
+                taskTypeBreakdown: [],
+                weekdayBreakdown: []
+            }))
+        });
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        await user.click(within(desktopNav).getByRole("button", { name: "Progress" }));
+
+        expect(await screen.findByRole("heading", { name: /^Your progress$/i })).toBeInTheDocument();
+
+        const overallSection = screen.getByRole("region", { name: /Overall progress/i });
+        expect(within(overallSection).getByText("5")).toBeInTheDocument();
+        expect(within(overallSection).getByText("4 practice · 1 intervention")).toBeInTheDocument();
+        expect(within(overallSection).getByText("5 of 5 attempted exercises")).toBeInTheDocument();
+        expect(within(overallSection).getByText("1")).toBeInTheDocument();
+
+        expect(screen.getByText("1 / 1")).toBeInTheDocument();
+        expect(
+            screen.getByText(/ScrollShift stepped in 1 time on distracting feeds, and 1 resulted in a completed exercise\./i)
+        ).toBeInTheDocument();
+    });
+
+    it("surfaces extension VS Code handoff attempts in Overview and Progress without fabricating session time", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+
+        const api = createMockApi({
+            getAnalytics: vi.fn(async () => ({
+                hasData: true,
+                range: "7d",
+                timezone: "Asia/Kuala_Lumpur",
+                focusStaminaIndex: null,
+                taskCompletionRate: 100,
+                workspaceLaunchRate: null,
+                interventions: { total: 1, completedExercises: 1 },
+                tasks: { available: 0, consumed: 0, completed: 1, dismissed: 0, total: 1 },
+                workspaceHandoffs: {
+                    totalAttempts: 2,
+                    apparentlyOpened: 1,
+                    returnedToBrowser: 0,
+                    outcomeUnknown: 1,
+                    failed: 0,
+                    initiatedOnly: 0
+                },
+                overall: {
+                    tasksCompleted: 1,
+                    attemptedTasks: 1,
+                    taskCompletionRate: 100,
+                    practiceTimeMin: 0,
+                    workspaceLaunches: 0,
+                    focusStaminaIndex: null,
+                    interventions: 1,
+                    interventionsCompleted: 1,
+                    dashboardPracticeCompleted: 0,
+                    workspaceLaunchRate: null,
+                    sessionCount: 0
+                },
+                period: {
+                    range: "7d",
+                    granularity: "day",
+                    tasksCompleted: 1,
+                    practiceTimeMin: 0,
+                    interventions: 1,
+                    interventionsCompleted: 1,
+                    dashboardPracticeCompleted: 0,
+                    hasPracticeTime: false
+                },
+                activitySeries: [],
+                behaviouralTrend: [],
+                taskTypeBreakdown: [],
+                weekdayBreakdown: []
+            }))
+        });
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+        expect(screen.getByText("VS Code handoffs triggered")).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        await user.click(within(desktopNav).getByRole("button", { name: "Progress" }));
+
+        expect(await screen.findByRole("heading", { name: /^Your progress$/i })).toBeInTheDocument();
+        expect(screen.getByText("VS Code handoffs triggered")).toBeInTheDocument();
+        expect(
+            screen.getByText(/1 of 2 VS Code handoff attempts opened externally \(focus session time not yet recorded\)\./i)
+        ).toBeInTheDocument();
+    });
 });

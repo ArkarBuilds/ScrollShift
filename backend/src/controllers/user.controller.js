@@ -4,6 +4,7 @@ import {
     updateUserProfile,
     upsertOnboardedUser
 } from "../queries/user.queries.js";
+import { getShapingWeekProfile, toClientProgressionProfile } from "../config/shaping-weeks.js";
 import { AppError } from "../utils/app-error.js";
 
 export function formatUserProfile(row) {
@@ -23,7 +24,9 @@ export function formatUserProfile(row) {
         wakeUpTime: row.wake_up_time || "08:00",
         timezone: row.timezone || "Asia/Kuala_Lumpur",
         staminaBaselineSec: row.stamina_baseline_sec ?? 0,
-        currentShapingWeek: row.current_shaping_week ?? 1,
+        preferredWorkspaceUri: row.preferred_workspace_uri ?? null,
+        currentShapingWeek: getShapingWeekProfile(row.current_shaping_week ?? 1).week,
+        shapingWeekProfile: toClientProgressionProfile(row.current_shaping_week ?? 1),
         selectedCalendarIds: Array.isArray(row.selected_calendar_ids)
             ? row.selected_calendar_ids
             : null,

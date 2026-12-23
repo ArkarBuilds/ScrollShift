@@ -313,6 +313,22 @@ export function OverviewView({ api, user, onNavigate }) {
         (Number(analytics?.engagement?.t2EducationalMin) || 0) +
         (Number(analytics?.engagement?.t3WorkspaceMin) || 0);
     const workspaceLaunches = Number(analytics?.engagement?.workspaceLaunchSessions) || 0;
+    const handoffAttempts = Number(analytics?.workspaceHandoffs?.totalAttempts) || 0;
+    const handoffsOpened = Number(analytics?.workspaceHandoffs?.apparentlyOpened) || 0;
+    const displayedWorkspaceLaunches =
+        workspaceLaunches > 0
+            ? workspaceLaunches
+            : handoffsOpened > 0
+              ? handoffsOpened
+              : handoffAttempts;
+    const workspaceLaunchesLabel =
+        workspaceLaunches > 0
+            ? "Coding sessions started"
+            : handoffsOpened > 0
+              ? "VS Code handoffs triggered"
+              : handoffAttempts > 0
+                ? "VS Code launch attempts"
+                : "Coding sessions started";
     const focusStaminaIndex =
         analytics?.focusStaminaIndex !== null && analytics?.focusStaminaIndex !== undefined
             ? analytics.focusStaminaIndex
@@ -358,9 +374,9 @@ export function OverviewView({ api, user, onNavigate }) {
                     <div className="rounded-xl border border-slate-200 bg-white p-5">
                         <p className="text-xs font-medium text-slate-500">Workspace launches</p>
                         <p className="mt-2 text-2xl font-semibold text-slate-900 tabular-nums">
-                            {workspaceLaunches}
+                            {displayedWorkspaceLaunches}
                         </p>
-                        <p className="mt-1 text-xs text-slate-500">Coding sessions started</p>
+                        <p className="mt-1 text-xs text-slate-500">{workspaceLaunchesLabel}</p>
                     </div>
 
                     <div className="rounded-xl border border-slate-200 bg-white p-5">
@@ -382,11 +398,11 @@ export function OverviewView({ api, user, onNavigate }) {
             </section>
 
             {/* C. Weekly Activity & D. Upcoming Learning Opportunities */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
                 {/* C. Weekly Activity */}
                 <section
                     aria-labelledby="weekly-activity-heading"
-                    className="lg:col-span-7 rounded-xl border border-slate-200 bg-white p-6"
+                    className="lg:col-span-7 rounded-xl border border-slate-200 bg-white p-6 flex flex-col"
                 >
                     <div className="flex items-baseline justify-between gap-4">
                         <div>
@@ -406,7 +422,7 @@ export function OverviewView({ api, user, onNavigate }) {
                     </div>
 
                     <div
-                        className="mt-6 grid grid-cols-7 gap-2 sm:gap-3 items-end h-36 pt-4"
+                        className="mt-6 flex-1 min-h-[144px] grid grid-cols-7 gap-2 sm:gap-3 items-end pt-4"
                         role="img"
                         aria-label={`Weekly activity bar chart: ${totalWeeklyCompleted} completed exercises over 7 days`}
                     >
@@ -451,7 +467,7 @@ export function OverviewView({ api, user, onNavigate }) {
                 {/* D. Upcoming Learning Opportunities */}
                 <section
                     aria-labelledby="next-opportunity-heading"
-                    className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-6"
+                    className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-6 flex flex-col"
                 >
                     <h2
                         id="next-opportunity-heading"

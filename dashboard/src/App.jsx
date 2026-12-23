@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api as defaultApi } from "./api/client.js";
+import { api as defaultApi, getApiBaseUrl } from "./api/client.js";
 import { OnboardingView } from "./components/OnboardingView.jsx";
 import { TopNav } from "./components/TopNav.jsx";
 import { OverviewView } from "./components/OverviewView.jsx";
@@ -65,10 +65,56 @@ export default function App({ api = defaultApi } = {}) {
         if (typeof localStorage !== "undefined") {
             localStorage.removeItem(USER_ID_STORAGE_KEY);
         }
+        if (typeof window !== "undefined") {
+            window.postMessage(
+                {
+                    source: "scrollshift-dashboard",
+                    type: "EXTENSION_DISCONNECT"
+                },
+                window.location.origin
+            );
+        }
         setUser(null);
         setActiveView("overview");
         setBanner("");
     };
+
+    // Keep the installed Chrome extension automatically bound to the active dashboard user
+    // across login, onboarding, page reload, and account switching.
+    useEffect(() => {
+        if (typeof window === "undefined" || !user?.userId || !user?.onboardingCompleted) {
+            return undefined;
+        }
+
+        const syncActiveUserToExtension = () => {
+            window.postMessage(
+                {
+                    source: "scrollshift-dashboard",
+                    type: "EXTENSION_SYNC_USER",
+                    backendUrl: getApiBaseUrl(),
+                    userId: user.userId
+                },
+                window.location.origin
+            );
+        };
+
+        syncActiveUserToExtension();
+
+        const handleBridgeReady = (event) => {
+            if (event.source !== window || event.origin !== window.location.origin) {
+                return;
+            }
+            if (
+                event.data?.source === "scrollshift-extension" &&
+                event.data?.type === "SCROLLSHIFT_EXTENSION_READY"
+            ) {
+                syncActiveUserToExtension();
+            }
+        };
+
+        window.addEventListener("message", handleBridgeReady);
+        return () => window.removeEventListener("message", handleBridgeReady);
+    }, [user?.userId, user?.onboardingCompleted]);
 
     useEffect(() => {
         if (!banner) return undefined;

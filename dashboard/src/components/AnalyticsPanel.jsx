@@ -82,6 +82,10 @@ function normalizeAnalyticsPayload(data, range) {
                 interventions.completedExercises ??
                 interventions.completed
         ) || 0;
+    const dashboardPracticeCompleted =
+        data?.overall?.dashboardPracticeCompleted !== undefined
+            ? Number(data.overall.dashboardPracticeCompleted) || 0
+            : Math.max(0, tasksCompleted - interventionsCompleted);
 
     const activitySeries =
         Array.isArray(data?.activitySeries) && data.activitySeries.length > 0
@@ -112,12 +116,21 @@ function normalizeAnalyticsPayload(data, range) {
             focusStaminaIndex,
             interventions: totalInterventions,
             interventionsCompleted,
+            dashboardPracticeCompleted,
             workspaceLaunchRate,
             sessionCount
         },
         period,
         engagement,
         interventions,
+        workspaceHandoffs: data?.workspaceHandoffs || {
+            totalAttempts: 0,
+            apparentlyOpened: 0,
+            returnedToBrowser: 0,
+            outcomeUnknown: 0,
+            failed: 0,
+            initiatedOnly: 0
+        },
         activitySeries,
         behaviouralTrend: Array.isArray(data?.behaviouralTrend) ? data.behaviouralTrend : [],
         taskTypeBreakdown: Array.isArray(data?.taskTypeBreakdown) ? data.taskTypeBreakdown : [],
@@ -208,6 +221,7 @@ export function AnalyticsPanel({ api, user }) {
         period,
         engagement,
         interventions,
+        workspaceHandoffs,
         activitySeries,
         behaviouralTrend,
         taskTypeBreakdown,
@@ -265,8 +279,8 @@ export function AnalyticsPanel({ api, user }) {
                         label="Tasks completed"
                         value={overall.tasksCompleted}
                         description={
-                            overall.tasksCompleted === 1
-                                ? "Exercise finished"
+                            overall.tasksCompleted > 0
+                                ? `${overall.dashboardPracticeCompleted} practice · ${overall.interventionsCompleted} intervention`
                                 : "Exercises finished"
                         }
                     />
@@ -286,8 +300,22 @@ export function AnalyticsPanel({ api, user }) {
                     />
                     <SummaryMetricCard
                         label="Workspace launches"
-                        value={overall.workspaceLaunches}
-                        description="Coding workspace sessions"
+                        value={
+                            overall.workspaceLaunches > 0
+                                ? overall.workspaceLaunches
+                                : workspaceHandoffs.apparentlyOpened > 0
+                                  ? workspaceHandoffs.apparentlyOpened
+                                  : workspaceHandoffs.totalAttempts
+                        }
+                        description={
+                            overall.workspaceLaunches > 0
+                                ? "Coding workspace sessions"
+                                : workspaceHandoffs.apparentlyOpened > 0
+                                  ? "VS Code handoffs triggered"
+                                  : workspaceHandoffs.totalAttempts > 0
+                                    ? "VS Code launch attempts"
+                                    : "Coding workspace sessions"
+                        }
                     />
                     <SummaryMetricCard
                         label="Focus Stamina Index (FSI)"
@@ -318,6 +346,7 @@ export function AnalyticsPanel({ api, user }) {
                 overall={overall}
                 engagement={engagement}
                 interventions={interventions}
+                workspaceHandoffs={workspaceHandoffs}
                 behaviouralTrend={behaviouralTrend}
             />
 

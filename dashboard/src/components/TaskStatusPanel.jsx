@@ -150,6 +150,30 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
         return () => clearTimeout(timer);
     }, [prepNotice, preparing]);
 
+    // Live refresh when a task is completed or dismissed inside the browser extension overlay.
+    useEffect(() => {
+        if (typeof window === "undefined") return undefined;
+        const handleExtensionResolution = (event) => {
+            if (event.source !== window || event.origin !== window.location.origin) {
+                return;
+            }
+            if (
+                event.data?.source === "scrollshift-extension" &&
+                event.data?.type === "EXTENSION_TASK_RESOLVED_IN_BROWSER"
+            ) {
+                fetchPracticeData()
+                    .then(({ statusRes, collection, analyticsRes }) => {
+                        setStatus(statusRes);
+                        setTasks(collection);
+                        setAnalytics(analyticsRes);
+                    })
+                    .catch(() => {});
+            }
+        };
+        window.addEventListener("message", handleExtensionResolution);
+        return () => window.removeEventListener("message", handleExtensionResolution);
+    }, [fetchPracticeData]);
+
     const handleSubmitExerciseAnswer = async (task, submittedAnswer) => {
         const result = await api.evaluateTaskAnswer(user.userId, task.task_id, {
             submittedAnswer,

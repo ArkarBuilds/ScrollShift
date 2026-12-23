@@ -33,6 +33,21 @@ export const SHAPING_WEEK_PROFILES = Object.freeze({
         recommendedTaskTypes: Object.freeze(["multiple_choice", "concept_recall"]),
         includeReflectionPrompt: false,
         workspaceTransitionMode: "dual_choice",
+        reflection: Object.freeze({
+            enabled: false,
+            thresholdMin: null,
+            thresholdMs: null,
+            requireTaskPivot: false,
+            mode: "disabled"
+        }),
+        postTaskRouting: Object.freeze({
+            mode: "dual_choice",
+            primaryAction: "open_vscode",
+            allowContinueBrowsing: true,
+            requireWrittenJustification: false,
+            persistChoiceAcrossReload: false,
+            handoffToWorkspace: false
+        }),
         promptGuidance:
             "Keep cognitive friction very low. Focus on quick syntax or concept recognition that takes ~15 seconds and builds initial momentum."
     }),
@@ -47,6 +62,21 @@ export const SHAPING_WEEK_PROFILES = Object.freeze({
         recommendedTaskTypes: Object.freeze(["code_reading", "output_prediction"]),
         includeReflectionPrompt: false,
         workspaceTransitionMode: "dual_choice",
+        reflection: Object.freeze({
+            enabled: true,
+            thresholdMin: 15,
+            thresholdMs: 15 * 60 * 1000,
+            requireTaskPivot: false,
+            mode: "prompt_15m"
+        }),
+        postTaskRouting: Object.freeze({
+            mode: "dual_choice",
+            primaryAction: "open_vscode",
+            allowContinueBrowsing: true,
+            requireWrittenJustification: false,
+            persistChoiceAcrossReload: false,
+            handoffToWorkspace: false
+        }),
         promptGuidance:
             "Require active analytical reading of a concise 3-6 line code snippet and exact output or behaviour prediction (~30 seconds)."
     }),
@@ -61,6 +91,21 @@ export const SHAPING_WEEK_PROFILES = Object.freeze({
         recommendedTaskTypes: Object.freeze(["fill_in_blank", "code_reading"]),
         includeReflectionPrompt: true,
         workspaceTransitionMode: "written_intent",
+        reflection: Object.freeze({
+            enabled: true,
+            thresholdMin: 10,
+            thresholdMs: 10 * 60 * 1000,
+            requireTaskPivot: false,
+            mode: "prompt_10m"
+        }),
+        postTaskRouting: Object.freeze({
+            mode: "written_intent",
+            primaryAction: "open_vscode",
+            allowContinueBrowsing: true,
+            requireWrittenJustification: true,
+            persistChoiceAcrossReload: true,
+            handoffToWorkspace: false
+        }),
         promptGuidance:
             "Require constructing missing syntax or logic in a short code snippet (~45 seconds) and include a brief reflection_prompt encouraging intentional practice."
     }),
@@ -75,14 +120,53 @@ export const SHAPING_WEEK_PROFILES = Object.freeze({
         recommendedTaskTypes: Object.freeze(["bug_fix", "logic_exercise"]),
         includeReflectionPrompt: true,
         workspaceTransitionMode: "workspace_handoff",
+        reflection: Object.freeze({
+            enabled: true,
+            thresholdMin: 10,
+            thresholdMs: 10 * 60 * 1000,
+            requireTaskPivot: true,
+            mode: "prompt_10m_task_pivot"
+        }),
+        postTaskRouting: Object.freeze({
+            mode: "workspace_handoff",
+            primaryAction: "workspace_handoff",
+            allowContinueBrowsing: true,
+            requireWrittenJustification: false,
+            persistChoiceAcrossReload: false,
+            handoffToWorkspace: true
+        }),
         promptGuidance:
             "Present a realistic 4-8 line bug-fixing or logic-synthesis challenge (~60 seconds) with a reflection_prompt that bridges naturally into opening VS Code."
     })
 });
 
+export function normalizeShapingWeek(week = 1) {
+    const numeric = Number(week);
+    if (!Number.isFinite(numeric)) {
+        return 1;
+    }
+    return Math.min(4, Math.max(1, Math.trunc(numeric)));
+}
+
 export function getShapingWeekProfile(week = 1) {
-    const clamped = Math.min(4, Math.max(1, Number(week) || 1));
-    return SHAPING_WEEK_PROFILES[clamped];
+    return SHAPING_WEEK_PROFILES[normalizeShapingWeek(week)];
+}
+
+export function toClientProgressionProfile(week = 1) {
+    const profile = getShapingWeekProfile(week);
+    return {
+        week: profile.week,
+        label: profile.label,
+        difficulty: profile.difficulty,
+        defaultDurationSec: profile.defaultDurationSec,
+        minDurationSec: profile.minDurationSec,
+        maxDurationSec: profile.maxDurationSec,
+        recommendedTaskTypes: [...profile.recommendedTaskTypes],
+        includeReflectionPrompt: profile.includeReflectionPrompt,
+        workspaceTransitionMode: profile.workspaceTransitionMode,
+        reflection: { ...profile.reflection },
+        postTaskRouting: { ...profile.postTaskRouting }
+    };
 }
 
 export function resolveTaskDurationSec({ shapingWeek, preferredDurationSec, availableMinutes }) {

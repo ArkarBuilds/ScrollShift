@@ -1,7 +1,11 @@
 import {
     getMicroTaskByIdForUser,
+    incrementMicroTaskAttemptCount,
     updateMicroTaskStatus
 } from "../queries/task.queries.js";
+import { getUserProfileById } from "../queries/user.queries.js";
+import { recordPostTaskActionForIntervention } from "../queries/telemetry.queries.js";
+import { getShapingWeekProfile, toClientProgressionProfile } from "../config/shaping-weeks.js";
 import { dbRowToExtensionTask } from "../utils/task-mapper.js";
 import { AppError } from "../utils/app-error.js";
 
@@ -662,7 +666,12 @@ export function createAnswerEvaluationService({
             });
         }
 
-        const evaluation = await evaluateTaskAnswer(task, submittedAnswer);
+        const [evaluation, attemptCount, user] = await Promise.all([
+            evaluateTaskAnswer(task, submittedAnswer),
+            incrementMicroTaskAttemptCount(db, { userId, taskId }),
+            getUserProfileById(db, userId)
+        ]);
+        const weekProfile = getShapingWeekProfile(user?.current_shaping_week || 1);
 
         if (!evaluation.isCorrect) {
             return {
@@ -672,6 +681,10 @@ export function createAnswerEvaluationService({
                 confidence: evaluation.confidence,
                 evaluationMethod: evaluation.evaluationMethod,
                 feedback: evaluation.feedback,
+                attemptCount,
+                shapingWeek: weekProfile.week,
+                shapingWeekProfile: toClientProgressionProfile(weekProfile.week),
+                workspaceTransitionMode: weekProfile.workspaceTransitionMode,
                 explanation: null,
                 reflectionPrompt: null,
                 task: null
@@ -693,15 +706,18 @@ export function createAnswerEvaluationService({
             });
         }
 
-        if (analyticsService && typeof analyticsService.recordInterceptionEvent === "function") {
+        if (
+            source === "extension" &&
+            analyticsService &&
+            typeof analyticsService.recordInterceptionEvent === "function"
+        ) {
             await analyticsService
                 .recordInterceptionEvent(db, {
                     userId,
                     taskId,
-                    targetUrl:
-                        targetUrl ||
-                        (source === "extension" ? "TARGET_FEED" : "DASHBOARD_PRACTICE"),
+                    targetUrl: targetUrl || "TARGET_FEED",
                     interactionStatus: "completed",
+                    shapingWeek: weekProfile.week,
                     responseLatencyMs:
                         Number.isFinite(responseLatencyMs) && responseLatencyMs >= 0
                             ? Math.round(responseLatencyMs)
@@ -727,14 +743,77 @@ export function createAnswerEvaluationService({
             confidence: evaluation.confidence,
             evaluationMethod: evaluation.evaluationMethod,
             feedback: evaluation.feedback,
+            attemptCount,
+            shapingWeek: weekProfile.week,
+            shapingWeekProfile: toClientProgressionProfile(weekProfile.week),
+            workspaceTransitionMode: weekProfile.workspaceTransitionMode,
+            targetWorkspaceUri:
+                user?.preferred_workspace_uri || updatedRow.target_workspace_uri || "vscode://",
             explanation: updatedRow.explanation ?? null,
             reflectionPrompt: updatedRow.reflection_prompt ?? null,
             task: dbRowToExtensionTask(updatedRow)
         };
     }
 
+    async function recordPostTaskAction(
+        db,
+        { userId, taskId, action, justificationText = null }
+    ) {
+        const [task, user] = await Promise.all([
+            getMicroTaskByIdForUser(db, { userId, taskId }),
+            getUserProfileById(db, userId)
+        ]);
+
+        if (!task) {
+            throw new AppError("Micro-task not found for this user", {
+                statusCode: 404,
+                code: "TASK_NOT_FOUND"
+            });
+        }
+
+        const weekProfile = getShapingWeekProfile(user?.current_shaping_week || 1);
+        const trimmedJustification =
+            typeof justificationText === "string" ? justificationText.trim() : "";
+
+        if (
+            weekProfile.postTaskRouting?.requireWrittenJustification &&
+            action === "continue_browsing" &&
+            trimmedJustification.length === 0
+        ) {
+            throw new AppError(
+                "A written justification is required in Week 3 before continuing browsing.",
+                {
+                    statusCode: 400,
+                    code: "JUSTIFICATION_REQUIRED"
+                }
+            );
+        }
+
+        const event = await recordPostTaskActionForIntervention(db, {
+            userId,
+            taskId,
+            shapingWeek: weekProfile.week,
+            postTaskAction: action,
+            justificationText: trimmedJustification || null
+        });
+
+        return {
+            ok: true,
+            taskId,
+            shapingWeek: weekProfile.week,
+            shapingWeekProfile: toClientProgressionProfile(weekProfile.week),
+            workspaceTransitionMode: weekProfile.workspaceTransitionMode,
+            action,
+            justificationText: trimmedJustification || null,
+            workspaceUri:
+                user?.preferred_workspace_uri || task.target_workspace_uri || "vscode://",
+            eventId: event?.event_id || null
+        };
+    }
+
     return {
         evaluateTaskAnswer,
-        submitAndEvaluateTaskAnswer
+        submitAndEvaluateTaskAnswer,
+        recordPostTaskAction
     };
 }

@@ -671,7 +671,7 @@ export function CalendarSection({ api, user, onScheduleSynced }) {
                                                             className={`text-[11px] font-medium ${
                                                                 isAllocated
                                                                     ? "text-slate-500"
-                                                                    : "text-forest-700"
+                                                                    : "text-slate-200"
                                                             }`}
                                                         >
                                                             {isAllocated

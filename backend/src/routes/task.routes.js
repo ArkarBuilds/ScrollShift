@@ -53,6 +53,12 @@ const evaluateAnswerBodySchema = z.object({
     responseLatencyMs: z.number().int().min(0).nullable().optional()
 });
 
+const postTaskActionBodySchema = z.object({
+    userId: z.string().uuid().optional(),
+    action: z.enum(["open_vscode", "continue_browsing", "workspace_handoff"]),
+    justificationText: z.string().trim().max(1000).nullable().optional()
+});
+
 export function createTaskRoutes({ db, taskGenerationService, answerEvaluationService = null }) {
     const router = Router();
     const controller = createTaskController({
@@ -106,6 +112,12 @@ export function createTaskRoutes({ db, taskGenerationService, answerEvaluationSe
             validateRequest({ params: updateStatusParamsSchema, body: evaluateAnswerBodySchema }),
             requireUserForWrite,
             controller.evaluateTaskAnswer
+        );
+        router.post(
+            "/:taskId/post-task",
+            validateRequest({ params: updateStatusParamsSchema, body: postTaskActionBodySchema }),
+            requireUserForWrite,
+            controller.recordPostTaskAction
         );
     }
 

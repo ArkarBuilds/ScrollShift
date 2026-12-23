@@ -15,23 +15,46 @@
 
 const SESSION_CONFIG = Object.freeze({
     // A new session starts if the user has been away from ALL targeted feeds longer than this.
-    INACTIVITY_LIMIT_MS: 10 * 60 * 1000,
+    INACTIVITY_LIMIT_MS: 1 * 60 * 1000,
     // A new session starts on the next feed entry once the session is this old (measured from startedAt).
     MAX_SESSION_DURATION_MS: 60 * 60 * 1000,
     // How often a visible feed tab reports that it is still active.
     HEARTBEAT_INTERVAL_MS: 30 * 1000,
     // A registered tab that has not reported for this long is treated as gone (crash, sleep, lost exit event).
-    ACTIVE_TAB_STALE_MS: 90 * 1000
+    ACTIVE_TAB_STALE_MS: 90 * 1000,
+    // Brief gap allowed across immediate page reloads / tab switches without resetting continuous streak.
+    STREAK_RESET_GAP_MS: 60 * 1000
 });
 
 const INTERVENTION_STATUS = Object.freeze({
     PENDING: "pending",
     COMPLETED: "completed",
-    DISMISSED: "dismissed"
+    DISMISSED: "dismissed",
+    BYPASSED: "bypassed"
 });
 
+const REFLECTION_CHOICE = Object.freeze({
+    INTENTIONAL: "intentional_browsing",
+    TASK_PIVOT: "task_pivot"
+});
+
+function createEmptyReflectionStreak() {
+    return {
+        continuousMs: 0,
+        lastTickAt: null,
+        lastExitedAt: null,
+        triggeredForStreak: false,
+        promptPending: false,
+        activePrompt: null
+    };
+}
+
 function createEmptySessionState() {
-    return { session: null, activeTabs: {} };
+    return {
+        session: null,
+        activeTabs: {},
+        reflectionStreak: createEmptyReflectionStreak()
+    };
 }
 
 function cloneState(state) {
@@ -39,7 +62,10 @@ function cloneState(state) {
 
     return {
         session: base.session ? structuredClone(base.session) : null,
-        activeTabs: base.activeTabs ? structuredClone(base.activeTabs) : {}
+        activeTabs: base.activeTabs ? structuredClone(base.activeTabs) : {},
+        reflectionStreak: base.reflectionStreak
+            ? structuredClone(base.reflectionStreak)
+            : createEmptyReflectionStreak()
     };
 }
 
@@ -59,21 +85,103 @@ function pruneStaleTabs(state, now, config = SESSION_CONFIG) {
             delete state.activeTabs[tabId];
         }
     }
+    if (Object.keys(state.activeTabs).length === 0 && state.reflectionStreak) {
+        state.reflectionStreak.lastTickAt = null;
+    }
 }
 
 function hasOtherActiveTabs(state, tabId) {
     return Object.keys(state.activeTabs).some((id) => id !== String(tabId));
 }
 
+function advanceContinuousStreak(state, now, config = SESSION_CONFIG) {
+    const streak = state.reflectionStreak || createEmptyReflectionStreak();
+    state.reflectionStreak = streak;
+
+    const hasActiveTabs = Object.keys(state.activeTabs).length > 0;
+    if (!hasActiveTabs || !Number.isFinite(streak.lastTickAt) || now <= streak.lastTickAt) {
+        return;
+    }
+
+    const rawDelta = Math.max(0, now - streak.lastTickAt);
+    const boundedDelta = Math.min(rawDelta, config.ACTIVE_TAB_STALE_MS);
+    streak.continuousMs += boundedDelta;
+    streak.lastTickAt = now;
+}
+
+function evaluateReflectionForState(
+    state,
+    { feedType, now, reflectionConfig = null, newReflectionId = null }
+) {
+    const streak = state.reflectionStreak;
+    if (!reflectionConfig || !reflectionConfig.enabled || !Number.isFinite(reflectionConfig.thresholdMs)) {
+        return null;
+    }
+
+    if (streak.promptPending && streak.activePrompt) {
+        return {
+            showReflection: true,
+            resumed: true,
+            ...streak.activePrompt
+        };
+    }
+
+    // Do not show reflection while a micro-task intervention is still pending answer.
+    const hasPendingIntervention =
+        state.session?.intervention?.status === INTERVENTION_STATUS.PENDING;
+    if (hasPendingIntervention || streak.triggeredForStreak) {
+        return null;
+    }
+
+    if (streak.continuousMs >= reflectionConfig.thresholdMs) {
+        const prompt = {
+            reflectionId: newReflectionId || `ref-${now}`,
+            triggeredAt: now,
+            continuousMs: streak.continuousMs,
+            thresholdMs: reflectionConfig.thresholdMs,
+            requireTaskPivot: Boolean(reflectionConfig.requireTaskPivot),
+            feedType
+        };
+        streak.triggeredForStreak = true;
+        streak.promptPending = true;
+        streak.activePrompt = prompt;
+        return {
+            showReflection: true,
+            resumed: false,
+            ...prompt
+        };
+    }
+
+    return null;
+}
+
 /**
  * Decide what happens when a tab ENTERS a targeted feed
  * (page load/reload, SPA navigation into a feed, or a feed tab becoming visible).
  */
-function evaluateFeedEntry(prevState, { tabId, feedType, now, candidateTask, newSessionId }, config = SESSION_CONFIG) {
+function evaluateFeedEntry(
+    prevState,
+    { tabId, feedType, now, candidateTask, newSessionId, reflectionConfig = null, newReflectionId = null },
+    config = SESSION_CONFIG
+) {
     const state = cloneState(prevState);
     const events = [];
 
     pruneStaleTabs(state, now, config);
+
+    const wasAnyTabActive = Object.keys(state.activeTabs).length > 0;
+    if (wasAnyTabActive) {
+        advanceContinuousStreak(state, now, config);
+    } else {
+        const streak = state.reflectionStreak;
+        const resetGap = config.STREAK_RESET_GAP_MS ?? 60 * 1000;
+        const awayMs = Number.isFinite(streak.lastExitedAt) ? now - streak.lastExitedAt : Infinity;
+        if (awayMs > resetGap) {
+            state.reflectionStreak = createEmptyReflectionStreak();
+        }
+        state.reflectionStreak.lastTickAt = now;
+        state.reflectionStreak.lastExitedAt = null;
+    }
 
     const session = state.session;
     const otherTabActive = hasOtherActiveTabs(state, tabId);
@@ -147,6 +255,28 @@ function evaluateFeedEntry(prevState, { tabId, feedType, now, candidateTask, new
                 showIntervention: true,
                 isNewSession: false,
                 resumed: true,
+                postTaskPending: false,
+                shapingWeek: intervention.shapingWeek || null,
+                postTaskData: null,
+                sessionId: session.sessionId,
+                task: intervention.task
+            };
+        } else if (
+            intervention &&
+            intervention.status === INTERVENTION_STATUS.COMPLETED &&
+            intervention.postTaskPending === true &&
+            (intervention.persistPostTaskChoice ?? Number(intervention.shapingWeek) === 3)
+        ) {
+            // Post-task decision (e.g. Week 3 Open VS Code or written justification)
+            // cannot be bypassed by closing/reopening or reloading the overlay.
+            decision = {
+                showIntervention: true,
+                isNewSession: false,
+                resumed: true,
+                postTaskPending: true,
+                shapingWeek: intervention.shapingWeek || 3,
+                progression: intervention.postTaskData?.progression || null,
+                postTaskData: intervention.postTaskData || null,
                 sessionId: session.sessionId,
                 task: intervention.task
             };
@@ -155,6 +285,9 @@ function evaluateFeedEntry(prevState, { tabId, feedType, now, candidateTask, new
                 showIntervention: false,
                 isNewSession: false,
                 resumed: false,
+                postTaskPending: false,
+                shapingWeek: null,
+                postTaskData: null,
                 sessionId: session.sessionId,
                 task: null
             };
@@ -165,11 +298,16 @@ function evaluateFeedEntry(prevState, { tabId, feedType, now, candidateTask, new
 }
 
 /**
- * A visible feed tab reports it is still active. Never makes an intervention decision.
+ * A visible feed tab reports it is still active. Advances continuous target-feed
+ * streak using wall-clock elapsed time and evaluates centralised reflection threshold.
  * Returns registered=false if the tab is unknown (e.g. it was pruned as stale),
  * so the content script can re-announce itself with a proper feed entry.
  */
-function recordFeedHeartbeat(prevState, { tabId, feedType, now }, config = SESSION_CONFIG) {
+function recordFeedHeartbeat(
+    prevState,
+    { tabId, feedType, now, reflectionConfig = null, newReflectionId = null },
+    config = SESSION_CONFIG
+) {
     const state = cloneState(prevState);
 
     pruneStaleTabs(state, now, config);
@@ -177,8 +315,15 @@ function recordFeedHeartbeat(prevState, { tabId, feedType, now }, config = SESSI
     const key = String(tabId);
 
     if (!state.activeTabs[key]) {
-        return { state, registered: false };
+        return {
+            state,
+            registered: false,
+            continuousMs: state.reflectionStreak.continuousMs,
+            reflectionDecision: null
+        };
     }
+
+    advanceContinuousStreak(state, now, config);
 
     state.activeTabs[key] = { feedType, lastSeenAt: now };
 
@@ -187,7 +332,19 @@ function recordFeedHeartbeat(prevState, { tabId, feedType, now }, config = SESSI
         state.session.lastFeedType = feedType;
     }
 
-    return { state, registered: true };
+    const reflectionDecision = evaluateReflectionForState(state, {
+        feedType,
+        now,
+        reflectionConfig,
+        newReflectionId
+    });
+
+    return {
+        state,
+        registered: true,
+        continuousMs: state.reflectionStreak.continuousMs,
+        reflectionDecision
+    };
 }
 
 /**
@@ -199,6 +356,10 @@ function recordFeedExit(prevState, { tabId, now }, config = SESSION_CONFIG) {
     const key = String(tabId);
     const wasRegistered = Boolean(state.activeTabs[key]);
 
+    if (wasRegistered) {
+        advanceContinuousStreak(state, now, config);
+    }
+
     delete state.activeTabs[key];
     pruneStaleTabs(state, now, config);
 
@@ -206,20 +367,108 @@ function recordFeedExit(prevState, { tabId, now }, config = SESSION_CONFIG) {
         state.session.lastActiveAt = now;
     }
 
-    return { state, wasRegistered };
+    if (Object.keys(state.activeTabs).length === 0) {
+        state.reflectionStreak.lastTickAt = null;
+        state.reflectionStreak.lastExitedAt = now;
+    }
+
+    return { state, wasRegistered, continuousMs: state.reflectionStreak.continuousMs };
+}
+
+function resolveReflectionPrompt(prevState, { reflectionId, choice, now }) {
+    const state = cloneState(prevState);
+    const streak = state.reflectionStreak;
+    const validChoice =
+        choice === REFLECTION_CHOICE.INTENTIONAL || choice === REFLECTION_CHOICE.TASK_PIVOT;
+
+    if (!validChoice || !streak.promptPending || !streak.activePrompt) {
+        return { state, accepted: false, events: [] };
+    }
+
+    if (reflectionId && streak.activePrompt.reflectionId !== reflectionId) {
+        return { state, accepted: false, events: [] };
+    }
+
+    if (streak.activePrompt.requireTaskPivot && choice !== REFLECTION_CHOICE.TASK_PIVOT) {
+        return {
+            state,
+            accepted: false,
+            error: "WEEK4_TASK_PIVOT_REQUIRED",
+            events: []
+        };
+    }
+
+    const promptSnapshot = { ...streak.activePrompt };
+    streak.promptPending = false;
+    streak.activePrompt = null;
+
+    return {
+        state,
+        accepted: true,
+        prompt: promptSnapshot,
+        events: [{
+            type: "REFLECTION_RESPONDED",
+            reflectionId: promptSnapshot.reflectionId,
+            feedType: promptSnapshot.feedType,
+            continuousMs: promptSnapshot.continuousMs,
+            choice,
+            requireTaskPivot: promptSnapshot.requireTaskPivot,
+            timestamp: now
+        }]
+    };
+}
+
+function attachPivotIntervention(prevState, { task, feedType, now, newSessionId }) {
+    const state = cloneState(prevState);
+    const validTask = isValidTask(task) ? task : null;
+    const sessionId = state.session?.sessionId || newSessionId;
+
+    state.session = {
+        sessionId,
+        startedAt: state.session?.startedAt || now,
+        lastActiveAt: now,
+        lastFeedType: feedType,
+        intervention: {
+            taskId: validTask ? validTask.task_id || null : null,
+            task: validTask,
+            feedType,
+            presentedAt: now,
+            status: INTERVENTION_STATUS.PENDING,
+            resolvedAt: null
+        }
+    };
+
+    return {
+        state,
+        sessionId,
+        task: validTask
+    };
 }
 
 /**
- * Record the outcome of the current pending intervention. Completion and dismissal
- * are separate events; a dismissal is never recorded as a completion.
+ * Record the outcome of the current pending intervention. Completion, dismissal,
+ * and bypass are separate events; a dismissal or bypass is never recorded as a completion.
  */
-function resolveIntervention(prevState, { sessionId, taskId, outcome, now }) {
+function resolveIntervention(
+    prevState,
+    {
+        sessionId,
+        taskId,
+        outcome,
+        now,
+        requirePostTaskChoice = false,
+        shapingWeek = 1,
+        postTaskData = null
+    }
+) {
     const state = cloneState(prevState);
     const session = state.session;
     const intervention = session ? session.intervention : null;
 
     const validOutcome =
-        outcome === INTERVENTION_STATUS.COMPLETED || outcome === INTERVENTION_STATUS.DISMISSED;
+        outcome === INTERVENTION_STATUS.COMPLETED ||
+        outcome === INTERVENTION_STATUS.DISMISSED ||
+        outcome === INTERVENTION_STATUS.BYPASSED;
 
     if (
         !validOutcome ||
@@ -234,9 +483,22 @@ function resolveIntervention(prevState, { sessionId, taskId, outcome, now }) {
 
     intervention.status = outcome;
     intervention.resolvedAt = now;
+    intervention.shapingWeek = Number(shapingWeek) || 1;
+    intervention.persistPostTaskChoice = Boolean(
+        outcome === INTERVENTION_STATUS.COMPLETED && requirePostTaskChoice
+    );
+    intervention.postTaskPending = intervention.persistPostTaskChoice;
+    intervention.postTaskData = intervention.postTaskPending ? postTaskData : null;
+
+    const eventType =
+        outcome === INTERVENTION_STATUS.COMPLETED
+            ? "TASK_COMPLETED"
+            : outcome === INTERVENTION_STATUS.BYPASSED
+                ? "TASK_BYPASSED"
+                : "TASK_DISMISSED";
 
     const events = [{
-        type: outcome === INTERVENTION_STATUS.COMPLETED ? "TASK_COMPLETED" : "TASK_DISMISSED",
+        type: eventType,
         sessionId,
         taskId: intervention.taskId,
         feedType: intervention.feedType,
@@ -247,15 +509,54 @@ function resolveIntervention(prevState, { sessionId, taskId, outcome, now }) {
     return { state, accepted: true, events };
 }
 
+function resolvePostTaskChoice(prevState, { sessionId, taskId, action, justificationText = null, now }) {
+    const state = cloneState(prevState);
+    const session = state.session;
+    const intervention = session ? session.intervention : null;
+
+    if (
+        !session ||
+        session.sessionId !== sessionId ||
+        !intervention ||
+        intervention.status !== INTERVENTION_STATUS.COMPLETED ||
+        (intervention.taskId || null) !== (taskId || null)
+    ) {
+        return { state, accepted: false, events: [] };
+    }
+
+    intervention.postTaskPending = false;
+    intervention.postTaskAction = action;
+    intervention.justificationText = justificationText || null;
+
+    return {
+        state,
+        accepted: true,
+        events: [{
+            type: "POST_TASK_ACTION",
+            sessionId,
+            taskId: intervention.taskId,
+            feedType: intervention.feedType,
+            action,
+            justificationText: justificationText || null,
+            timestamp: now
+        }]
+    };
+}
+
 // Allow Node-based unit tests to import the same rules the service worker uses.
 if (typeof module !== "undefined" && module.exports) {
     module.exports = {
         SESSION_CONFIG,
         INTERVENTION_STATUS,
+        REFLECTION_CHOICE,
         createEmptySessionState,
+        createEmptyReflectionStreak,
         evaluateFeedEntry,
         recordFeedHeartbeat,
         recordFeedExit,
-        resolveIntervention
+        resolveIntervention,
+        resolvePostTaskChoice,
+        resolveReflectionPrompt,
+        attachPivotIntervention
     };
 }

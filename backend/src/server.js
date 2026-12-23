@@ -17,7 +17,10 @@ export async function startServer({ env, db, port, registerSignals = true } = {}
     const app = createApp({
         db: resolvedDb,
         env: resolvedEnv,
-        corsOrigins: resolvedEnv.CORS_ORIGINS,
+        corsOrigins: [
+            ...(resolvedEnv.CORS_ORIGINS || []),
+            ...(resolvedEnv.EXTENSION_CORS_ORIGINS || [])
+        ],
         nodeEnv: resolvedEnv.NODE_ENV
     });
 

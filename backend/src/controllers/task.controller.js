@@ -96,6 +96,21 @@ export function createTaskController({ db, taskGenerationService, answerEvaluati
             } catch (error) {
                 return next(error);
             }
+        },
+
+        async recordPostTaskAction(req, res, next) {
+            try {
+                const { action, justificationText } = req.body;
+                const result = await answerEvaluationService.recordPostTaskAction(db, {
+                    userId: req.user.userId,
+                    taskId: req.params.taskId,
+                    action,
+                    justificationText: justificationText ?? null
+                });
+                return res.status(200).json(result);
+            } catch (error) {
+                return next(error);
+            }
         }
     };
 }

@@ -1,11 +1,13 @@
 import {
     getShapingWeekProfile,
     resolveTaskDurationSec,
-    selectTaskTypeForGeneration
+    selectTaskTypeForGeneration,
+    toClientProgressionProfile
 } from "../config/shaping-weeks.js";
 import { getCalendarBlocksForUser } from "../queries/calendar.queries.js";
 import {
     deleteAvailableTasksForOtherDomain,
+    getAvailableTaskIdsForUser,
     getAvailableTasksForUser,
     getRecentPromptsForUser,
     getResolvedTaskStatusesForUser,
@@ -398,6 +400,8 @@ export function createTaskGenerationService({
             replenishmentCooldownUntil: cooldownUntil,
             shapingWeek: weekProfile.week,
             shapingWeekLabel: weekProfile.label,
+            shapingWeekProfile: toClientProgressionProfile(weekProfile.week),
+            preferredWorkspaceUri: user?.preferred_workspace_uri ?? null,
             counts,
             maxAvailableBuffer,
             upcomingLearningWindows: upcomingWindows.length,
@@ -441,10 +445,13 @@ export function createTaskGenerationService({
     }
 
     async function syncTasksForExtension(db, { userId, limit = 10 }) {
-        const [rows, resolvedRows] = await Promise.all([
+        const [user, rows, availableTaskIds, resolvedRows] = await Promise.all([
+            getUserProfileById(db, userId),
             getAvailableTasksForUser(db, { userId, limit }),
+            getAvailableTaskIdsForUser(db, userId),
             getResolvedTaskStatusesForUser(db, { userId, limit: 100 })
         ]);
+        const weekProfile = getShapingWeekProfile(user?.current_shaping_week || 1);
         const taskIds = rows.map((r) => r.task_id);
         const syncedRows = taskIds.length > 0
             ? await markTasksAsSynced(db, { userId, taskIds })
@@ -459,9 +466,13 @@ export function createTaskGenerationService({
         return {
             status: "synced",
             userId,
+            shapingWeek: weekProfile.week,
+            preferredWorkspaceUri: user?.preferred_workspace_uri ?? null,
+            shapingWeekProfile: toClientProgressionProfile(weekProfile.week),
             syncedCount: syncedRows.length,
             syncedAt: nowFn().toISOString(),
             tasks: syncedRows.map(dbRowToExtensionTask),
+            availableTaskIds,
             resolvedTasks: resolvedRows.map((r) => ({
                 task_id: r.task_id,
                 status: r.status

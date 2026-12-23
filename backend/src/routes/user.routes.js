@@ -18,7 +18,8 @@ const onboardBodySchema = z.object({
     wakeUpTime: timeOfDaySchema.optional(),
     timezone: z.string().trim().min(1).max(64).optional(),
     currentShapingWeek: z.number().int().min(1).max(4).optional(),
-    staminaBaselineSec: z.number().int().min(0).optional()
+    staminaBaselineSec: z.number().int().min(0).optional(),
+    preferredWorkspaceUri: z.string().trim().max(500).nullable().optional()
 });
 
 const updateProfileBodySchema = z.object({
@@ -33,6 +34,7 @@ const updateProfileBodySchema = z.object({
     timezone: z.string().trim().min(1).max(64).optional(),
     currentShapingWeek: z.number().int().min(1).max(4).optional(),
     staminaBaselineSec: z.number().int().min(0).optional(),
+    preferredWorkspaceUri: z.string().trim().max(500).nullable().optional(),
     onboardingCompleted: z.boolean().optional()
 });
 

@@ -5,6 +5,10 @@ importScripts("session-manager.js");
 importScripts("task-vault.js");
 // [Schedule Enforcement] Load centralised schedule-aware hard-block rules (WP3).
 importScripts("schedule-enforcer.js");
+// [Behavioural Progression] Load centralised progression resolver + offline defaults (WP3 Batch 2).
+importScripts("progression-config.js");
+// [Workspace Launcher] Load VS Code protocol URI validation & launch-outcome constants (WP3 Batch 4).
+importScripts("workspace-launcher.js");
 
 chrome.runtime.onInstalled.addListener(() => {
     console.log("Unified Digital Self-Control installed!");
@@ -21,11 +25,11 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     console.log("[Background] Received message:", message);
-    
+
     if (message.type === "TARGET_FEED_DETECTED") {
 
         console.log(
-            "[Background] Target feed detected:", 
+            "[Background] Target feed detected:",
             message.feedType
         );
 
@@ -55,8 +59,11 @@ const SESSION_STATE_KEY = "feedSessionState";
 const EVENT_LOG_KEY = "eventLog";
 const SYNC_CONFIG_KEY = "syncConfig";
 const SCHEDULE_CACHE_KEY = "scheduleCache";
+const PENDING_ACTIONS_KEY = "pendingSyncActions";
 const TASK_PREFETCH_ALARM = "scrollshift_task_prefetch";
 const MAX_EVENT_LOG_ENTRIES = 500;
+const BASE_RETRY_BACKOFF_MS = 5_000;
+const MAX_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Deduplicates hard_blocked telemetry per (commitment eventId + feedType) while active.
@@ -101,21 +108,266 @@ async function appendEvents(events) {
 }
 
 // ---------------------------------------------------------------------------
-// [Task Vault] Task retrieval, status updates & WP2 pre-fetch scaffold
+// [Durable Sync Queue] Persistent idempotent pending actions across SW restarts
+// ---------------------------------------------------------------------------
+
+async function loadPendingActions() {
+    const stored = await chrome.storage.local.get(PENDING_ACTIONS_KEY);
+    return Array.isArray(stored[PENDING_ACTIONS_KEY]) ? stored[PENDING_ACTIONS_KEY] : [];
+}
+
+async function savePendingActions(actions) {
+    await chrome.storage.local.set({ [PENDING_ACTIONS_KEY]: actions });
+    return actions;
+}
+
+async function enqueuePendingAction(action) {
+    const queue = await loadPendingActions();
+    if (queue.some((item) => item.actionId === action.actionId)) {
+        return queue;
+    }
+    queue.push({
+        attempts: 0,
+        nextRetryAt: 0,
+        status: "pending_sync",
+        ...action
+    });
+    return savePendingActions(queue);
+}
+
+async function flushPendingActions({ force = false } = {}) {
+    const syncConfig = await loadSyncConfig();
+    if (!syncConfig || typeof fetch !== "function") {
+        return { flushed: 0, remaining: 0, status: "not_configured" };
+    }
+
+    const queue = await loadPendingActions();
+    if (queue.length === 0) {
+        return { flushed: 0, remaining: 0, status: "empty" };
+    }
+
+    const now = Date.now();
+    const remaining = [];
+    let flushed = 0;
+
+    for (const item of queue) {
+        // Drop actions belonging to a different account (strict user isolation).
+        if (item.userId && item.userId !== syncConfig.userId) {
+            continue;
+        }
+
+        if (!force && Number.isFinite(item.nextRetryAt) && now < item.nextRetryAt) {
+            remaining.push(item);
+            continue;
+        }
+
+        const headers = {
+            "Content-Type": "application/json",
+            "x-user-id": syncConfig.userId
+        };
+
+        try {
+            if (item.type === "TASK_DISMISSED") {
+                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+                if (isBackendUuid) {
+                    const statusRes = await fetch(
+                        `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(item.taskId)}/status`,
+                        {
+                            method: "PATCH",
+                            headers,
+                            body: JSON.stringify({ status: "dismissed" })
+                        }
+                    );
+                    if (!statusRes.ok && statusRes.status !== 404 && statusRes.status !== 409) {
+                        throw new Error(`HTTP ${statusRes.status}`);
+                    }
+                }
+
+                const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                        taskId: isBackendUuid ? item.taskId : null,
+                        targetUrl: item.feedType || "TARGET_FEED",
+                        triggerTimestamp: new Date(item.timestamp || now).toISOString(),
+                        interactionStatus: "dismissed",
+                        responseLatencyMs: Number.isFinite(item.responseLatencyMs)
+                            ? Math.max(0, Math.round(item.responseLatencyMs))
+                            : null
+                    })
+                });
+                if (!telRes.ok && telRes.status !== 400 && telRes.status !== 404) {
+                    throw new Error(`Telemetry HTTP ${telRes.status}`);
+                }
+
+                flushed += 1;
+            } else if (item.type === "TASK_BYPASSED") {
+                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+                const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                        taskId: isBackendUuid ? item.taskId : null,
+                        targetUrl: item.feedType || "TARGET_FEED",
+                        triggerTimestamp: new Date(item.timestamp || now).toISOString(),
+                        interactionStatus: "bypassed",
+                        shapingWeek: item.shapingWeek || null,
+                        responseLatencyMs: Number.isFinite(item.responseLatencyMs)
+                            ? Math.max(0, Math.round(item.responseLatencyMs))
+                            : null
+                    })
+                });
+                if (!telRes.ok && telRes.status !== 400 && telRes.status !== 404) {
+                    throw new Error(`Telemetry HTTP ${telRes.status}`);
+                }
+                flushed += 1;
+            } else if (item.type === "POST_TASK_ACTION") {
+                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+                if (isBackendUuid) {
+                    const postRes = await fetch(
+                        `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(item.taskId)}/post-task`,
+                        {
+                            method: "POST",
+                            headers,
+                            body: JSON.stringify({
+                                action: item.action,
+                                justificationText: item.justificationText || null
+                            })
+                        }
+                    );
+                    if (!postRes.ok && postRes.status !== 400 && postRes.status !== 404) {
+                        throw new Error(`Post-task HTTP ${postRes.status}`);
+                    }
+                }
+                flushed += 1;
+            } else if (item.type === "REFLECTION_EVENT") {
+                const refRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/reflections`, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                        reflectionId: item.reflectionId,
+                        shapingWeek: item.shapingWeek || 1,
+                        targetFeed: item.targetFeed || "TARGET_FEED",
+                        continuousDurationMs: item.continuousDurationMs || 0,
+                        requireTaskPivot: Boolean(item.requireTaskPivot),
+                        responseChoice: item.responseChoice ?? null,
+                        triggeredAt: item.triggeredAt,
+                        respondedAt: item.respondedAt ?? null
+                    })
+                });
+                if (!refRes.ok && refRes.status !== 400) {
+                    throw new Error(`Reflection HTTP ${refRes.status}`);
+                }
+                flushed += 1;
+            } else if (item.type === "WORKSPACE_LAUNCH_EVENT") {
+                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+                const wsRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/workspace-launches`, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                        launchId: item.launchId,
+                        taskId: isBackendUuid ? item.taskId : null,
+                        sessionId: item.sessionId ?? null,
+                        shapingWeek: item.shapingWeek || 1,
+                        targetFeed: item.targetFeed ?? null,
+                        workspaceUri: item.workspaceUri || DEFAULT_WORKSPACE_URI,
+                        launchSource: item.launchSource || "post_task_overlay",
+                        launchOutcome: item.launchOutcome,
+                        failureReason: item.failureReason ?? null,
+                        initiatedAt: item.initiatedAt,
+                        resolvedAt: item.resolvedAt ?? null,
+                        returnedAt: item.returnedAt ?? null
+                    })
+                });
+                if (!wsRes.ok && wsRes.status !== 400) {
+                    throw new Error(`Workspace launch HTTP ${wsRes.status}`);
+                }
+                flushed += 1;
+            } else if (item.type === "HARD_BLOCK_TELEMETRY") {
+                const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({
+                        taskId: null,
+                        targetUrl: item.feedType || "TARGET_FEED",
+                        triggerTimestamp: new Date(item.timestamp || now).toISOString(),
+                        interactionStatus: "hard_blocked",
+                        responseLatencyMs: null
+                    })
+                });
+                if (!telRes.ok && telRes.status !== 400) {
+                    throw new Error(`Telemetry HTTP ${telRes.status}`);
+                }
+                flushed += 1;
+            }
+        } catch (error) {
+            const attempts = (Number(item.attempts) || 0) + 1;
+            const backoffMs = Math.min(MAX_RETRY_BACKOFF_MS, BASE_RETRY_BACKOFF_MS * 3 ** (attempts - 1));
+            remaining.push({
+                ...item,
+                attempts,
+                nextRetryAt: now + backoffMs,
+                lastError: String(error)
+            });
+        }
+    }
+
+    await savePendingActions(remaining);
+    return { flushed, remaining: remaining.length, status: "processed" };
+}
+
+// ---------------------------------------------------------------------------
+// [Task Vault] Task retrieval, user isolation & status updates
 // ---------------------------------------------------------------------------
 
 async function selectCandidateTaskForNewSession() {
+    const syncConfig = await loadSyncConfig();
+    const isConnectedAccount = Boolean(syncConfig?.userId);
+
     try {
         await initTaskVault();
-        const cachedTask = await getAvailableTask();
 
+        if (isConnectedAccount) {
+            // Connected users MUST only receive their own PostgreSQL-synced tasks —
+            // never bundled JS demonstration seed tasks.
+            let cachedTask = await getAvailableTask({
+                userId: syncConfig.userId,
+                allowSeedFallback: false
+            });
+
+            if (!cachedTask) {
+                // Local cache is empty for this user: attempt a fast backend sync before giving up.
+                const syncResult = await prefetchTasksFromBackend();
+                if (syncResult?.status === "synced") {
+                    cachedTask = await getAvailableTask({
+                        userId: syncConfig.userId,
+                        allowSeedFallback: false
+                    });
+                }
+            }
+
+            if (cachedTask) {
+                return { task: cachedTask, fromVault: true };
+            }
+
+            console.warn(
+                "[Background][TaskVault] No backend tasks currently available for connected user; refusing demo fallback."
+            );
+            return { task: null, fromVault: false };
+        }
+
+        // Unconfigured standalone/offline development mode: allow local seed tasks.
+        const cachedTask = await getAvailableTask({ allowSeedFallback: true });
         if (cachedTask) {
             return { task: cachedTask, fromVault: true };
         }
 
         console.warn("[Background][TaskVault] No available cached task; using local fallback.");
     } catch (error) {
-        console.error("[Background][TaskVault] Failed to retrieve cached task; using local fallback:", error);
+        console.error("[Background][TaskVault] Failed to retrieve cached task:", error);
+        if (isConnectedAccount) {
+            return { task: null, fromVault: false };
+        }
     }
 
     return { task: getLocalFallbackTask(), fromVault: false };
@@ -126,9 +378,12 @@ async function syncResolvedTaskStatus(taskId, outcome, now) {
         return;
     }
 
-    const vaultStatus = outcome === INTERVENTION_STATUS.COMPLETED
-        ? TASK_CACHE_STATUS.COMPLETED
-        : TASK_CACHE_STATUS.DISMISSED;
+    const vaultStatus =
+        outcome === INTERVENTION_STATUS.COMPLETED
+            ? TASK_CACHE_STATUS.COMPLETED
+            : outcome === INTERVENTION_STATUS.BYPASSED
+                ? TASK_CACHE_STATUS.BYPASSED
+                : TASK_CACHE_STATUS.DISMISSED;
 
     try {
         await initTaskVault();
@@ -150,7 +405,7 @@ async function syncResolvedTaskStatus(taskId, outcome, now) {
 }
 
 // ---------------------------------------------------------------------------
-// [Task Vault] Backend synchronization config & WP2 async pre-fetching
+// [Sync Config & Schedule Cache] User identity, schedule sync & notifications
 // ---------------------------------------------------------------------------
 
 async function loadSyncConfig() {
@@ -159,19 +414,86 @@ async function loadSyncConfig() {
     if (!config || !config.backendUrl || !config.userId) {
         return null;
     }
+    const shapingWeek = normalizeExtensionShapingWeek(config.shapingWeek ?? 1);
+    const shapingWeekProfile =
+        config.shapingWeekProfile && typeof config.shapingWeekProfile === "object"
+            ? resolveProgressionProfile({
+                  shapingWeek,
+                  backendProfile: config.shapingWeekProfile
+              })
+            : null;
     return {
         backendUrl: String(config.backendUrl).replace(/\/+$/, ""),
-        userId: String(config.userId).trim()
+        userId: String(config.userId).trim(),
+        shapingWeek,
+        shapingWeekProfile,
+        preferredWorkspaceUri:
+            typeof config.preferredWorkspaceUri === "string" && config.preferredWorkspaceUri.trim()
+                ? config.preferredWorkspaceUri.trim()
+                : null
     };
 }
 
-async function saveSyncConfig({ backendUrl, userId }) {
+async function saveSyncConfig({
+    backendUrl,
+    userId,
+    shapingWeek,
+    shapingWeekProfile = null,
+    preferredWorkspaceUri
+}) {
+    const existing = await loadSyncConfig();
+    const resolvedWeek = normalizeExtensionShapingWeek(
+        shapingWeekProfile && shapingWeekProfile.week !== undefined
+            ? shapingWeekProfile.week
+            : shapingWeek ?? 1
+    );
+    const resolvedWorkspaceUri =
+        preferredWorkspaceUri !== undefined
+            ? (typeof preferredWorkspaceUri === "string" && preferredWorkspaceUri.trim()
+                  ? preferredWorkspaceUri.trim()
+                  : null)
+            : existing?.preferredWorkspaceUri ?? null;
     const normalized = {
         backendUrl: String(backendUrl || "").trim().replace(/\/+$/, ""),
-        userId: String(userId || "").trim()
+        userId: String(userId || "").trim(),
+        shapingWeek: resolvedWeek,
+        shapingWeekProfile:
+            shapingWeekProfile && typeof shapingWeekProfile === "object"
+                ? resolveProgressionProfile({
+                      shapingWeek: resolvedWeek,
+                      backendProfile: shapingWeekProfile
+                  })
+                : null,
+        preferredWorkspaceUri: resolvedWorkspaceUri
     };
     await chrome.storage.local.set({ [SYNC_CONFIG_KEY]: normalized });
     return normalized;
+}
+
+function getActiveProgression(syncConfig, overrideWeek = null, overrideBackendProfile = null) {
+    return resolveProgressionProfile({
+        shapingWeek: overrideWeek ?? syncConfig?.shapingWeek ?? 1,
+        backendProfile: overrideBackendProfile ?? syncConfig?.shapingWeekProfile ?? null
+    });
+}
+
+async function clearUserScopedExtensionState({ clearConfig = false } = {}) {
+    reportedHardBlockKeys.clear();
+    const updates = {
+        [SCHEDULE_CACHE_KEY]: null,
+        [SESSION_STATE_KEY]: createEmptySessionState(),
+        [PENDING_ACTIONS_KEY]: []
+    };
+    if (clearConfig) {
+        updates[SYNC_CONFIG_KEY] = null;
+    }
+    await chrome.storage.local.set(updates);
+    try {
+        await initTaskVault();
+        await clearBackendTasks();
+    } catch (error) {
+        console.warn("[Background][TaskVault] Failed to clear backend tasks:", error);
+    }
 }
 
 async function loadScheduleCache() {
@@ -210,6 +532,27 @@ async function reconcileActiveFeedTabsWithSchedule() {
             commitment: enforcement.commitment,
             timezone: enforcement.timezone
         }).catch(() => {});
+    }
+}
+
+function notifyOpenDashboardTabs(message) {
+    if (!chrome.tabs || typeof chrome.tabs.query !== "function") {
+        return;
+    }
+    try {
+        chrome.tabs.query(
+            { url: ["http://localhost:5173/*", "http://127.0.0.1:5173/*"] },
+            (tabs) => {
+                if (!Array.isArray(tabs)) return;
+                for (const tab of tabs) {
+                    if (tab?.id !== undefined) {
+                        chrome.tabs.sendMessage(tab.id, message).catch(() => {});
+                    }
+                }
+            }
+        );
+    } catch {
+        // Non-fatal if tabs.query is unavailable in test harnesses
     }
 }
 
@@ -297,7 +640,7 @@ async function recordHardBlockTelemetry({ feedType, commitment, displayed = true
     }
 
     try {
-        await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -311,15 +654,25 @@ async function recordHardBlockTelemetry({ feedType, commitment, displayed = true
                 responseLatencyMs: null
             })
         });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
         return { recorded: true, syncedToBackend: true, deduplicated: false };
     } catch (error) {
-        console.warn("[Background][Schedule] Could not sync hard_blocked telemetry (offline safe):", error);
-        return { recorded: true, syncedToBackend: false, deduplicated: false };
+        console.warn("[Background][Schedule] Queuing hard_blocked telemetry for retry (offline safe):", error);
+        await enqueuePendingAction({
+            actionId: `hard_block:${syncConfig.userId}:${dedupeKey}`,
+            type: "HARD_BLOCK_TELEMETRY",
+            userId: syncConfig.userId,
+            feedType: feedType || "TARGET_FEED",
+            timestamp: now
+        });
+        return { recorded: true, syncedToBackend: false, pendingSync: true, deduplicated: false };
     }
 }
 
 // Fetches available Gemini-generated micro-tasks asynchronously from the WP2 backend
-// and caches them in IndexedDB. Never blocks live feed interception; fails safely offline.
+// and authoritatively reconciles IndexedDB against PostgreSQL.
 async function prefetchTasksFromBackend(fetchedTasks = null) {
     await initTaskVault();
 
@@ -334,6 +687,9 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
         return { status: "not_configured", inserted: 0, updated: 0, skipped: 0 };
     }
 
+    // Flush any pending offline dismissals/telemetry BEFORE reading authoritative backend inventory.
+    await flushPendingActions({ force: true }).catch(() => {});
+
     try {
         const response = await fetch(`${syncConfig.backendUrl}/api/tasks/sync`, {
             method: "POST",
@@ -341,7 +697,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
                 "Content-Type": "application/json",
                 "x-user-id": syncConfig.userId
             },
-            body: JSON.stringify({ limit: 10 })
+            body: JSON.stringify({ limit: 15 })
         });
 
         if (!response.ok) {
@@ -351,47 +707,83 @@ async function prefetchTasksFromBackend(fetchedTasks = null) {
 
         const data = await response.json();
         const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+        const availableTaskIds = Array.isArray(data?.availableTaskIds) ? data.availableTaskIds : null;
         const resolvedTasks = Array.isArray(data?.resolvedTasks) ? data.resolvedTasks : [];
+        if (
+            (data?.shapingWeek !== undefined && data?.shapingWeek !== null) ||
+            data?.shapingWeekProfile ||
+            data?.preferredWorkspaceUri !== undefined
+        ) {
+            await saveSyncConfig({
+                backendUrl: syncConfig.backendUrl,
+                userId: syncConfig.userId,
+                shapingWeek: data?.shapingWeek ?? syncConfig.shapingWeek,
+                shapingWeekProfile: data?.shapingWeekProfile ?? null,
+                preferredWorkspaceUri: data?.preferredWorkspaceUri ?? null
+            });
+        }
         const now = Date.now();
 
-        let reconciled = 0;
-        for (const item of resolvedTasks) {
-            if (
-                item?.task_id &&
-                (item.status === TASK_CACHE_STATUS.COMPLETED ||
-                    item.status === TASK_CACHE_STATUS.DISMISSED)
-            ) {
-                try {
-                    const updatedLocally = await markTaskStatus(item.task_id, item.status, now);
-                    if (updatedLocally) {
-                        reconciled += 1;
-                    }
-                } catch (error) {
-                    console.warn("[Background][TaskVault] Failed to reconcile resolved task:", error);
-                }
-            }
-        }
+        const pendingActions = await loadPendingActions();
+        const pendingDismissedIds = new Set(
+            pendingActions
+                .filter(
+                    (a) =>
+                        (a.type === "TASK_DISMISSED" || a.type === "TASK_BYPASSED") &&
+                        a.taskId
+                )
+                .map((a) => String(a.taskId))
+        );
 
-        if (tasks.length === 0) {
-            return { status: "synced", inserted: 0, updated: 0, skipped: 0, reconciled };
-        }
-
-        const summary = await upsertTasks(tasks, { source: TASK_SOURCE.BACKEND });
-        console.log("[Background][TaskVault] Prefetched tasks from backend:", {
-            ...summary,
-            reconciled
+        const reconcileSummary = await reconcileBackendVault({
+            userId: syncConfig.userId,
+            availableTaskIds,
+            resolvedTasks,
+            protectedTaskIds: Array.from(pendingDismissedIds),
+            now
         });
-        return { status: "synced", ...summary, reconciled };
+
+        // Do not re-insert tasks that are locally pending dismissal offline.
+        const eligibleTasks = tasks
+            .filter((t) => t?.task_id && !pendingDismissedIds.has(String(t.task_id)))
+            .map((t) => ({
+                ...t,
+                user_id: t.user_id || syncConfig.userId
+            }));
+
+        if (eligibleTasks.length === 0) {
+            return {
+                status: "synced",
+                inserted: 0,
+                updated: 0,
+                skipped: 0,
+                ...reconcileSummary
+            };
+        }
+
+        const summary = await upsertTasks(eligibleTasks, { source: TASK_SOURCE.BACKEND, now });
+        console.log("[Background][TaskVault] Prefetched & reconciled tasks from backend:", {
+            ...summary,
+            ...reconcileSummary
+        });
+        return { status: "synced", ...summary, ...reconcileSummary };
     } catch (error) {
         console.warn("[Background][TaskVault] Offline or unreachable backend during prefetch:", error);
         return { status: "offline", inserted: 0, updated: 0, skipped: 0 };
     }
 }
 
-async function syncTaskOutcomeToBackend({ taskId, outcome, feedType, responseLatencyMs }) {
+async function syncTaskOutcomeToBackend({
+    taskId,
+    outcome,
+    feedType,
+    responseLatencyMs,
+    shapingWeek = null,
+    timestamp = Date.now()
+}) {
     const syncConfig = await loadSyncConfig();
     if (!syncConfig || typeof fetch !== "function") {
-        return;
+        return { synced: false, configured: false };
     }
 
     const headers = {
@@ -400,28 +792,62 @@ async function syncTaskOutcomeToBackend({ taskId, outcome, feedType, responseLat
     };
 
     const isBackendUuid = typeof taskId === "string" && UUID_PATTERN.test(taskId);
+    const shouldUpdateMicroTaskRow =
+        outcome === INTERVENTION_STATUS.COMPLETED || outcome === INTERVENTION_STATUS.DISMISSED;
 
     try {
-        if (isBackendUuid) {
-            await fetch(`${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/status`, {
-                method: "PATCH",
-                headers,
-                body: JSON.stringify({ status: outcome })
-            });
+        if (isBackendUuid && shouldUpdateMicroTaskRow) {
+            const statusRes = await fetch(
+                `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/status`,
+                {
+                    method: "PATCH",
+                    headers,
+                    body: JSON.stringify({ status: outcome })
+                }
+            );
+            if (!statusRes.ok && statusRes.status !== 404 && statusRes.status !== 409) {
+                throw new Error(`Status update HTTP ${statusRes.status}`);
+            }
         }
 
-        await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+        const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
             method: "POST",
             headers,
             body: JSON.stringify({
                 taskId: isBackendUuid ? taskId : null,
                 targetUrl: feedType || "TARGET_FEED",
+                triggerTimestamp: new Date(timestamp).toISOString(),
                 interactionStatus: outcome,
+                shapingWeek: shapingWeek || syncConfig.shapingWeek || null,
                 responseLatencyMs: Number.isFinite(responseLatencyMs) ? Math.max(0, Math.round(responseLatencyMs)) : null
             })
         });
+        if (!telRes.ok && telRes.status !== 400 && telRes.status !== 404) {
+            throw new Error(`Telemetry HTTP ${telRes.status}`);
+        }
+
+        return { synced: true, configured: true };
     } catch (error) {
-        console.warn("[Background][TaskVault] Could not sync outcome to backend (offline safe):", error);
+        console.warn("[Background][TaskVault] Could not sync outcome to backend; queueing for retry:", error);
+        const isQueueable =
+            outcome === INTERVENTION_STATUS.DISMISSED || outcome === INTERVENTION_STATUS.BYPASSED;
+        if (isQueueable) {
+            const actionType =
+                outcome === INTERVENTION_STATUS.BYPASSED ? "TASK_BYPASSED" : "TASK_DISMISSED";
+            const actionPrefix =
+                outcome === INTERVENTION_STATUS.BYPASSED ? "bypass" : "dismiss";
+            await enqueuePendingAction({
+                actionId: `${actionPrefix}:${syncConfig.userId}:${taskId || timestamp}`,
+                type: actionType,
+                userId: syncConfig.userId,
+                taskId: taskId || null,
+                feedType: feedType || "TARGET_FEED",
+                shapingWeek: shapingWeek || syncConfig.shapingWeek || null,
+                responseLatencyMs,
+                timestamp
+            });
+        }
+        return { synced: false, configured: true, queued: isQueueable };
     }
 }
 
@@ -438,18 +864,39 @@ function sanitizeTaskForContentScript(task) {
 
 async function handleFeedEntered(message, tabId) {
     const now = Date.now();
-    const enforcement = await getCurrentScheduleEnforcement(now);
+    const syncConfig = await loadSyncConfig();
+    let scheduleCache = await loadScheduleCache();
+
+    // If a user is connected and their cached schedule is missing or stale, refresh once
+    // before making the enforcement decision so hard-blocks never silently miss due to cold cache.
+    if (
+        syncConfig &&
+        !isScheduleCacheUsable(scheduleCache, now, { expectedUserId: syncConfig.userId })
+    ) {
+        const refreshed = await syncScheduleFromBackend();
+        if (refreshed?.status === "synced") {
+            scheduleCache = await loadScheduleCache();
+        }
+    }
+
+    const enforcement = evaluateScheduleEnforcement(scheduleCache, now, {
+        expectedUserId: syncConfig?.userId || null
+    });
+    const preProgression = getActiveProgression(syncConfig);
     const state = await loadSessionState();
 
     // Schedule-aware hard-block: during an active Allocated commitment, block immediately
-    // without consuming any micro-task from IndexedDB.
+    // without consuming any micro-task from IndexedDB or accumulating distraction streak.
     if (enforcement.hardBlock) {
         const nextState = {
             session: state.session ? structuredClone(state.session) : null,
             activeTabs: {
                 ...(state.activeTabs ? structuredClone(state.activeTabs) : {}),
                 [String(tabId)]: { feedType: message.feedType, lastSeenAt: now }
-            }
+            },
+            reflectionStreak: state.reflectionStreak
+                ? { ...structuredClone(state.reflectionStreak), lastTickAt: null }
+                : createEmptyReflectionStreak()
         };
         await saveSessionState(nextState);
 
@@ -460,6 +907,9 @@ async function handleFeedEntered(message, tabId) {
             scheduleState: enforcement.scheduleState,
             commitment: enforcement.commitment,
             timezone: enforcement.timezone,
+            shapingWeek: preProgression.week,
+            progression: preProgression,
+            reflectionDecision: null,
             isNewSession: false,
             resumed: false,
             sessionId: null,
@@ -468,6 +918,7 @@ async function handleFeedEntered(message, tabId) {
     }
 
     const newSessionId = crypto.randomUUID();
+    const newReflectionId = crypto.randomUUID();
 
     // Check session rules first without touching IndexedDB so a task is only
     // retrieved and consumed when a genuinely new session needs one.
@@ -476,7 +927,9 @@ async function handleFeedEntered(message, tabId) {
         feedType: message.feedType,
         now,
         candidateTask: null,
-        newSessionId
+        newSessionId,
+        reflectionConfig: preProgression.reflection,
+        newReflectionId
     });
 
     let result = preview;
@@ -493,6 +946,46 @@ async function handleFeedEntered(message, tabId) {
             candidateTask: selected.task,
             newSessionId
         });
+    } else if (
+        preview.decision.resumed &&
+        preview.decision.task?.task_id
+    ) {
+        // Verify resumed pending task has not been completed/dismissed on the dashboard
+        // or pruned during account switch while the tab was away.
+        try {
+            await initTaskVault();
+            const vaultRecord = await getTask(preview.decision.task.task_id);
+            if (
+                vaultRecord &&
+                (vaultRecord.cache_status === TASK_CACHE_STATUS.COMPLETED ||
+                    vaultRecord.cache_status === TASK_CACHE_STATUS.DISMISSED)
+            ) {
+                const resolved = resolveIntervention(result.state, {
+                    sessionId: preview.decision.sessionId,
+                    taskId: preview.decision.task.task_id,
+                    outcome:
+                        vaultRecord.cache_status === TASK_CACHE_STATUS.COMPLETED
+                            ? INTERVENTION_STATUS.COMPLETED
+                            : INTERVENTION_STATUS.DISMISSED,
+                    now
+                });
+                if (resolved.accepted) {
+                    result = {
+                        state: resolved.state,
+                        events: [],
+                        decision: {
+                            showIntervention: false,
+                            isNewSession: false,
+                            resumed: false,
+                            sessionId: preview.decision.sessionId,
+                            task: null
+                        }
+                    };
+                }
+            }
+        } catch {
+            // Safe fallback: continue with existing session decision
+        }
     }
 
     await saveSessionState(result.state);
@@ -512,6 +1005,25 @@ async function handleFeedEntered(message, tabId) {
         }
     }
 
+    const activeProgression = getActiveProgression(
+        syncConfig,
+        result.decision.shapingWeek,
+        result.decision.progression || null
+    );
+
+    const pendingReflection =
+        !result.decision.showIntervention &&
+        result.state?.reflectionStreak?.promptPending &&
+        result.state?.reflectionStreak?.activePrompt &&
+        activeProgression.reflection?.enabled
+            ? {
+                  showReflection: true,
+                  resumed: true,
+                  ...result.state.reflectionStreak.activePrompt,
+                  shapingWeek: activeProgression.week
+              }
+            : null;
+
     return {
         ...result.decision,
         enforcementMode: ENFORCEMENT_MODE.MICRO_TASK,
@@ -519,31 +1031,341 @@ async function handleFeedEntered(message, tabId) {
         scheduleState: enforcement.scheduleState,
         commitment: null,
         timezone: enforcement.timezone,
+        shapingWeek: activeProgression.week,
+        progression: activeProgression,
+        preferredWorkspaceUri: syncConfig?.preferredWorkspaceUri ?? null,
+        continuousMs: result.state?.reflectionStreak?.continuousMs || 0,
+        reflectionDecision: pendingReflection,
         task: sanitizeTaskForContentScript(result.decision.task)
     };
 }
 
+async function syncReflectionToBackendOrQueue(payload) {
+    const syncConfig = await loadSyncConfig();
+    if (!syncConfig || typeof fetch !== "function") {
+        return { synced: false, configured: false };
+    }
+
+    const phase = payload.responseChoice ? "responded" : "triggered";
+
+    try {
+        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/reflections`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-user-id": syncConfig.userId
+            },
+            body: JSON.stringify({
+                reflectionId: payload.reflectionId,
+                shapingWeek: payload.shapingWeek,
+                targetFeed: payload.targetFeed || "TARGET_FEED",
+                continuousDurationMs: payload.continuousDurationMs || 0,
+                requireTaskPivot: Boolean(payload.requireTaskPivot),
+                responseChoice: payload.responseChoice ?? null,
+                triggeredAt: payload.triggeredAt,
+                respondedAt: payload.respondedAt ?? null
+            })
+        });
+
+        if (!response.ok && response.status !== 400) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        return { synced: response.ok, configured: true };
+    } catch (error) {
+        console.warn("[Background][Reflection] Offline or unreachable; queueing reflection telemetry:", error);
+        await enqueuePendingAction({
+            actionId: `reflection:${syncConfig.userId}:${payload.reflectionId}:${phase}`,
+            type: "REFLECTION_EVENT",
+            userId: syncConfig.userId,
+            reflectionId: payload.reflectionId,
+            shapingWeek: payload.shapingWeek,
+            targetFeed: payload.targetFeed || "TARGET_FEED",
+            continuousDurationMs: payload.continuousDurationMs || 0,
+            requireTaskPivot: Boolean(payload.requireTaskPivot),
+            responseChoice: payload.responseChoice ?? null,
+            triggeredAt: payload.triggeredAt,
+            respondedAt: payload.respondedAt ?? null
+        });
+        return { synced: false, configured: true, queued: true };
+    }
+}
+
 async function handleFeedHeartbeat(message, tabId) {
     const now = Date.now();
-    const [state, enforcement] = await Promise.all([
+    const [state, enforcement, syncConfig] = await Promise.all([
         loadSessionState(),
-        getCurrentScheduleEnforcement(now)
+        getCurrentScheduleEnforcement(now),
+        loadSyncConfig()
     ]);
+
+    const progression = getActiveProgression(syncConfig);
+
+    // During an active Allocated hard-block, pause continuous streak tracking and suppress reflection prompts.
+    if (enforcement.hardBlock) {
+        return {
+            registered: Boolean(state.activeTabs?.[String(tabId)]),
+            enforcementMode: enforcement.mode,
+            hardBlock: true,
+            scheduleState: enforcement.scheduleState,
+            commitment: enforcement.commitment,
+            timezone: enforcement.timezone,
+            continuousMs: state.reflectionStreak?.continuousMs || 0,
+            shapingWeek: progression.week,
+            progression,
+            reflectionDecision: null
+        };
+    }
+
     const result = recordFeedHeartbeat(state, {
         tabId,
         feedType: message.feedType,
-        now
+        now,
+        reflectionConfig: progression.reflection,
+        newReflectionId: crypto.randomUUID()
     });
 
     await saveSessionState(result.state);
 
+    let reflectionDecision = null;
+    if (result.reflectionDecision?.showReflection) {
+        reflectionDecision = {
+            ...result.reflectionDecision,
+            shapingWeek: progression.week
+        };
+
+        if (!result.reflectionDecision.resumed) {
+            await syncReflectionToBackendOrQueue({
+                reflectionId: reflectionDecision.reflectionId,
+                shapingWeek: progression.week,
+                targetFeed: message.feedType || reflectionDecision.feedType || "TARGET_FEED",
+                continuousDurationMs: reflectionDecision.continuousMs,
+                requireTaskPivot: reflectionDecision.requireTaskPivot,
+                responseChoice: null,
+                triggeredAt: new Date(reflectionDecision.triggeredAt || now).toISOString(),
+                respondedAt: null
+            });
+        }
+    }
+
     return {
         registered: result.registered,
         enforcementMode: enforcement.mode,
-        hardBlock: enforcement.hardBlock,
+        hardBlock: false,
         scheduleState: enforcement.scheduleState,
         commitment: enforcement.commitment,
-        timezone: enforcement.timezone
+        timezone: enforcement.timezone,
+        continuousMs: result.continuousMs,
+        shapingWeek: progression.week,
+        progression,
+        reflectionDecision
+    };
+}
+
+async function syncWorkspaceLaunchToBackendOrQueue(payload) {
+    const syncConfig = await loadSyncConfig();
+    if (!syncConfig || typeof fetch !== "function") {
+        return { synced: false, configured: false };
+    }
+
+    const isBackendUuid = typeof payload.taskId === "string" && UUID_PATTERN.test(payload.taskId);
+
+    try {
+        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/workspace-launches`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-user-id": syncConfig.userId
+            },
+            body: JSON.stringify({
+                launchId: payload.launchId,
+                taskId: isBackendUuid ? payload.taskId : null,
+                sessionId: payload.sessionId ?? null,
+                shapingWeek: payload.shapingWeek || syncConfig.shapingWeek || 1,
+                targetFeed: payload.targetFeed ?? null,
+                workspaceUri: payload.workspaceUri || DEFAULT_WORKSPACE_URI,
+                launchSource: payload.launchSource || "post_task_overlay",
+                launchOutcome: payload.launchOutcome,
+                failureReason: payload.failureReason ?? null,
+                initiatedAt: payload.initiatedAt,
+                resolvedAt: payload.resolvedAt ?? null,
+                returnedAt: payload.returnedAt ?? null
+            })
+        });
+        if (!response.ok && response.status !== 400) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        return { synced: response.ok, configured: true };
+    } catch (error) {
+        console.warn("[Background][Workspace] Offline or unreachable; queueing launch telemetry:", error);
+        await enqueuePendingAction({
+            actionId: `wslaunch:${syncConfig.userId}:${payload.launchId}:${payload.launchOutcome}`,
+            type: "WORKSPACE_LAUNCH_EVENT",
+            userId: syncConfig.userId,
+            launchId: payload.launchId,
+            taskId: isBackendUuid ? payload.taskId : null,
+            sessionId: payload.sessionId ?? null,
+            shapingWeek: payload.shapingWeek || syncConfig.shapingWeek || 1,
+            targetFeed: payload.targetFeed ?? null,
+            workspaceUri: payload.workspaceUri || DEFAULT_WORKSPACE_URI,
+            launchSource: payload.launchSource || "post_task_overlay",
+            launchOutcome: payload.launchOutcome,
+            failureReason: payload.failureReason ?? null,
+            initiatedAt: payload.initiatedAt,
+            resolvedAt: payload.resolvedAt ?? null,
+            returnedAt: payload.returnedAt ?? null
+        });
+        return { synced: false, configured: true, queued: true };
+    }
+}
+
+async function handleWorkspaceLaunchEvent(message) {
+    const syncConfig = await loadSyncConfig();
+    const state = await loadSessionState();
+    const progression = getActiveProgression(syncConfig);
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+
+    const taskWorkspaceUri =
+        state?.session?.intervention?.postTaskData?.targetWorkspaceUri ||
+        state?.session?.intervention?.task?.target_workspace_uri ||
+        null;
+
+    const destination =
+        typeof message.workspaceUri === "string" && message.workspaceUri.trim()
+            ? buildWorkspaceUri(message.workspaceUri)
+            : resolveConfiguredWorkspaceUri({
+                  userWorkspaceUri: syncConfig?.preferredWorkspaceUri,
+                  taskWorkspaceUri
+              });
+
+    const outcome = Object.values(WORKSPACE_LAUNCH_OUTCOME).includes(message.launchOutcome)
+        ? message.launchOutcome
+        : WORKSPACE_LAUNCH_OUTCOME.INITIATED;
+
+    const launchId = String(message.launchId || crypto.randomUUID());
+    const shapingWeek = Number(message.shapingWeek) || progression.week;
+    const targetFeed = message.targetFeed || state?.session?.lastFeedType || "TARGET_FEED";
+
+    const syncOutcome = await syncWorkspaceLaunchToBackendOrQueue({
+        launchId,
+        taskId: message.taskId || state?.session?.intervention?.taskId || null,
+        sessionId: message.sessionId || state?.session?.sessionId || null,
+        shapingWeek,
+        targetFeed,
+        workspaceUri: destination.valid ? destination.uri : String(message.workspaceUri || "invalid://"),
+        launchSource: message.launchSource || "post_task_overlay",
+        launchOutcome: destination.valid ? outcome : WORKSPACE_LAUNCH_OUTCOME.FAILED,
+        failureReason: destination.valid ? message.failureReason || null : "invalid_workspace_uri",
+        initiatedAt: message.initiatedAt || nowIso,
+        resolvedAt:
+            outcome === WORKSPACE_LAUNCH_OUTCOME.INITIATED
+                ? null
+                : message.resolvedAt || nowIso,
+        returnedAt:
+            outcome === WORKSPACE_LAUNCH_OUTCOME.RETURNED_TO_BROWSER
+                ? message.returnedAt || nowIso
+                : null
+    });
+
+    return {
+        ok: true,
+        launchId,
+        validUri: destination.valid,
+        workspaceUri: destination.uri,
+        error: destination.error,
+        launchOutcome: destination.valid ? outcome : WORKSPACE_LAUNCH_OUTCOME.FAILED,
+        syncedToBackend: Boolean(syncOutcome?.synced),
+        pendingSync: Boolean(syncOutcome?.queued)
+    };
+}
+
+async function handleReflectionResponse(message, senderTabId) {
+    const now = Date.now();
+    const [state, syncConfig] = await Promise.all([
+        loadSessionState(),
+        loadSyncConfig()
+    ]);
+    const progression = getActiveProgression(syncConfig);
+
+    const resolved = resolveReflectionPrompt(state, {
+        reflectionId: message.reflectionId,
+        choice: message.choice,
+        now
+    });
+
+    if (!resolved.accepted) {
+        return {
+            ok: false,
+            code: resolved.error || "REFLECTION_NOT_ACTIVE",
+            error:
+                resolved.error === "WEEK4_TASK_PIVOT_REQUIRED"
+                    ? "Week 4 requires pivoting to a productive micro-task."
+                    : "Reflection prompt is no longer active."
+        };
+    }
+
+    let nextState = resolved.state;
+    let pivotResponse = null;
+
+    if (message.choice === REFLECTION_CHOICE.TASK_PIVOT) {
+        const selected = await selectCandidateTaskForNewSession();
+        const feedType = message.feedType || resolved.prompt.feedType || "YOUTUBE_SHORTS";
+        const attached = attachPivotIntervention(nextState, {
+            task: selected.task,
+            feedType,
+            now,
+            newSessionId: crypto.randomUUID()
+        });
+        nextState = attached.state;
+
+        if (selected.fromVault && attached.task?.task_id) {
+            try {
+                await markTaskStatus(attached.task.task_id, TASK_CACHE_STATUS.CONSUMED, now);
+            } catch (error) {
+                console.error("[Background][TaskVault] Failed to mark pivot task consumed:", error);
+            }
+        }
+
+        pivotResponse = {
+            showTaskOverlay: true,
+            sessionId: attached.sessionId,
+            task: sanitizeTaskForContentScript(attached.task)
+        };
+    }
+
+    await saveSessionState(nextState);
+    await appendEvents(resolved.events);
+
+    const telOutcome = await syncReflectionToBackendOrQueue({
+        reflectionId: resolved.prompt.reflectionId,
+        shapingWeek: progression.week,
+        targetFeed: message.feedType || resolved.prompt.feedType || "TARGET_FEED",
+        continuousDurationMs: resolved.prompt.continuousMs,
+        requireTaskPivot: resolved.prompt.requireTaskPivot,
+        responseChoice: message.choice,
+        triggeredAt: new Date(resolved.prompt.triggeredAt || now).toISOString(),
+        respondedAt: new Date(now).toISOString()
+    });
+
+    for (const tabId of Object.keys(nextState.activeTabs || {})) {
+        if (tabId === String(senderTabId)) {
+            continue;
+        }
+        chrome.tabs.sendMessage(Number(tabId), {
+            type: "REFLECTION_RESOLVED",
+            reflectionId: resolved.prompt.reflectionId
+        }).catch(() => {});
+    }
+
+    return {
+        ok: true,
+        choice: message.choice,
+        shapingWeek: progression.week,
+        progression,
+        syncedToBackend: Boolean(telOutcome?.synced),
+        pendingSync: Boolean(telOutcome?.queued),
+        ...(pivotResponse || { showTaskOverlay: false })
     };
 }
 
@@ -559,12 +1381,24 @@ async function handleFeedExited(tabId) {
     return { ok: true };
 }
 
-async function finalizeCompletedTaskLocally({ state, sessionId, taskId, senderTabId, now }) {
+async function finalizeCompletedTaskLocally({
+    state,
+    sessionId,
+    taskId,
+    senderTabId,
+    now,
+    requirePostTaskChoice = false,
+    shapingWeek = 1,
+    postTaskData = null
+}) {
     const result = resolveIntervention(state, {
         sessionId,
         taskId,
         outcome: INTERVENTION_STATUS.COMPLETED,
-        now
+        now,
+        requirePostTaskChoice,
+        shapingWeek,
+        postTaskData
     });
 
     if (result.accepted) {
@@ -603,6 +1437,20 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
     }
 
     const now = Date.now();
+
+    // Never allow submitting a micro-task answer to bypass an active Allocated hard-block.
+    const enforcement = await getCurrentScheduleEnforcement(now);
+    if (enforcement.hardBlock) {
+        return {
+            ok: false,
+            outcome: "hard_blocked",
+            isCorrect: false,
+            hardBlock: true,
+            commitment: enforcement.commitment,
+            feedback: "This period is reserved for your scheduled commitment."
+        };
+    }
+
     const state = await loadSessionState();
     const isBackendUuid = typeof taskId === "string" && UUID_PATTERN.test(taskId);
 
@@ -681,17 +1529,54 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
             }
 
             if (data.isCorrect === true) {
+                const progression = resolveProgressionProfile({
+                    shapingWeek: data.shapingWeek ?? syncConfig.shapingWeek,
+                    backendProfile: data.shapingWeekProfile || syncConfig.shapingWeekProfile
+                });
+                const shapingWeek = progression.week;
+                await saveSyncConfig({
+                    backendUrl: syncConfig.backendUrl,
+                    userId: syncConfig.userId,
+                    shapingWeek,
+                    shapingWeekProfile: progression
+                });
+                const targetWorkspaceUri = data.targetWorkspaceUri || "vscode://";
+                const requirePostTaskChoice = Boolean(
+                    progression.postTaskRouting?.persistChoiceAcrossReload
+                );
                 await finalizeCompletedTaskLocally({
                     state,
                     sessionId,
                     taskId,
                     senderTabId,
-                    now
+                    now,
+                    requirePostTaskChoice,
+                    shapingWeek,
+                    postTaskData: {
+                        feedback: data.feedback || "Correct! Micro-task completed.",
+                        explanation: data.explanation ?? null,
+                        reflectionPrompt: data.reflectionPrompt ?? null,
+                        targetWorkspaceUri,
+                        progression
+                    }
                 });
+                notifyOpenDashboardTabs({
+                    type: "EXTENSION_TASK_RESOLVED_IN_BROWSER",
+                    taskId,
+                    status: "completed"
+                });
+                // Proactively pull replenished tasks from PostgreSQL in the background.
+                prefetchTasksFromBackend().catch(() => {});
                 return {
                     ok: true,
                     outcome: "correct",
                     isCorrect: true,
+                    shapingWeek,
+                    progression,
+                    workspaceTransitionMode:
+                        data.workspaceTransitionMode || progression.workspaceTransitionMode,
+                    targetWorkspaceUri,
+                    attemptCount: data.attemptCount ?? null,
                     feedback: data.feedback || "Correct! Micro-task completed.",
                     explanation: data.explanation ?? null,
                     reflectionPrompt: data.reflectionPrompt ?? null
@@ -702,6 +1587,7 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
                 ok: true,
                 outcome: data.outcome || "incorrect",
                 isCorrect: false,
+                attemptCount: data.attemptCount ?? null,
                 feedback: data.feedback || "Not quite — try again or dismiss to continue.",
                 explanation: null,
                 reflectionPrompt: null
@@ -718,7 +1604,7 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
         }
     }
 
-    // Offline bundled seed task (multiple-choice fallback only): deterministic exact option check.
+    // Offline bundled seed task (standalone unconfigured fallback only): deterministic exact option check.
     let localTask = null;
     try {
         await initTaskVault();
@@ -770,23 +1656,28 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
 }
 
 async function handleTaskOutcome(message, senderTabId) {
-    const outcome = message.type === "TASK_COMPLETED"
-        ? INTERVENTION_STATUS.COMPLETED
-        : INTERVENTION_STATUS.DISMISSED;
+    const outcome =
+        message.type === "TASK_COMPLETED"
+            ? INTERVENTION_STATUS.COMPLETED
+            : message.type === "TASK_BYPASSED"
+                ? INTERVENTION_STATUS.BYPASSED
+                : INTERVENTION_STATUS.DISMISSED;
     const now = Date.now();
 
-    // Prevent normal Week 1-3 dismissal/completion bypass while an allocated commitment hard-block is active.
+    // Prevent normal Week 1-3 dismissal/bypass/completion while an allocated commitment hard-block is active.
     const enforcement = await getCurrentScheduleEnforcement(now);
     if (enforcement.hardBlock) {
         return { accepted: false, hardBlocked: true };
     }
 
+    const syncConfig = await loadSyncConfig();
     const state = await loadSessionState();
     const result = resolveIntervention(state, {
         sessionId: message.sessionId,
         taskId: message.taskId,
         outcome,
-        now
+        now,
+        shapingWeek: syncConfig?.shapingWeek || 1
     });
 
     if (result.accepted) {
@@ -794,14 +1685,25 @@ async function handleTaskOutcome(message, senderTabId) {
         await appendEvents(result.events);
         await syncResolvedTaskStatus(message.taskId, outcome, now);
 
-        // Asynchronously report outcome to WP2 backend (fire-and-forget, offline safe).
         const resolvedEvent = result.events[0] || {};
-        syncTaskOutcomeToBackend({
+        const syncOutcome = await syncTaskOutcomeToBackend({
             taskId: message.taskId,
             outcome,
             feedType: resolvedEvent.feedType,
-            responseLatencyMs: resolvedEvent.responseLatencyMs
-        }).catch(() => {});
+            responseLatencyMs: resolvedEvent.responseLatencyMs,
+            shapingWeek: syncConfig?.shapingWeek || 1,
+            timestamp: now
+        });
+
+        if (syncOutcome?.synced && outcome !== INTERVENTION_STATUS.BYPASSED) {
+            notifyOpenDashboardTabs({
+                type: "EXTENSION_TASK_RESOLVED_IN_BROWSER",
+                taskId: message.taskId,
+                status: outcome
+            });
+            // Proactively pull replenished tasks from PostgreSQL.
+            prefetchTasksFromBackend().catch(() => {});
+        }
 
         // Close the same pending overlay in any other visible feed tab.
         for (const tabId of Object.keys(result.state.activeTabs)) {
@@ -814,9 +1716,141 @@ async function handleTaskOutcome(message, senderTabId) {
                 sessionId: message.sessionId
             }).catch(() => {});
         }
+
+        return {
+            accepted: true,
+            outcome,
+            syncedToBackend: Boolean(syncOutcome?.synced),
+            pendingSync: Boolean(syncOutcome?.queued)
+        };
     }
 
-    return { accepted: result.accepted };
+    return { accepted: false };
+}
+
+async function handlePostTaskAction(message, senderTabId) {
+    const action = message.action;
+    const validAction =
+        action === "open_vscode" ||
+        action === "continue_browsing" ||
+        action === "workspace_handoff";
+
+    if (!validAction) {
+        return { ok: false, error: "Invalid post-task action." };
+    }
+
+    const syncConfig = await loadSyncConfig();
+    const state = await loadSessionState();
+    const progression = resolveProgressionProfile({
+        shapingWeek: state?.session?.intervention?.shapingWeek ?? syncConfig?.shapingWeek ?? 1,
+        backendProfile:
+            state?.session?.intervention?.postTaskData?.progression ||
+            syncConfig?.shapingWeekProfile ||
+            null
+    });
+    const currentWeek = progression.week;
+    const justificationText =
+        typeof message.justificationText === "string"
+            ? message.justificationText.trim()
+            : "";
+
+    if (
+        progression.postTaskRouting?.requireWrittenJustification &&
+        action === "continue_browsing" &&
+        justificationText.length === 0
+    ) {
+        return {
+            ok: false,
+            code: "JUSTIFICATION_REQUIRED",
+            error: "Please enter a brief written justification before continuing to browse."
+        };
+    }
+
+    const now = Date.now();
+    const taskId = message.taskId || state?.session?.intervention?.taskId || null;
+    const sessionId = message.sessionId || state?.session?.sessionId || null;
+
+    const resolved = resolvePostTaskChoice(state, {
+        sessionId,
+        taskId,
+        action,
+        justificationText: justificationText || null,
+        now
+    });
+
+    if (resolved.accepted) {
+        await saveSessionState(resolved.state);
+        await appendEvents(resolved.events);
+    }
+
+    const rawWorkspaceUri =
+        syncConfig?.preferredWorkspaceUri ||
+        state?.session?.intervention?.postTaskData?.targetWorkspaceUri ||
+        state?.session?.intervention?.task?.target_workspace_uri ||
+        DEFAULT_WORKSPACE_URI;
+    const resolvedDestination = resolveConfiguredWorkspaceUri({
+        userWorkspaceUri: syncConfig?.preferredWorkspaceUri,
+        taskWorkspaceUri: rawWorkspaceUri
+    });
+    const workspaceUri = resolvedDestination.valid ? resolvedDestination.uri : rawWorkspaceUri;
+
+    const isBackendUuid = typeof taskId === "string" && UUID_PATTERN.test(taskId);
+    let syncedToBackend = false;
+    let queued = false;
+
+    if (syncConfig && isBackendUuid && typeof fetch === "function") {
+        try {
+            const response = await fetch(
+                `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/post-task`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "x-user-id": syncConfig.userId
+                    },
+                    body: JSON.stringify({
+                        action,
+                        justificationText: justificationText || null
+                    })
+                }
+            );
+            if (!response.ok && response.status !== 400 && response.status !== 404) {
+                throw new Error(`Post-task HTTP ${response.status}`);
+            }
+            syncedToBackend = response.ok;
+        } catch (error) {
+            console.warn("[Background][PostTask] Offline or unreachable; queueing action:", error);
+            await enqueuePendingAction({
+                actionId: `post-task:${syncConfig.userId}:${taskId}:${action}`,
+                type: "POST_TASK_ACTION",
+                userId: syncConfig.userId,
+                taskId,
+                action,
+                justificationText: justificationText || null,
+                timestamp: now
+            });
+            queued = true;
+        }
+    }
+
+    for (const tabId of Object.keys(state.activeTabs || {})) {
+        if (tabId === String(senderTabId)) {
+            continue;
+        }
+        chrome.tabs.sendMessage(Number(tabId), {
+            type: "INTERVENTION_RESOLVED",
+            sessionId
+        }).catch(() => {});
+    }
+
+    return {
+        ok: true,
+        action,
+        shapingWeek: currentWeek,
+        workspaceUri,
+        syncedToBackend,
+        pendingSync: queued
+    };
 }
 
 const ALLOWED_DASHBOARD_ORIGINS = new Set([
@@ -835,27 +1869,58 @@ function isTrustedDashboardSender(sender) {
 
 function handleDashboardBridgeMessage(message, sendResponse) {
     if (message.type === "CONFIGURE_SYNC") {
-        saveSyncConfig({
-            backendUrl: message.backendUrl,
-            userId: message.userId
-        })
-            .then(async (config) => {
-                const [syncResult, scheduleResult] = await Promise.all([
-                    prefetchTasksFromBackend(),
-                    syncScheduleFromBackend()
-                ]);
-                const allTasks = await getAllTasks();
-                const availableCount = allTasks.filter(
-                    (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
-                ).length;
-                sendResponse({
-                    ok: true,
-                    connected: true,
-                    config,
-                    syncResult,
-                    scheduleResult,
-                    availableCount
-                });
+        (async () => {
+            const previousConfig = await loadSyncConfig();
+            const incomingUserId = String(message.userId || "").trim();
+            const accountChanged =
+                Boolean(previousConfig?.userId) &&
+                Boolean(incomingUserId) &&
+                previousConfig.userId !== incomingUserId;
+
+            if (accountChanged) {
+                await clearUserScopedExtensionState({ clearConfig: false });
+            }
+
+            const config = await saveSyncConfig({
+                backendUrl: message.backendUrl,
+                userId: incomingUserId
+            });
+
+            const [syncResult, scheduleResult] = await Promise.all([
+                prefetchTasksFromBackend(),
+                syncScheduleFromBackend()
+            ]);
+
+            const latestConfig = (await loadSyncConfig()) || config;
+            const progression = getActiveProgression(latestConfig);
+            const allTasks = await getAllTasks();
+            const availableCount = allTasks.filter(
+                (t) =>
+                    t.source === TASK_SOURCE.BACKEND &&
+                    t.user_id === latestConfig.userId &&
+                    t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+            ).length;
+
+            sendResponse({
+                ok: true,
+                connected: true,
+                accountChanged,
+                config: latestConfig,
+                shapingWeek: progression.week,
+                progression,
+                syncResult,
+                scheduleResult,
+                availableCount
+            });
+        })().catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    if (message.type === "DISCONNECT_SYNC") {
+        clearUserScopedExtensionState({ clearConfig: true })
+            .then(async () => {
+                await reconcileActiveFeedTabsWithSchedule();
+                sendResponse({ ok: true, connected: false });
             })
             .catch((error) => sendResponse({ ok: false, error: String(error) }));
         return true;
@@ -864,13 +1929,17 @@ function handleDashboardBridgeMessage(message, sendResponse) {
     if (message.type === "SYNC_TASKS_NOW") {
         Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()])
             .then(async ([syncResult, scheduleResult]) => {
+                const syncConfig = await loadSyncConfig();
                 const allTasks = await getAllTasks();
                 const availableCount = allTasks.filter(
-                    (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+                    (t) =>
+                        t.source === TASK_SOURCE.BACKEND &&
+                        (!syncConfig?.userId || t.user_id === syncConfig.userId) &&
+                        t.cache_status === TASK_CACHE_STATUS.AVAILABLE
                 ).length;
                 sendResponse({
                     ok: true,
-                    connected: true,
+                    connected: Boolean(syncConfig),
                     syncResult,
                     scheduleResult,
                     availableCount
@@ -910,9 +1979,10 @@ function handleDashboardBridgeMessage(message, sendResponse) {
         Promise.all([
             loadSyncConfig(),
             initTaskVault().then(() => getAllTasks()),
-            loadScheduleCache()
+            loadScheduleCache(),
+            loadPendingActions()
         ])
-            .then(async ([syncConfig, allTasks, existingScheduleCache]) => {
+            .then(async ([syncConfig, allTasks, existingScheduleCache, pendingActions]) => {
                 let scheduleCache = existingScheduleCache;
                 if (
                     syncConfig &&
@@ -927,16 +1997,23 @@ function handleDashboardBridgeMessage(message, sendResponse) {
                 }
 
                 const availableCount = allTasks.filter(
-                    (t) => t.cache_status === TASK_CACHE_STATUS.AVAILABLE
+                    (t) =>
+                        t.source === TASK_SOURCE.BACKEND &&
+                        (!syncConfig?.userId || t.user_id === syncConfig.userId) &&
+                        t.cache_status === TASK_CACHE_STATUS.AVAILABLE
                 ).length;
+                const progression = syncConfig ? getActiveProgression(syncConfig) : null;
                 sendResponse({
                     ok: true,
                     connected: Boolean(syncConfig),
                     syncConfig,
+                    shapingWeek: progression?.week ?? null,
+                    progression,
                     availableCount,
                     totalCached: allTasks.length,
                     scheduleSynced: Boolean(scheduleCache),
-                    cachedScheduleBlocks: scheduleCache?.blocks?.length || 0
+                    cachedScheduleBlocks: scheduleCache?.blocks?.length || 0,
+                    pendingActionsCount: pendingActions.length
                 });
             })
             .catch((error) => sendResponse({ ok: false, error: String(error) }));
@@ -953,6 +2030,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (
         (message.type === "CONFIGURE_SYNC" ||
+            message.type === "DISCONNECT_SYNC" ||
             message.type === "SYNC_TASKS_NOW" ||
             message.type === "SYNC_SCHEDULE_NOW" ||
             message.type === "TASK_STATUS_UPDATED" ||
@@ -994,7 +2072,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
         case "TASK_COMPLETED":
         case "TASK_DISMISSED":
+        case "TASK_BYPASSED":
             work = () => handleTaskOutcome(message, tabId);
+            break;
+        case "POST_TASK_ACTION":
+            work = () => handlePostTaskAction(message, tabId);
+            break;
+        case "REFLECTION_RESPONSE":
+            work = () => handleReflectionResponse(message, tabId);
+            break;
+        case "WORKSPACE_LAUNCH_EVENT":
+            work = () => handleWorkspaceLaunchEvent(message);
             break;
         default:
             return false;
@@ -1018,23 +2106,27 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     });
 });
 
-// Periodic asynchronous task & schedule pre-fetching via chrome.alarms (never blocks live interception).
+// Periodic asynchronous task, schedule & pending-action sync via chrome.alarms.
 if (chrome.alarms) {
     chrome.runtime.onInstalled.addListener(() => {
-        chrome.alarms.create(TASK_PREFETCH_ALARM, { periodInMinutes: 30 });
-        syncScheduleFromBackend().catch(() => {});
+        chrome.alarms.create(TASK_PREFETCH_ALARM, { periodInMinutes: 15 });
+        Promise.all([flushPendingActions({ force: true }), prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch(() => {});
     });
 
     if (chrome.runtime.onStartup) {
         chrome.runtime.onStartup.addListener(() => {
-            syncScheduleFromBackend().catch(() => {});
+            Promise.all([flushPendingActions({ force: true }), prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch(() => {});
         });
     }
 
     chrome.alarms.onAlarm.addListener((alarm) => {
         if (alarm?.name === TASK_PREFETCH_ALARM) {
-            Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch((error) => {
-                console.warn("[Background][TaskVault] Periodic prefetch error:", error);
+            Promise.all([
+                flushPendingActions(),
+                prefetchTasksFromBackend(),
+                syncScheduleFromBackend()
+            ]).catch((error) => {
+                console.warn("[Background][TaskVault] Periodic sync error:", error);
             });
         }
     });

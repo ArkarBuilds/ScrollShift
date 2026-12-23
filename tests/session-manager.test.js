@@ -9,7 +9,11 @@ const {
     evaluateFeedEntry,
     recordFeedHeartbeat,
     recordFeedExit,
-    resolveIntervention
+    resolveIntervention,
+    resolvePostTaskChoice,
+    resolveReflectionPrompt,
+    attachPivotIntervention,
+    REFLECTION_CHOICE
 } = require("../session-manager.js");
 
 const MIN = 60 * 1000;
@@ -331,4 +335,251 @@ test("outcomes for an old session are rejected", () => {
         now: 21 * MIN
     });
     assert.equal(result.accepted, false);
+});
+
+test("bypassed outcome is recorded separately and prevents duplicate resolution", () => {
+    const sim = createSimulator();
+    const entry = sim.enter(1, "YOUTUBE_SHORTS", 0);
+
+    const bypassed = resolveIntervention(sim.state, {
+        sessionId: entry.sessionId,
+        taskId: TASK.task_id,
+        outcome: "bypassed",
+        now: 5000
+    });
+    assert.equal(bypassed.accepted, true);
+    assert.equal(bypassed.events[0].type, "TASK_BYPASSED");
+
+    // Repeated bypass or completion in the same session is rejected
+    const dup = resolveIntervention(bypassed.state, {
+        sessionId: entry.sessionId,
+        taskId: TASK.task_id,
+        outcome: "completed",
+        now: 6000
+    });
+    assert.equal(dup.accepted, false);
+});
+
+test("Week 3 post-task choice persists across feed re-entry until justification is resolved", () => {
+    const sim = createSimulator();
+    const entry = sim.enter(1, "YOUTUBE_SHORTS", 0);
+
+    const completed = resolveIntervention(sim.state, {
+        sessionId: entry.sessionId,
+        taskId: TASK.task_id,
+        outcome: "completed",
+        now: 5000,
+        requirePostTaskChoice: true,
+        shapingWeek: 3,
+        postTaskData: { targetWorkspaceUri: "vscode://" }
+    });
+    assert.equal(completed.accepted, true);
+    assert.equal(completed.state.session.intervention.postTaskPending, true);
+
+    // Closing/reloading within the session re-presents the Week 3 post-task choice
+    const reentry = evaluateFeedEntry(completed.state, {
+        tabId: 1,
+        feedType: "YOUTUBE_SHORTS",
+        now: 10000,
+        candidateTask: null,
+        newSessionId: "unused"
+    });
+    assert.equal(reentry.decision.showIntervention, true);
+    assert.equal(reentry.decision.postTaskPending, true);
+    assert.equal(reentry.decision.shapingWeek, 3);
+
+    // Resolving the post-task choice clears postTaskPending
+    const postResolved = resolvePostTaskChoice(reentry.state, {
+        sessionId: entry.sessionId,
+        taskId: TASK.task_id,
+        action: "continue_browsing",
+        justificationText: "Checking documentation link before coding.",
+        now: 12000
+    });
+    assert.equal(postResolved.accepted, true);
+    assert.equal(postResolved.events[0].type, "POST_TASK_ACTION");
+
+    const afterDone = evaluateFeedEntry(postResolved.state, {
+        tabId: 1,
+        feedType: "YOUTUBE_SHORTS",
+        now: 15000,
+        candidateTask: null,
+        newSessionId: "unused"
+    });
+    assert.equal(afterDone.decision.showIntervention, false);
+});
+
+test("WP3 Batch 3: continuous streak tracking, Week 1-4 thresholds, leaving feed, multi-tab no double-count, and Week 4 pivot", () => {
+    const { resolveProgressionProfile } = require("../progression-config.js");
+
+    // Week 1: tracks continuous duration without displaying reflection
+    const w1Ref = resolveProgressionProfile({ shapingWeek: 1 }).reflection;
+    let s = createEmptySessionState();
+    let res = evaluateFeedEntry(s, {
+        tabId: 1,
+        feedType: "YOUTUBE_SHORTS",
+        now: 0,
+        candidateTask: TASK,
+        newSessionId: "s1",
+        reflectionConfig: w1Ref
+    });
+    s = resolveIntervention(res.state, {
+        sessionId: "s1",
+        taskId: TASK.task_id,
+        outcome: "completed",
+        now: 10_000
+    }).state;
+
+    for (let t = 30_000; t <= 20 * MIN; t += 30_000) {
+        const hb = recordFeedHeartbeat(s, {
+            tabId: 1,
+            feedType: "YOUTUBE_SHORTS",
+            now: t,
+            reflectionConfig: w1Ref
+        });
+        s = hb.state;
+        assert.equal(hb.reflectionDecision, null);
+    }
+    assert.equal(s.reflectionStreak.continuousMs, 20 * MIN);
+
+    // Week 2: triggers reflection at 15 minutes and does NOT trigger repeatedly in same streak
+    const w2Ref = resolveProgressionProfile({ shapingWeek: 2 }).reflection;
+    let s2 = createEmptySessionState();
+    let e2 = evaluateFeedEntry(s2, {
+        tabId: 1,
+        feedType: "INSTAGRAM_REELS",
+        now: 0,
+        candidateTask: TASK,
+        newSessionId: "s2",
+        reflectionConfig: w2Ref
+    });
+    s2 = resolveIntervention(e2.state, {
+        sessionId: "s2",
+        taskId: TASK.task_id,
+        outcome: "completed",
+        now: 5000
+    }).state;
+
+    let triggeredAt = null;
+    for (let t = 30_000; t <= 16 * MIN; t += 30_000) {
+        if (t === 60_000) {
+            // Multi-tab: tab 2 opens at t=60_000 while tab 1 is active -> no double accumulation
+            s2 = evaluateFeedEntry(s2, {
+                tabId: 2,
+                feedType: "TIKTOK_FEED",
+                now: 60_000,
+                candidateTask: null,
+                newSessionId: "unused",
+                reflectionConfig: w2Ref
+            }).state;
+        }
+        const hb1 = recordFeedHeartbeat(s2, {
+            tabId: 1,
+            feedType: "INSTAGRAM_REELS",
+            now: t,
+            reflectionConfig: w2Ref,
+            newReflectionId: "ref-w2"
+        });
+        s2 = hb1.state;
+        if (t >= 60_000) {
+            const hb2 = recordFeedHeartbeat(s2, {
+                tabId: 2,
+                feedType: "TIKTOK_FEED",
+                now: t + 1000,
+                reflectionConfig: w2Ref,
+                newReflectionId: "ref-w2-dup"
+            });
+            s2 = hb2.state;
+        }
+        if (hb1.reflectionDecision && !hb1.reflectionDecision.resumed && triggeredAt === null) {
+            triggeredAt = t;
+        }
+    }
+    assert.equal(triggeredAt, 15 * MIN);
+
+    // Respond with intentional browsing, then ensure further heartbeats do NOT trigger again
+    const respondedW2 = resolveReflectionPrompt(s2, {
+        reflectionId: "ref-w2",
+        choice: REFLECTION_CHOICE.INTENTIONAL,
+        now: 15 * MIN + 5000
+    });
+    assert.equal(respondedW2.accepted, true);
+    const hbAfter = recordFeedHeartbeat(respondedW2.state, {
+        tabId: 1,
+        feedType: "INSTAGRAM_REELS",
+        now: 16 * MIN + 30_000,
+        reflectionConfig: w2Ref
+    });
+    assert.equal(hbAfter.reflectionDecision, null);
+
+    // Leaving target feeds stops continuous accumulation; returning after >60s gap resets cleanly
+    let leftState = recordFeedExit(hbAfter.state, { tabId: 1, now: 17 * MIN }).state;
+    // Tab 2 still open until 17m+30s -> exit tab 2
+    leftState = recordFeedExit(leftState, { tabId: 2, now: 17 * MIN + 30_000 }).state;
+    const msAtExit = leftState.reflectionStreak.continuousMs;
+    assert.equal(leftState.reflectionStreak.lastTickAt, null);
+
+    // Return 5 minutes later -> resets continuous streak cleanly instead of adding away time
+    const returned = evaluateFeedEntry(leftState, {
+        tabId: 3,
+        feedType: "YOUTUBE_SHORTS",
+        now: 22 * MIN + 30_000,
+        candidateTask: null,
+        newSessionId: "s2",
+        reflectionConfig: w2Ref
+    });
+    assert.equal(returned.state.reflectionStreak.continuousMs, 0);
+    assert.notEqual(msAtExit, returned.state.reflectionStreak.continuousMs);
+
+    // Week 4: triggers at 10 minutes and requires task_pivot (rejects intentional_browsing)
+    const w4Ref = resolveProgressionProfile({ shapingWeek: 4 }).reflection;
+    let s4 = createEmptySessionState();
+    let e4 = evaluateFeedEntry(s4, {
+        tabId: 1,
+        feedType: "YOUTUBE_SHORTS",
+        now: 0,
+        candidateTask: TASK,
+        newSessionId: "s4",
+        reflectionConfig: w4Ref
+    });
+    s4 = resolveIntervention(e4.state, {
+        sessionId: "s4",
+        taskId: TASK.task_id,
+        outcome: "completed",
+        now: 5000
+    }).state;
+
+    for (let t = 30_000; t <= 10 * MIN; t += 30_000) {
+        s4 = recordFeedHeartbeat(s4, {
+            tabId: 1,
+            feedType: "YOUTUBE_SHORTS",
+            now: t,
+            reflectionConfig: w4Ref,
+            newReflectionId: "ref-w4"
+        }).state;
+    }
+    assert.equal(s4.reflectionStreak.promptPending, true);
+    assert.equal(s4.reflectionStreak.activePrompt.requireTaskPivot, true);
+
+    const rejectedW4 = resolveReflectionPrompt(s4, {
+        reflectionId: "ref-w4",
+        choice: REFLECTION_CHOICE.INTENTIONAL,
+        now: 10 * MIN + 2000
+    });
+    assert.equal(rejectedW4.accepted, false);
+    assert.equal(rejectedW4.error, "WEEK4_TASK_PIVOT_REQUIRED");
+
+    const acceptedW4 = resolveReflectionPrompt(s4, {
+        reflectionId: "ref-w4",
+        choice: REFLECTION_CHOICE.TASK_PIVOT,
+        now: 10 * MIN + 3000
+    });
+    assert.equal(acceptedW4.accepted, true);
+    const pivoted = attachPivotIntervention(acceptedW4.state, {
+        task: TASK,
+        feedType: "YOUTUBE_SHORTS",
+        now: 10 * MIN + 3000,
+        newSessionId: "s4-pivot"
+    });
+    assert.equal(pivoted.state.session.intervention.status, "pending");
 });

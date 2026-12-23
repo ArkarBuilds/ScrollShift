@@ -24,6 +24,44 @@ describe("Environment configuration", () => {
         expect(env.NODE_ENV).toBe("test");
         expect(env.PG_POOL_MAX).toBe(10);
         expect(env.CORS_ORIGINS).toEqual(["http://localhost:5173", "chrome-extension://abcdef"]);
+        expect(env.EXTENSION_CORS_ORIGINS).toEqual([]);
+    });
+
+    it("parses EXTENSION_ORIGINS separately and defaults dev extension origin only in development", () => {
+        const devEnv = loadEnv(
+            {
+                NODE_ENV: "development",
+                DATABASE_URL: "postgresql://postgres:secret@localhost:5432/test_db"
+            },
+            { skipDotenv: true }
+        );
+        expect(devEnv.EXTENSION_CORS_ORIGINS).toEqual([
+            "chrome-extension://mplfmdpbegcgpeijajhjjceadicmiafk"
+        ]);
+
+        const prodDefaultEnv = loadEnv(
+            {
+                NODE_ENV: "production",
+                DATABASE_URL: "postgresql://postgres:secret@localhost:5432/test_db",
+                CORS_ORIGIN: "https://app.scrollshift.example"
+            },
+            { skipDotenv: true }
+        );
+        expect(prodDefaultEnv.EXTENSION_CORS_ORIGINS).toEqual([]);
+
+        const prodConfiguredEnv = loadEnv(
+            {
+                NODE_ENV: "production",
+                DATABASE_URL: "postgresql://postgres:secret@localhost:5432/test_db",
+                CORS_ORIGIN: "https://app.scrollshift.example",
+                EXTENSION_ORIGINS: "prodextensionid123, chrome-extension://anotherid456"
+            },
+            { skipDotenv: true }
+        );
+        expect(prodConfiguredEnv.EXTENSION_CORS_ORIGINS).toEqual([
+            "chrome-extension://prodextensionid123",
+            "chrome-extension://anotherid456"
+        ]);
     });
 
     it("rejects missing or invalid DATABASE_URL", () => {
@@ -86,24 +124,69 @@ describe("Express foundation, health check, middleware, and graceful shutdown", 
         expect(Number.isNaN(Date.parse(res.body.timestamp))).toBe(false);
     });
 
-    it("enforces CORS allowed origins and rejects disallowed origins", async () => {
+    it("enforces CORS allowed origins (dashboard & extension), handles OPTIONS preflight, and rejects unknown origins", async () => {
+        const env = loadEnv(
+            {
+                NODE_ENV: "development",
+                DATABASE_URL: "postgresql://postgres:secret@localhost:5432/test_db",
+                CORS_ORIGIN: "http://localhost:5173",
+                EXTENSION_ORIGINS: "chrome-extension://mplfmdpbegcgpeijajhjjceadicmiafk"
+            },
+            { skipDotenv: true }
+        );
         const app = createApp({
             db: testDb,
-            corsOrigins: ["http://localhost:5173"],
+            env,
             nodeEnv: "test"
         });
 
-        const allowed = await request(app)
+        const dashboardAllowed = await request(app)
             .get("/api/health")
             .set("Origin", "http://localhost:5173");
-        expect(allowed.status).toBe(200);
-        expect(allowed.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+        expect(dashboardAllowed.status).toBe(200);
+        expect(dashboardAllowed.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+        expect(dashboardAllowed.headers["access-control-allow-credentials"]).toBe("true");
+
+        const extensionOrigin = "chrome-extension://mplfmdpbegcgpeijajhjjceadicmiafk";
+        const preflight = await request(app)
+            .options("/api/tasks/sync")
+            .set("Origin", extensionOrigin)
+            .set("Access-Control-Request-Method", "POST")
+            .set("Access-Control-Request-Headers", "Content-Type, X-User-Id");
+        expect(preflight.status).toBe(204);
+        expect(preflight.headers["access-control-allow-origin"]).toBe(extensionOrigin);
+        expect(preflight.headers["access-control-allow-credentials"]).toBe("true");
+        expect(preflight.headers["access-control-allow-methods"]).toContain("GET");
+        expect(preflight.headers["access-control-allow-methods"]).toContain("POST");
+        expect(preflight.headers["access-control-allow-methods"]).toContain("PATCH");
+        expect(preflight.headers["access-control-allow-methods"]).toContain("PUT");
+        expect(preflight.headers["access-control-allow-methods"]).toContain("DELETE");
+        expect(preflight.headers["access-control-allow-methods"]).toContain("OPTIONS");
+        expect(preflight.headers["access-control-allow-headers"]).toContain("Content-Type");
+        expect(preflight.headers["access-control-allow-headers"]).toContain("X-User-Id");
+
+        const extensionPost = await request(app)
+            .post("/api/tasks/sync")
+            .set("Origin", extensionOrigin)
+            .set("Content-Type", "application/json")
+            .set("X-User-Id", "00000000-0000-4000-8000-000000000000")
+            .send({ cachedTaskIds: [] });
+        // Passes CORS (404 because dummy user UUID does not exist, proving user validation stays intact)
+        expect(extensionPost.status).toBe(404);
+        expect(extensionPost.headers["access-control-allow-origin"]).toBe(extensionOrigin);
 
         const denied = await request(app)
             .get("/api/health")
             .set("Origin", "https://evil.example.com");
         expect(denied.status).toBe(403);
         expect(denied.body.error.code).toBe("CORS_NOT_ALLOWED");
+
+        const deniedExtension = await request(app)
+            .options("/api/tasks/sync")
+            .set("Origin", "chrome-extension://unknownextensionid000000000000")
+            .set("Access-Control-Request-Method", "POST");
+        expect(deniedExtension.status).toBe(403);
+        expect(deniedExtension.body.error.code).toBe("CORS_NOT_ALLOWED");
     });
 
     it("handles unknown routes, malformed JSON, validation errors, and centralized errors", async () => {

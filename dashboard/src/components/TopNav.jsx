@@ -106,9 +106,9 @@ export function TopNav({ user, activeView, onNavigate, onLogout }) {
                             aria-label="Open profile menu"
                             aria-haspopup="menu"
                             aria-expanded={menuOpen}
-                            className={`h-9 w-9 rounded-full flex items-center justify-center text-xs font-semibold tracking-wide transition-colors duration-150 motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-forest-600 ${
+                            className={`relative h-9 w-9 rounded-full flex items-center justify-center text-xs font-semibold tracking-wide transition-colors duration-150 motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-forest-600 ${
                                 activeView === "profile" || menuOpen
-                                    ? "bg-forest-700 text-white"
+                                    ? "bg-forest-700 text-white ring-2 ring-forest-600/20"
                                     : "bg-forest-800 text-white hover:bg-forest-700"
                             }`}
                         >
@@ -119,7 +119,7 @@ export function TopNav({ user, activeView, onNavigate, onLogout }) {
                             <div
                                 role="menu"
                                 aria-label="Profile options"
-                                className="absolute right-0 mt-2 w-56 rounded-xl border border-slate-200 bg-white shadow-sm py-1.5 z-30"
+                                className="absolute right-0 top-full mt-4 w-56 rounded-xl border border-slate-200 bg-white shadow-sm py-1.5 z-30"
                             >
                                 <div className="px-3.5 py-2.5 border-b border-slate-100">
                                     <p className="text-sm font-medium text-slate-900 truncate">

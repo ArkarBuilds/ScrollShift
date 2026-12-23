@@ -24,7 +24,8 @@ const TASK_CACHE_STATUS = Object.freeze({
     AVAILABLE: "available",   // cached, not yet shown
     CONSUMED: "consumed",     // shown in a new intervention, not answered yet
     COMPLETED: "completed",   // answered correctly
-    DISMISSED: "dismissed"    // closed without completing (never counted as completed)
+    DISMISSED: "dismissed",   // closed without completing (never counted as completed)
+    BYPASSED: "bypassed"      // user continued browsing without completing (never counted as completed)
 });
 
 const TASK_SOURCE = Object.freeze({
@@ -239,17 +240,39 @@ function applyTaskStatus(record, status, now) {
 
 /**
  * Pick the next task to show from cached records. Only "available" tasks qualify.
- * Optional criteria narrow the choice (WP2/WP3 will pass the user's goal and shaping-week tier).
- * Oldest cached first; task_id breaks ties so the choice is deterministic.
+ *
+ * Isolation rules:
+ * - When `userId` is specified, only backend tasks belonging to that exact user qualify.
+ * - When `allowSeedFallback` is false (connected backend mode), bundled demo seed tasks
+ *   are strictly excluded so they can never masquerade as real generated exercises.
+ * - Oldest cached first; task_id breaks ties so the choice is deterministic.
  */
-function selectAvailableTask(records, { targetDomain, skillTier, taskType } = {}) {
-    const candidates = (Array.isArray(records) ? records : []).filter((record) =>
-        record &&
-        record.cache_status === TASK_CACHE_STATUS.AVAILABLE &&
-        (!targetDomain || record.target_domain === targetDomain) &&
-        (!skillTier || record.skill_tier === skillTier) &&
-        (!taskType || record.task_type === taskType)
-    );
+function selectAvailableTask(
+    records,
+    { userId = null, targetDomain, skillTier, taskType, allowSeedFallback = true } = {}
+) {
+    const candidates = (Array.isArray(records) ? records : []).filter((record) => {
+        if (!record || record.cache_status !== TASK_CACHE_STATUS.AVAILABLE) {
+            return false;
+        }
+        if (record.source === TASK_SOURCE.SEED) {
+            if (!allowSeedFallback) {
+                return false;
+            }
+        } else if (userId && record.user_id && record.user_id !== userId) {
+            return false;
+        }
+        if (targetDomain && record.target_domain !== targetDomain) {
+            return false;
+        }
+        if (skillTier && record.skill_tier !== skillTier) {
+            return false;
+        }
+        if (taskType && record.task_type !== taskType) {
+            return false;
+        }
+        return true;
+    });
 
     // Prefer backend/Gemini-generated tasks over bundled fallback seed tasks.
     const sourceRank = (record) => (record.source === TASK_SOURCE.BACKEND ? 0 : 1);
@@ -586,6 +609,110 @@ function markTaskStatus(taskId, status, now = Date.now()) {
     });
 }
 
+/**
+ * Authoritatively reconciles IndexedDB backend tasks against PostgreSQL:
+ * - Removes backend tasks belonging to any other user (strict user isolation).
+ * - Reconciles `resolvedTasks` (`completed` / `dismissed`) into IndexedDB.
+ * - Removes stale `available` / `consumed` backend tasks that are no longer present in
+ *   PostgreSQL's `availableTaskIds` (e.g., invalidated after a domain change or deleted),
+ *   unless preserved by a locally pending offline action (`protectedTaskIds`).
+ * - Preserves completed/dismissed history and never touches bundled offline seed records.
+ */
+function reconcileBackendVault({
+    userId,
+    availableTaskIds = null,
+    resolvedTasks = [],
+    protectedTaskIds = [],
+    now = Date.now()
+} = {}) {
+    const authoritativeAvailableSet = Array.isArray(availableTaskIds)
+        ? new Set(availableTaskIds.map(String))
+        : null;
+    const protectedSet = new Set((Array.isArray(protectedTaskIds) ? protectedTaskIds : []).map(String));
+    const resolvedMap = new Map();
+
+    for (const item of Array.isArray(resolvedTasks) ? resolvedTasks : []) {
+        if (
+            item?.task_id &&
+            (item.status === TASK_CACHE_STATUS.COMPLETED ||
+                item.status === TASK_CACHE_STATUS.DISMISSED)
+        ) {
+            resolvedMap.set(String(item.task_id), item.status);
+        }
+    }
+
+    const summary = { reconciled: 0, prunedStale: 0, prunedOtherUsers: 0 };
+
+    return runTaskTransaction("readwrite", (store, setResult) => {
+        setResult(summary);
+
+        const request = store.getAll();
+        request.onsuccess = () => {
+            const allRecords = Array.isArray(request.result) ? request.result : [];
+
+            for (const record of allRecords) {
+                if (!record || record.source !== TASK_SOURCE.BACKEND) {
+                    continue;
+                }
+
+                const taskId = String(record.task_id);
+
+                // 1. Strict user isolation: drop cached backend tasks from any other account.
+                if (userId && record.user_id && record.user_id !== userId) {
+                    store.delete(taskId);
+                    summary.prunedOtherUsers += 1;
+                    continue;
+                }
+
+                // 2. Apply authoritative completed/dismissed statuses from PostgreSQL.
+                if (resolvedMap.has(taskId)) {
+                    const targetStatus = resolvedMap.get(taskId);
+                    if (record.cache_status !== targetStatus) {
+                        store.put(applyTaskStatus(record, targetStatus, now));
+                        summary.reconciled += 1;
+                    }
+                    continue;
+                }
+
+                // 3. Remove stale uncompleted backend tasks no longer available in PostgreSQL.
+                if (
+                    authoritativeAvailableSet &&
+                    !protectedSet.has(taskId) &&
+                    (record.cache_status === TASK_CACHE_STATUS.AVAILABLE ||
+                        record.cache_status === TASK_CACHE_STATUS.CONSUMED) &&
+                    !authoritativeAvailableSet.has(taskId)
+                ) {
+                    store.delete(taskId);
+                    summary.prunedStale += 1;
+                }
+            }
+        };
+    });
+}
+
+/**
+ * Clears all cached backend tasks from IndexedDB (e.g., on user logout or account switch)
+ * while leaving offline seed records intact.
+ */
+function clearBackendTasks() {
+    const summary = { deleted: 0 };
+
+    return runTaskTransaction("readwrite", (store, setResult) => {
+        setResult(summary);
+
+        const request = store.getAll();
+        request.onsuccess = () => {
+            const allRecords = Array.isArray(request.result) ? request.result : [];
+            for (const record of allRecords) {
+                if (record && record.source === TASK_SOURCE.BACKEND) {
+                    store.delete(record.task_id);
+                    summary.deleted += 1;
+                }
+            }
+        };
+    });
+}
+
 // Close the connection (used by tests to simulate a service-worker restart).
 async function closeTaskVault() {
     const pending = taskVaultConnection;
@@ -628,6 +755,8 @@ if (typeof module !== "undefined" && module.exports) {
         getTask,
         getAllTasks,
         markTaskStatus,
+        reconcileBackendVault,
+        clearBackendTasks,
         closeTaskVault
     };
 }
