@@ -75,6 +75,7 @@ const envSchema = z.object({
     GEMINI_MODEL: z.string().trim().min(1).default("gemini-3.5-flash-lite"),
     GEMINI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(15000),
     GEMINI_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
+    EVALUATION_CONFIDENCE_THRESHOLD: z.coerce.number().min(0.5).max(1).default(0.75),
 
     // WP2 Section F: React dashboard URL
     DASHBOARD_URL: z

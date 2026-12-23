@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { StatusMessage } from "../StatusMessage.jsx";
 
 const TASK_TYPE_LABELS = {
     concept_recall: "Concept & Syntax Recall",
@@ -27,27 +28,24 @@ const STATUS_BADGE_MAP = {
     dismissed: { label: "Dismissed", className: "bg-slate-100 text-slate-500 border-slate-200" }
 };
 
-function normalizeAnswer(value) {
-    return String(value || "")
-        .trim()
-        .replace(/\s+/g, " ")
-        .toLowerCase();
-}
+const MULTILINE_TASK_TYPES = new Set(["bug_fix", "output_prediction"]);
 
-export function ExerciseCard({ task, onComplete }) {
+export function ExerciseCard({ task, onSubmitAnswer }) {
     const [practising, setPractising] = useState(false);
     const [selectedOption, setSelectedOption] = useState("");
     const [typedAnswer, setTypedAnswer] = useState("");
-    const [feedback, setFeedback] = useState(null); // { type: "correct" | "incorrect", text: string }
+    // { type: "correct" | "incorrect" | "uncertain", text: string, explanation?: string, reflectionPrompt?: string }
+    const [feedback, setFeedback] = useState(null);
     const [submitting, setSubmitting] = useState(false);
 
     const isCompleted = task.status === "completed";
     const isDismissed = task.status === "dismissed";
-    const canPractise = !isCompleted && !isDismissed && Boolean(task.expected_answer);
+    const canPractise = !isCompleted && !isDismissed;
     const hasOptions =
         task.task_type === "multiple_choice" &&
         Array.isArray(task.options) &&
         task.options.length > 0;
+    const useTextarea = !hasOptions && MULTILINE_TASK_TYPES.has(task.task_type);
 
     const typeLabel = TASK_TYPE_LABELS[task.task_type] || "Coding Exercise";
     const snippetHeading = SNIPPET_HEADINGS[task.task_type] || "Code snippet";
@@ -55,6 +53,8 @@ export function ExerciseCard({ task, onComplete }) {
 
     const handleSubmitAnswer = async (event) => {
         event.preventDefault();
+        if (submitting) return;
+
         const candidate = hasOptions ? selectedOption : typedAnswer;
         if (!candidate.trim()) {
             setFeedback({
@@ -66,30 +66,61 @@ export function ExerciseCard({ task, onComplete }) {
             return;
         }
 
-        const isCorrect = normalizeAnswer(candidate) === normalizeAnswer(task.expected_answer);
-        if (!isCorrect) {
-            setFeedback({
-                type: "incorrect",
-                text: "Not quite right yet — take another look and try again."
-            });
+        if (typeof onSubmitAnswer !== "function") {
             return;
         }
 
-        setFeedback({
-            type: "correct",
-            text: task.explanation || "Correct! Well done."
-        });
+        setSubmitting(true);
+        setFeedback(null);
 
-        if (typeof onComplete === "function") {
-            setSubmitting(true);
-            try {
-                await onComplete(task);
+        try {
+            const result = await onSubmitAnswer(task, candidate);
+
+            if (result?.isCorrect) {
+                setFeedback({
+                    type: "correct",
+                    text: result.feedback || "Correct! Well done.",
+                    explanation: result.explanation || task.explanation || null,
+                    reflectionPrompt: result.reflectionPrompt || task.reflection_prompt || null
+                });
                 setPractising(false);
-            } finally {
-                setSubmitting(false);
+            } else if (result?.outcome === "uncertain") {
+                setFeedback({
+                    type: "uncertain",
+                    text:
+                        result.feedback ||
+                        "We couldn't verify your answer clearly. Try clarifying or rephrasing it and submit again."
+                });
+            } else {
+                setFeedback({
+                    type: "incorrect",
+                    text:
+                        result?.feedback ||
+                        "Not quite. Take another look and try again."
+                });
             }
+        } catch (err) {
+            if (err?.code === "TASK_ALREADY_COMPLETED" || err?.code === "TASK_NOT_AVAILABLE") {
+                setFeedback({
+                    type: "uncertain",
+                    text: err.message || "This exercise is no longer available for submission."
+                });
+                setPractising(false);
+            } else {
+                setFeedback({
+                    type: "uncertain",
+                    text:
+                        err?.message ||
+                        "We couldn't verify your answer right now. Please try again in a moment."
+                });
+            }
+        } finally {
+            setSubmitting(false);
         }
     };
+
+    const completedExplanation = feedback?.explanation || task.explanation;
+    const completedReflection = feedback?.reflectionPrompt || task.reflection_prompt;
 
     return (
         <article className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
@@ -132,7 +163,7 @@ export function ExerciseCard({ task, onComplete }) {
             )}
 
             {/* Idle action for available exercises */}
-            {canPractise && !practising && (
+            {canPractise && !practising && feedback?.type !== "correct" && (
                 <div className="pt-1">
                     <button
                         type="button"
@@ -147,7 +178,7 @@ export function ExerciseCard({ task, onComplete }) {
                 </div>
             )}
 
-            {/* PRACTISE NOW MODE — Interactive attempt & central status submission */}
+            {/* PRACTISE NOW MODE — Interactive attempt evaluated centrally by backend */}
             {practising && canPractise && (
                 <form onSubmit={handleSubmitAnswer} className="space-y-3">
                     {hasOptions ? (
@@ -203,17 +234,37 @@ export function ExerciseCard({ task, onComplete }) {
                             >
                                 Your answer
                             </label>
-                            <input
-                                id={`answer-${task.task_id}`}
-                                type="text"
-                                value={typedAnswer}
-                                onChange={(e) => {
-                                    setTypedAnswer(e.target.value);
-                                    setFeedback(null);
-                                }}
-                                placeholder="Type your answer..."
-                                className="w-full rounded-lg border bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 focus:outline-none focus:ring-2 border-slate-300 focus:border-forest-500 focus:ring-forest-500/10"
-                            />
+                            {useTextarea ? (
+                                <textarea
+                                    id={`answer-${task.task_id}`}
+                                    rows={2}
+                                    value={typedAnswer}
+                                    onChange={(e) => {
+                                        setTypedAnswer(e.target.value);
+                                        setFeedback(null);
+                                    }}
+                                    disabled={submitting}
+                                    placeholder={
+                                        task.task_type === "bug_fix"
+                                            ? "Write the corrected code or fix..."
+                                            : "Enter the expected output..."
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 placeholder:text-slate-400 placeholder:font-sans transition-colors duration-150 focus:border-forest-600 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600 resize-y disabled:bg-slate-50 disabled:text-slate-500"
+                                />
+                            ) : (
+                                <input
+                                    id={`answer-${task.task_id}`}
+                                    type="text"
+                                    value={typedAnswer}
+                                    onChange={(e) => {
+                                        setTypedAnswer(e.target.value);
+                                        setFeedback(null);
+                                    }}
+                                    disabled={submitting}
+                                    placeholder="Type your answer..."
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 focus:border-forest-600 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600 disabled:bg-slate-50 disabled:text-slate-500"
+                                />
+                            )}
                         </div>
                     )}
 
@@ -234,34 +285,54 @@ export function ExerciseCard({ task, onComplete }) {
                             disabled={submitting || (hasOptions && !selectedOption)}
                             className="rounded-lg bg-forest-800 px-4 py-2 text-xs font-medium text-white transition-colors duration-150 motion-reduce:transition-none hover:bg-forest-900 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600"
                         >
-                            {submitting ? "Submitting..." : "Submit answer"}
+                            {submitting ? "Checking..." : "Submit answer"}
                         </button>
                     </div>
                 </form>
             )}
 
             {/* Inline feedback after attempt */}
-            {feedback && (
-                <div
-                    role={feedback.type === "incorrect" ? "alert" : "status"}
-                    className={`rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed ${
-                        feedback.type === "correct"
-                            ? "border-forest-100 bg-forest-50 text-forest-800"
-                            : "border-red-200 bg-red-50 text-red-700"
-                    }`}
-                >
-                    <p>{feedback.text}</p>
-                    {feedback.type === "correct" && task.reflection_prompt && (
-                        <p className="mt-1.5 text-forest-900/90">
-                            <span className="font-medium">Reflection:</span>{" "}
-                            {task.reflection_prompt}
-                        </p>
+            {feedback && feedback.type === "correct" && (
+                <div className="space-y-2.5 pt-1">
+                    <StatusMessage variant="success">{feedback.text}</StatusMessage>
+                    {(completedExplanation || completedReflection) && (
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-xs leading-relaxed text-slate-700 space-y-1.5">
+                            {completedExplanation && completedExplanation !== feedback.text && (
+                                <p>{completedExplanation}</p>
+                            )}
+                            {completedReflection && (
+                                <p className="text-slate-800">
+                                    <span className="font-medium text-slate-900">Reflection:</span>{" "}
+                                    {completedReflection}
+                                </p>
+                            )}
+                        </div>
                     )}
                 </div>
             )}
 
+            {feedback && feedback.type === "incorrect" && (
+                <div
+                    role="status"
+                    aria-live="polite"
+                    className="rounded-lg border border-amber-200/80 bg-amber-50/60 px-3.5 py-2.5 text-xs leading-relaxed text-amber-900"
+                >
+                    {feedback.text}
+                </div>
+            )}
+
+            {feedback && feedback.type === "uncertain" && (
+                <div
+                    role="status"
+                    aria-live="polite"
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-700"
+                >
+                    {feedback.text}
+                </div>
+            )}
+
             {/* Completed exercise takeaway & reflection */}
-            {isCompleted && (task.explanation || task.reflection_prompt) && (
+            {isCompleted && feedback?.type !== "correct" && (task.explanation || task.reflection_prompt) && (
                 <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-xs leading-relaxed text-slate-700 space-y-1.5">
                     {task.explanation && (
                         <p>

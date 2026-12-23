@@ -275,6 +275,17 @@ async function syncTaskOutcomeToBackend({ taskId, outcome, feedType, responseLat
     }
 }
 
+function sanitizeTaskForContentScript(task) {
+    if (!task || typeof task !== "object") {
+        return task;
+    }
+    const sanitized = { ...task };
+    delete sanitized.expected_answer;
+    delete sanitized.accepted_answers;
+    delete sanitized.evaluation_criteria;
+    return sanitized;
+}
+
 async function handleFeedEntered(message, tabId) {
     const now = Date.now();
     const newSessionId = crypto.randomUUID();
@@ -323,7 +334,10 @@ async function handleFeedEntered(message, tabId) {
         }
     }
 
-    return result.decision;
+    return {
+        ...result.decision,
+        task: sanitizeTaskForContentScript(result.decision.task)
+    };
 }
 
 async function handleFeedHeartbeat(message, tabId) {
@@ -349,6 +363,216 @@ async function handleFeedExited(tabId) {
     }
 
     return { ok: true };
+}
+
+async function finalizeCompletedTaskLocally({ state, sessionId, taskId, senderTabId, now }) {
+    const result = resolveIntervention(state, {
+        sessionId,
+        taskId,
+        outcome: INTERVENTION_STATUS.COMPLETED,
+        now
+    });
+
+    if (result.accepted) {
+        await saveSessionState(result.state);
+        await appendEvents(result.events);
+        await syncResolvedTaskStatus(taskId, INTERVENTION_STATUS.COMPLETED, now);
+
+        for (const tabId of Object.keys(result.state.activeTabs)) {
+            if (tabId === String(senderTabId)) {
+                continue;
+            }
+            chrome.tabs.sendMessage(Number(tabId), {
+                type: "INTERVENTION_RESOLVED",
+                sessionId
+            }).catch(() => {});
+        }
+    }
+
+    return result;
+}
+
+async function handleSubmitTaskAnswer(message, senderTabId) {
+    const submittedAnswer = typeof message.submittedAnswer === "string"
+        ? message.submittedAnswer.trim()
+        : "";
+    const taskId = message.taskId;
+    const sessionId = message.sessionId;
+
+    if (!submittedAnswer) {
+        return {
+            ok: true,
+            outcome: "incorrect",
+            isCorrect: false,
+            feedback: "Please select or enter an answer first."
+        };
+    }
+
+    const now = Date.now();
+    const state = await loadSessionState();
+    const isBackendUuid = typeof taskId === "string" && UUID_PATTERN.test(taskId);
+
+    // Compute latency from when the intervention was presented in this session.
+    const presentedAt = state?.session?.intervention?.presentedAt;
+    const responseLatencyMs = Number.isFinite(presentedAt) ? Math.max(0, now - presentedAt) : null;
+
+    if (isBackendUuid) {
+        const syncConfig = await loadSyncConfig();
+        if (!syncConfig || typeof fetch !== "function") {
+            return {
+                ok: true,
+                outcome: "uncertain",
+                isCorrect: false,
+                feedback:
+                    "Connect ScrollShift in your dashboard to verify this exercise, or dismiss to continue."
+            };
+        }
+
+        try {
+            const response = await fetch(
+                `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/evaluate`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "x-user-id": syncConfig.userId
+                    },
+                    body: JSON.stringify({
+                        submittedAnswer,
+                        source: "extension",
+                        targetUrl: message.feedType || state?.session?.feedType || "TARGET_FEED",
+                        responseLatencyMs
+                    })
+                }
+            );
+
+            let data = {};
+            try {
+                data = await response.json();
+            } catch {
+                data = {};
+            }
+
+            if (response.status === 409) {
+                const code = data?.error?.code;
+                const resolvedStatus =
+                    code === "TASK_ALREADY_COMPLETED"
+                        ? INTERVENTION_STATUS.COMPLETED
+                        : INTERVENTION_STATUS.DISMISSED;
+                await syncResolvedTaskStatus(taskId, resolvedStatus, now);
+                const resolution = resolveIntervention(state, {
+                    sessionId,
+                    taskId,
+                    outcome: resolvedStatus,
+                    now
+                });
+                if (resolution.accepted) {
+                    await saveSessionState(resolution.state);
+                }
+                return {
+                    ok: false,
+                    outcome: "already_resolved",
+                    isCorrect: false,
+                    feedback: data?.error?.message || "This exercise has already been resolved."
+                };
+            }
+
+            if (!response.ok) {
+                return {
+                    ok: true,
+                    outcome: "uncertain",
+                    isCorrect: false,
+                    feedback: "We couldn't verify your answer right now. Please try again in a moment."
+                };
+            }
+
+            if (data.isCorrect === true) {
+                await finalizeCompletedTaskLocally({
+                    state,
+                    sessionId,
+                    taskId,
+                    senderTabId,
+                    now
+                });
+                return {
+                    ok: true,
+                    outcome: "correct",
+                    isCorrect: true,
+                    feedback: data.feedback || "Correct! Micro-task completed.",
+                    explanation: data.explanation ?? null,
+                    reflectionPrompt: data.reflectionPrompt ?? null
+                };
+            }
+
+            return {
+                ok: true,
+                outcome: data.outcome || "incorrect",
+                isCorrect: false,
+                feedback: data.feedback || "Not quite — try again or dismiss to continue.",
+                explanation: null,
+                reflectionPrompt: null
+            };
+        } catch (error) {
+            console.warn("[Background][Evaluate] Could not reach backend to evaluate answer:", error);
+            return {
+                ok: true,
+                outcome: "uncertain",
+                isCorrect: false,
+                feedback:
+                    "Could not reach ScrollShift to verify your answer right now. Please try again or dismiss to continue."
+            };
+        }
+    }
+
+    // Offline bundled seed task (multiple-choice fallback only): deterministic exact option check.
+    let localTask = null;
+    try {
+        await initTaskVault();
+        localTask = await getTask(taskId);
+    } catch {
+        localTask = null;
+    }
+    if (!localTask) {
+        localTask = LOCAL_SEED_TASKS.find((t) => t.task_id === taskId) || null;
+    }
+    if (!localTask || typeof localTask.expected_answer !== "string") {
+        return {
+            ok: true,
+            outcome: "uncertain",
+            isCorrect: false,
+            feedback: "This exercise could not be verified locally. You may dismiss to continue."
+        };
+    }
+
+    const expected = localTask.expected_answer.trim();
+    const isCorrect = submittedAnswer === expected || submittedAnswer.toLowerCase() === expected.toLowerCase();
+
+    if (isCorrect) {
+        await finalizeCompletedTaskLocally({
+            state,
+            sessionId,
+            taskId,
+            senderTabId,
+            now
+        });
+        return {
+            ok: true,
+            outcome: "correct",
+            isCorrect: true,
+            feedback: "Correct! Micro-task completed.",
+            explanation: localTask.explanation ?? null,
+            reflectionPrompt: localTask.reflection_prompt ?? null
+        };
+    }
+
+    return {
+        ok: true,
+        outcome: "incorrect",
+        isCorrect: false,
+        feedback: "Not quite. Review the options carefully and try again.",
+        explanation: null,
+        reflectionPrompt: null
+    };
 }
 
 async function handleTaskOutcome(message, senderTabId) {
@@ -512,6 +736,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
         case "FEED_EXITED":
             work = () => handleFeedExited(tabId);
+            break;
+        case "SUBMIT_TASK_ANSWER":
+            work = () => handleSubmitTaskAnswer(message, tabId);
             break;
         case "TASK_COMPLETED":
         case "TASK_DISMISSED":

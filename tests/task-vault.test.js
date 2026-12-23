@@ -917,3 +917,147 @@ test("background integration: tasks completed on the dashboard are reconciled in
     const d = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
     assert.notEqual(d.task.task_id, dashboardCompletedId);
 });
+
+test("background integration: SUBMIT_TASK_ANSWER evaluates via centralised backend, strips expected_answer, and only completes when backend confirms isCorrect", async () => {
+    const backendTaskId = "44444444-4444-4444-8444-444444444444";
+    const evalCalls = [];
+
+    const fakeFetch = async (url, options = {}) => {
+        const body = options.body ? JSON.parse(options.body) : null;
+
+        if (url === "http://localhost:4000/api/tasks/sync") {
+            return {
+                ok: true,
+                status: 200,
+                async json() {
+                    return {
+                        tasks: [
+                            {
+                                task_id: backendTaskId,
+                                user_id: "22222222-2222-4222-8222-222222222222",
+                                target_domain: "Go Programming",
+                                skill_tier: "Week_1_Recall_beginner",
+                                task_type: "concept_recall",
+                                prompt: "What is the zero value of an uninitialised bool in Go?",
+                                estimated_duration_sec: 15
+                            }
+                        ],
+                        resolvedTasks: []
+                    };
+                }
+            };
+        }
+
+        if (url === `http://localhost:4000/api/tasks/${backendTaskId}/evaluate`) {
+            evalCalls.push(body);
+            if (body.submittedAnswer === "true") {
+                return {
+                    ok: true,
+                    status: 200,
+                    async json() {
+                        return {
+                            taskId: backendTaskId,
+                            outcome: "incorrect",
+                            isCorrect: false,
+                            feedback: "Not quite. Think about what happens when a bool is declared without a value.",
+                            explanation: null,
+                            reflectionPrompt: null
+                        };
+                    }
+                };
+            }
+            if (body.submittedAnswer === "maybe") {
+                return {
+                    ok: true,
+                    status: 200,
+                    async json() {
+                        return {
+                            taskId: backendTaskId,
+                            outcome: "uncertain",
+                            isCorrect: false,
+                            feedback: "Please clarify your answer and try again.",
+                            explanation: null,
+                            reflectionPrompt: null
+                        };
+                    }
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                async json() {
+                    return {
+                        taskId: backendTaskId,
+                        outcome: "correct",
+                        isCorrect: true,
+                        feedback: "Correct!",
+                        explanation: "In Go, uninitialised bool values default to false.",
+                        reflectionPrompt: "Check your Go structs for zero-value defaults."
+                    };
+                }
+            };
+        }
+
+        return { ok: true, status: 200, async json() { return { status: "ok" }; } };
+    };
+
+    const sw = createServiceWorkerHarness({
+        storageData: {
+            syncConfig: {
+                backendUrl: "http://localhost:4000",
+                userId: "22222222-2222-4222-8222-222222222222"
+            }
+        }
+    });
+    sw.context.fetch = fakeFetch;
+    await sw.fireInstalled();
+    await sw.prefetch();
+
+    // 1. Feed entry returns backend task WITHOUT exposing expected_answer to content script.
+    const d = await sw.sendMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
+    assert.equal(d.task.task_id, backendTaskId);
+    assert.equal("expected_answer" in d.task, false);
+    assert.equal((await sw.getVaultTask(backendTaskId)).cache_status, "consumed");
+
+    // 2. Incorrect answer -> backend rejects, IndexedDB stays consumed, session remains pending.
+    const wrongRes = await sw.sendMessage({
+        type: "SUBMIT_TASK_ANSWER",
+        sessionId: d.sessionId,
+        taskId: backendTaskId,
+        submittedAnswer: "true",
+        feedType: "YOUTUBE_SHORTS"
+    }, 1);
+    assert.equal(wrongRes.isCorrect, false);
+    assert.equal(wrongRes.outcome, "incorrect");
+    assert.equal((await sw.getVaultTask(backendTaskId)).cache_status, "consumed");
+    assert.equal(sw.storageData.feedSessionState.session.intervention.status, "pending");
+
+    // 3. Uncertain answer -> still does NOT mark completed.
+    const uncertainRes = await sw.sendMessage({
+        type: "SUBMIT_TASK_ANSWER",
+        sessionId: d.sessionId,
+        taskId: backendTaskId,
+        submittedAnswer: "maybe",
+        feedType: "YOUTUBE_SHORTS"
+    }, 1);
+    assert.equal(uncertainRes.isCorrect, false);
+    assert.equal(uncertainRes.outcome, "uncertain");
+    assert.equal((await sw.getVaultTask(backendTaskId)).cache_status, "consumed");
+
+    // 4. Correct answer -> backend confirms -> IndexedDB becomes completed & session resolves.
+    const rightRes = await sw.sendMessage({
+        type: "SUBMIT_TASK_ANSWER",
+        sessionId: d.sessionId,
+        taskId: backendTaskId,
+        submittedAnswer: "it defaults to false",
+        feedType: "YOUTUBE_SHORTS"
+    }, 1);
+    assert.equal(rightRes.isCorrect, true);
+    assert.equal(rightRes.outcome, "correct");
+    assert.equal(rightRes.explanation, "In Go, uninitialised bool values default to false.");
+    assert.equal(rightRes.reflectionPrompt, "Check your Go structs for zero-value defaults.");
+    assert.equal((await sw.getVaultTask(backendTaskId)).cache_status, "completed");
+    assert.equal(sw.storageData.feedSessionState.session.intervention.status, "completed");
+    assert.equal(evalCalls.length, 3);
+    assert.equal(evalCalls[2].source, "extension");
+});

@@ -267,8 +267,27 @@ function showInterventionOverlay(feedType, microTask = null) {
         }
 
         .feedback.error {
-            background: #fde8e8;
-            color: #8b1e1e;
+            background: #fef3c7;
+            color: #78350f;
+            border: 1px solid #fde68a;
+        }
+
+        .feedback.neutral {
+            background: #f1f5f9;
+            color: #334155;
+            border: 1px solid #e2e8f0;
+        }
+
+        .feedback-reflection {
+            margin-top: 6px;
+            font-weight: 400;
+            color: #1c3b2a;
+        }
+
+        .btn-primary:disabled,
+        .btn-secondary:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
         }
 
         .actions {
@@ -397,44 +416,113 @@ function showInterventionOverlay(feedType, microTask = null) {
         });
 
         let isCompleted = false;
+        let isSubmitting = false;
+
+        const showFeedback = (variant, mainText, extraExplanation = null, reflectionPrompt = null) => {
+            feedback.className = `feedback visible ${variant}`;
+            feedback.textContent = "";
+
+            const mainPara = document.createElement("div");
+            mainPara.textContent = mainText;
+            feedback.appendChild(mainPara);
+
+            if (extraExplanation && extraExplanation !== mainText) {
+                const expPara = document.createElement("div");
+                expPara.className = "feedback-reflection";
+                expPara.textContent = extraExplanation;
+                feedback.appendChild(expPara);
+            }
+
+            if (reflectionPrompt) {
+                const refPara = document.createElement("div");
+                refPara.className = "feedback-reflection";
+                refPara.textContent = `Reflection: ${reflectionPrompt}`;
+                feedback.appendChild(refPara);
+            }
+        };
 
         const handleSubmit = () => {
             if (isCompleted) {
                 removeInterventionOverlay();
                 return;
             }
+            if (isSubmitting) {
+                return;
+            }
 
             const userAnswer = answerInput ? answerInput.value.trim() : selectedAnswer.trim();
 
             if (!userAnswer) {
-                feedback.className = "feedback visible error";
-                feedback.textContent = "Please select or enter an answer first.";
+                showFeedback("error", "Please select or enter an answer first.");
                 return;
             }
 
-            const expected = typeof microTask.expected_answer === "string"
-                ? microTask.expected_answer.trim()
-                : "";
+            isSubmitting = true;
+            submitButton.disabled = true;
+            submitButton.textContent = "Checking...";
+            showFeedback("neutral", "Checking your answer...");
 
-            if (!expected || userAnswer.toLowerCase() === expected.toLowerCase()) {
-                isCompleted = true;
-                // [Session Mgmt] Record completion as soon as the answer is correct.
-                reportTaskOutcome("TASK_COMPLETED");
-                feedback.className = "feedback visible success";
-                const explanationText =
-                    typeof microTask.explanation === "string" && microTask.explanation.trim()
-                        ? ` ${microTask.explanation.trim()}`
-                        : "";
-                const reflectionText =
-                    typeof microTask.reflection_prompt === "string" && microTask.reflection_prompt.trim()
-                        ? `\nReflection: ${microTask.reflection_prompt.trim()}`
-                        : "";
-                feedback.textContent = `Correct! Micro-task completed.${explanationText}${reflectionText}`;
-                submitButton.textContent = "Continue Browsing";
-            } else {
-                feedback.className = "feedback visible error";
-                feedback.textContent = "Not quite — try again or dismiss to continue.";
-            }
+            const payload = {
+                type: "SUBMIT_TASK_ANSWER",
+                sessionId: activeIntervention ? activeIntervention.sessionId : null,
+                taskId: activeIntervention ? activeIntervention.taskId : microTask.task_id || null,
+                submittedAnswer: userAnswer,
+                feedType
+            };
+
+            sendSessionMessage(payload, (response) => {
+                isSubmitting = false;
+                submitButton.disabled = false;
+
+                if (!response || response.error) {
+                    submitButton.textContent = "Submit Answer";
+                    showFeedback(
+                        "neutral",
+                        "We couldn't verify your answer right now. Please try again or dismiss to continue."
+                    );
+                    return;
+                }
+
+                if (response.isCorrect === true) {
+                    isCompleted = true;
+                    activeIntervention = null;
+                    showFeedback(
+                        "success",
+                        response.feedback || "Correct! Micro-task completed.",
+                        response.explanation || null,
+                        response.reflectionPrompt || null
+                    );
+                    submitButton.textContent = "Continue Browsing";
+                    if (answerInput) {
+                        answerInput.disabled = true;
+                    }
+                    return;
+                }
+
+                if (response.outcome === "already_resolved") {
+                    isCompleted = true;
+                    activeIntervention = null;
+                    showFeedback(
+                        "neutral",
+                        response.feedback || "This exercise has already been resolved."
+                    );
+                    submitButton.textContent = "Continue Browsing";
+                    return;
+                }
+
+                submitButton.textContent = "Submit Answer";
+                if (response.outcome === "uncertain") {
+                    showFeedback(
+                        "neutral",
+                        response.feedback || "Please clarify your answer and try again."
+                    );
+                } else {
+                    showFeedback(
+                        "error",
+                        response.feedback || "Not quite — try again or dismiss to continue."
+                    );
+                }
+            });
         };
 
         submitButton.addEventListener("click", handleSubmit);

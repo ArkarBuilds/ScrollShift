@@ -5,9 +5,10 @@
 
 const TASK_COLUMNS = `
     task_id, user_id, target_domain, skill_tier, task_type, prompt_text,
-    code_snippet, options, expected_answer, est_duration_sec, target_workspace_uri,
-    learning_objective, difficulty, shaping_week, explanation, reflection_prompt,
-    source, status, synced_at, created_at, updated_at
+    code_snippet, options, expected_answer, accepted_answers, evaluation_criteria,
+    est_duration_sec, target_workspace_uri, learning_objective, difficulty,
+    shaping_week, explanation, reflection_prompt, source, status, synced_at,
+    created_at, updated_at
 `;
 
 export async function insertMicroTasks(db, userId, tasks) {
@@ -17,14 +18,14 @@ export async function insertMicroTasks(db, userId, tasks) {
         const res = await db.query(
             `INSERT INTO micro_tasks (
                 user_id, target_domain, skill_tier, task_type, prompt_text,
-                code_snippet, options, expected_answer, est_duration_sec, target_workspace_uri,
-                learning_objective, difficulty, shaping_week, explanation, reflection_prompt,
-                source, status
+                code_snippet, options, expected_answer, accepted_answers, evaluation_criteria,
+                est_duration_sec, target_workspace_uri, learning_objective, difficulty,
+                shaping_week, explanation, reflection_prompt, source, status
             ) VALUES (
                 $1, $2, $3, $4, $5,
-                $6, $7::jsonb, $8, $9, $10,
-                $11, $12, $13, $14, $15,
-                $16, 'available'
+                $6, $7::jsonb, $8, $9::jsonb, $10,
+                $11, $12, $13, $14,
+                $15, $16, $17, $18, 'available'
             )
             RETURNING ${TASK_COLUMNS}`,
             [
@@ -36,6 +37,10 @@ export async function insertMicroTasks(db, userId, tasks) {
                 task.code_snippet ?? null,
                 Array.isArray(task.options) ? JSON.stringify(task.options) : null,
                 task.expected_answer,
+                Array.isArray(task.accepted_answers) && task.accepted_answers.length > 0
+                    ? JSON.stringify(task.accepted_answers)
+                    : null,
+                task.evaluation_criteria ?? null,
                 task.est_duration_sec ?? task.estimated_duration_sec,
                 task.target_workspace_uri ?? "vscode://",
                 task.learning_objective ?? null,
@@ -50,6 +55,18 @@ export async function insertMicroTasks(db, userId, tasks) {
     }
 
     return inserted;
+}
+
+export async function getMicroTaskByIdForUser(db, { userId, taskId }) {
+    const result = await db.query(
+        `SELECT ${TASK_COLUMNS}
+         FROM micro_tasks
+         WHERE user_id = $1
+           AND task_id = $2`,
+        [userId, taskId]
+    );
+
+    return result.rows[0] || null;
 }
 
 export async function getAvailableTasksForUser(db, { userId, limit = 20, targetDomain, taskType } = {}) {
@@ -142,15 +159,23 @@ export async function getTaskCountsForUser(db, userId) {
     return counts;
 }
 
-export async function updateMicroTaskStatus(db, { userId, taskId, status }) {
+export async function updateMicroTaskStatus(db, { userId, taskId, status, allowedCurrentStatuses = null }) {
+    const params = [userId, taskId, status];
+    let statusClause = "";
+
+    if (Array.isArray(allowedCurrentStatuses) && allowedCurrentStatuses.length > 0) {
+        params.push(allowedCurrentStatuses);
+        statusClause = ` AND status = ANY($${params.length}::text[])`;
+    }
+
     const result = await db.query(
         `UPDATE micro_tasks
          SET status = $3,
              updated_at = NOW()
          WHERE user_id = $1
-           AND task_id = $2
+           AND task_id = $2${statusClause}
          RETURNING ${TASK_COLUMNS}`,
-        [userId, taskId, status]
+        params
     );
 
     return result.rows[0] || null;

@@ -45,9 +45,21 @@ const syncBodySchema = z
     })
     .default({});
 
-export function createTaskRoutes({ db, taskGenerationService }) {
+const evaluateAnswerBodySchema = z.object({
+    userId: z.string().uuid().optional(),
+    submittedAnswer: z.string().trim().min(1, "submittedAnswer is required").max(2000),
+    source: z.enum(["dashboard", "extension"]).optional(),
+    targetUrl: z.string().trim().min(1).max(200).optional(),
+    responseLatencyMs: z.number().int().min(0).nullable().optional()
+});
+
+export function createTaskRoutes({ db, taskGenerationService, answerEvaluationService = null }) {
     const router = Router();
-    const controller = createTaskController({ db, taskGenerationService });
+    const controller = createTaskController({
+        db,
+        taskGenerationService,
+        answerEvaluationService
+    });
     const requireUserForRead = createUserContextMiddleware({ db, allowQuery: true });
     const requireUserForWrite = createUserContextMiddleware({ db, allowBody: true });
 
@@ -87,6 +99,15 @@ export function createTaskRoutes({ db, taskGenerationService }) {
         requireUserForWrite,
         controller.syncTasks
     );
+
+    if (answerEvaluationService) {
+        router.post(
+            "/:taskId/evaluate",
+            validateRequest({ params: updateStatusParamsSchema, body: evaluateAnswerBodySchema }),
+            requireUserForWrite,
+            controller.evaluateTaskAnswer
+        );
+    }
 
     return router;
 }

@@ -150,36 +150,34 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
         return () => clearTimeout(timer);
     }, [prepNotice, preparing]);
 
-    const handleCompleteExercise = async (task) => {
-        if (typeof api.updateTaskStatus === "function") {
-            await api.updateTaskStatus(user.userId, task.task_id, "completed");
+    const handleSubmitExerciseAnswer = async (task, submittedAnswer) => {
+        const result = await api.evaluateTaskAnswer(user.userId, task.task_id, {
+            submittedAnswer,
+            source: "dashboard",
+            targetUrl: "DASHBOARD_PRACTICE"
+        });
+
+        if (result?.isCorrect) {
+            // Immediately notify the Chrome extension so the completed task is marked in
+            // IndexedDB right away and will never be presented again during feed interventions.
+            if (typeof window !== "undefined") {
+                window.postMessage(
+                    {
+                        source: "scrollshift-dashboard",
+                        type: "EXTENSION_TASK_STATUS_UPDATED",
+                        taskId: task.task_id,
+                        status: "completed"
+                    },
+                    window.location.origin
+                );
+            }
+            const refreshed = await fetchPracticeData();
+            setStatus(refreshed.statusRes);
+            setTasks(refreshed.collection);
+            setAnalytics(refreshed.analyticsRes);
         }
-        if (typeof api.recordTelemetryEvent === "function") {
-            await api
-                .recordTelemetryEvent(user.userId, {
-                    taskId: task.task_id,
-                    targetUrl: "DASHBOARD_PRACTICE",
-                    interactionStatus: "completed"
-                })
-                .catch(() => {});
-        }
-        // Immediately notify the Chrome extension so the completed task is marked in
-        // IndexedDB right away and will never be presented again during feed interventions.
-        if (typeof window !== "undefined") {
-            window.postMessage(
-                {
-                    source: "scrollshift-dashboard",
-                    type: "EXTENSION_TASK_STATUS_UPDATED",
-                    taskId: task.task_id,
-                    status: "completed"
-                },
-                window.location.origin
-            );
-        }
-        const refreshed = await fetchPracticeData();
-        setStatus(refreshed.statusRes);
-        setTasks(refreshed.collection);
-        setAnalytics(refreshed.analyticsRes);
+
+        return result;
     };
 
     const availableTasks = useMemo(
@@ -366,7 +364,7 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
                             <ExerciseCard
                                 key={task.task_id}
                                 task={task}
-                                onComplete={handleCompleteExercise}
+                                onSubmitAnswer={handleSubmitExerciseAnswer}
                             />
                         ))}
                     </div>

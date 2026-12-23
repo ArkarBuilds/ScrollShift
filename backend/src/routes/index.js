@@ -23,6 +23,7 @@ export function createApiRouter({
     tokenService,
     scheduleSyncService,
     taskGenerationService,
+    answerEvaluationService,
     analyticsService
 }) {
     const router = Router();
@@ -39,7 +40,10 @@ export function createApiRouter({
     }
 
     if (taskGenerationService) {
-        router.use("/tasks", createTaskRoutes({ db, taskGenerationService }));
+        router.use(
+            "/tasks",
+            createTaskRoutes({ db, taskGenerationService, answerEvaluationService })
+        );
     }
 
     if (analyticsService) {

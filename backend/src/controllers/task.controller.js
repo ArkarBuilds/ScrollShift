@@ -1,4 +1,4 @@
-export function createTaskController({ db, taskGenerationService }) {
+export function createTaskController({ db, taskGenerationService, answerEvaluationService = null }) {
     return {
         async generateTasks(req, res, next) {
             try {
@@ -74,6 +74,23 @@ export function createTaskController({ db, taskGenerationService }) {
                 const result = await taskGenerationService.syncTasksForExtension(db, {
                     userId: req.user.userId,
                     limit
+                });
+                return res.status(200).json(result);
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async evaluateTaskAnswer(req, res, next) {
+            try {
+                const { submittedAnswer, source, targetUrl, responseLatencyMs } = req.body;
+                const result = await answerEvaluationService.submitAndEvaluateTaskAnswer(db, {
+                    userId: req.user.userId,
+                    taskId: req.params.taskId,
+                    submittedAnswer,
+                    source,
+                    targetUrl: targetUrl ?? null,
+                    responseLatencyMs: responseLatencyMs ?? null
                 });
                 return res.status(200).json(result);
             } catch (error) {

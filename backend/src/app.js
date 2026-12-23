@@ -8,6 +8,7 @@ import { createCalendarService } from "./services/calendar.service.js";
 import { createScheduleSyncService } from "./services/schedule-sync.service.js";
 import { createGeminiService } from "./services/gemini.service.js";
 import { createTaskGenerationService } from "./services/task-generation.service.js";
+import { createAnswerEvaluationService } from "./services/answer-evaluation.service.js";
 import { createAnalyticsService } from "./services/analytics.service.js";
 import { AppError } from "./utils/app-error.js";
 
@@ -109,6 +110,15 @@ export function createApp({
             defaultTimezone: resolvedTimezone
         });
 
+    const answerEvaluationService =
+        services.answerEvaluationService ||
+        createAnswerEvaluationService({
+            geminiService,
+            taskGenerationService,
+            analyticsService,
+            confidenceThreshold: env.EVALUATION_CONFIDENCE_THRESHOLD
+        });
+
     const app = express();
 
     app.disable("x-powered-by");
@@ -123,6 +133,7 @@ export function createApp({
             tokenService,
             scheduleSyncService,
             taskGenerationService,
+            answerEvaluationService,
             analyticsService
         })
     );

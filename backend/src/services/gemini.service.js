@@ -16,6 +16,13 @@ const generatedTaskItemSchema = z.object({
     code_snippet: z.string().nullable().optional().default(null),
     options: z.array(z.string().trim().min(1)).min(2).max(6).nullable().optional().default(null),
     expected_answer: z.string().trim().min(1, "expected_answer is required"),
+    accepted_answers: z
+        .array(z.string().trim().min(1))
+        .max(8)
+        .nullable()
+        .optional()
+        .default([]),
+    evaluation_criteria: z.string().trim().min(5).max(600).nullable().optional().default(null),
     explanation: z.string().trim().min(5, "explanation is required"),
     reflection_prompt: z.string().trim().min(5).nullable().optional().default(null),
     target_workspace_uri: z.string().trim().min(1).optional().default("vscode://")
@@ -25,14 +32,38 @@ const geminiBatchResponseSchema = z.object({
     tasks: z.array(generatedTaskItemSchema).min(1)
 });
 
+const geminiEvaluationResponseSchema = z.object({
+    isCorrect: z.boolean(),
+    confidence: z.number().min(0).max(1),
+    feedback: z.string().trim().min(3).max(400)
+});
+
 function stripMarkdownFences(text) {
     const trimmed = String(text || "").trim();
     const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
     return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
+function deduplicateAcceptedAnswers(expectedAnswer, acceptedAnswers) {
+    if (!Array.isArray(acceptedAnswers) || acceptedAnswers.length === 0) {
+        return [];
+    }
+    const seen = new Set([String(expectedAnswer || "").trim()]);
+    const unique = [];
+    for (const candidate of acceptedAnswers) {
+        const trimmed = String(candidate || "").trim();
+        if (!trimmed || seen.has(trimmed)) {
+            continue;
+        }
+        seen.add(trimmed);
+        unique.push(trimmed);
+    }
+    return unique;
+}
+
 /**
- * Builds a structured generation prompt incorporating all 7 required context inputs (WP2 E2).
+ * Builds a structured generation prompt incorporating all 7 required context inputs (WP2 E2)
+ * plus flexible answer-evaluation metadata (`accepted_answers` and `evaluation_criteria`).
  */
 export function buildMicroTaskPrompt(context) {
     const weekProfile = getShapingWeekProfile(context.shapingWeek);
@@ -52,8 +83,8 @@ export function buildMicroTaskPrompt(context) {
 
     const optionsRequirement =
         context.taskType === "multiple_choice"
-            ? `Because task_type is "multiple_choice", provide an "options" array of 4 distinct answer strings and ensure "expected_answer" matches one of the options exactly.`
-            : `For non-multiple-choice tasks, set "options" to null and provide a concise, unambiguous "expected_answer".`;
+            ? `Because task_type is "multiple_choice", provide an "options" array of 4 distinct answer strings, ensure "expected_answer" matches one of the options exactly, and set "accepted_answers" to [] and "evaluation_criteria" to null.`
+            : `For non-multiple-choice tasks, set "options" to null, provide a concise unambiguous "expected_answer", include genuinely equivalent alternative answers in "accepted_answers" (never loosely related keywords), and provide concise 1-sentence "evaluation_criteria" explaining what makes an answer technically correct.`;
 
     return [
         `You are a technical micro-learning exercise generator for ScrollShift.`,
@@ -73,6 +104,7 @@ export function buildMicroTaskPrompt(context) {
         `- Difficulty should be "${weekProfile.difficulty}" (or calibrated appropriately for ${context.skillLevel} in Week ${weekProfile.week}).`,
         `- ${optionsRequirement}`,
         `- ${reflectionRequirement}`,
+        `- Every entry in "accepted_answers" must be genuinely equivalent to "expected_answer" (e.g., equivalent syntax, valid alternative wording, or equivalent expression), not merely a related topic or vague phrase.`,
         `- Return ONLY valid JSON with no markdown or extra commentary in this exact shape:`,
         `{`,
         `  "tasks": [`,
@@ -84,6 +116,8 @@ export function buildMicroTaskPrompt(context) {
         `      "code_snippet": "Optional concise code snippet or null",`,
         `      "options": ${context.taskType === "multiple_choice" ? '["Option A", "Option B", "Option C", "Option D"]' : "null"},`,
         `      "expected_answer": "Exact expected answer",`,
+        `      "accepted_answers": ${context.taskType === "multiple_choice" ? "[]" : '["Equivalent answer 1", "Equivalent answer 2"]'},`,
+        `      "evaluation_criteria": ${context.taskType === "multiple_choice" ? "null" : '"Concise criteria stating what must be present for technical correctness"'},`,
         `      "explanation": "Brief 1-2 sentence explanation or learning feedback",`,
         `      "reflection_prompt": ${weekProfile.includeReflectionPrompt ? '"Short reflection prompt"' : "null"},`,
         `      "target_workspace_uri": "vscode://"`,
@@ -175,12 +209,103 @@ export function validateGeminiTaskResponse(rawText, context) {
 
     return parsed.data.tasks.map((task) => ({
         ...task,
+        accepted_answers:
+            task.task_type === "multiple_choice"
+                ? []
+                : deduplicateAcceptedAnswers(task.expected_answer, task.accepted_answers),
+        evaluation_criteria:
+            task.task_type === "multiple_choice" ? null : task.evaluation_criteria ?? null,
         target_domain: context.targetDomain,
         skill_tier: `${weekProfile.skillTierPrefix}_${context.skillLevel}`,
         learning_objective: context.learningObjective,
         shaping_week: weekProfile.week,
         source: "gemini"
     }));
+}
+
+/**
+ * Builds a strict grading prompt for Gemini-assisted semantic evaluation of free-text
+ * or code answers when deterministic matching is insufficient.
+ */
+export function buildAnswerEvaluationPrompt({
+    taskType,
+    targetDomain,
+    prompt,
+    codeSnippet,
+    expectedAnswer,
+    acceptedAnswers = [],
+    explanation,
+    evaluationCriteria,
+    submittedAnswer
+}) {
+    const acceptedList =
+        Array.isArray(acceptedAnswers) && acceptedAnswers.length > 0
+            ? acceptedAnswers.map((a) => `- ${a}`).join("\n")
+            : "(none specified)";
+
+    const codeBlock = codeSnippet ? `Code snippet:\n${codeSnippet}\n` : "";
+
+    return [
+        `You are a strict, fair technical exercise evaluator for ScrollShift.`,
+        `Evaluate whether the student's submitted answer is technically correct for the exercise below.`,
+        ``,
+        `Exercise domain: ${targetDomain || "Programming"}`,
+        `Exercise type: ${taskType}`,
+        `Question: ${prompt}`,
+        codeBlock,
+        `Reference expected answer: ${expectedAnswer}`,
+        `Accepted equivalent answers:\n${acceptedList}`,
+        `Evaluation criteria: ${evaluationCriteria || "Must accurately satisfy the technical requirement of the question."}`,
+        `Reference explanation: ${explanation || "(none)"}`,
+        ``,
+        `Student's submitted answer:`,
+        submittedAnswer,
+        ``,
+        `Strict grading rules:`,
+        `1. Accept answers that are technically correct and equivalent, even if phrased differently or with harmless formatting variations.`,
+        `2. Reject answers that are conceptually wrong, reverse the logic, miss critical language-specific rules (such as case-sensitive keywords/types), or fail to fix the actual bug.`,
+        `3. Do NOT accept vague answers just because they contain related keywords or restate the question.`,
+        `4. If the answer is genuinely ambiguous or too incomplete to confirm understanding, set "isCorrect" to false and set a lower "confidence" (below 0.7).`,
+        `5. IMPORTANT: When "isCorrect" is false, do NOT reveal the exact expected answer in "feedback". Provide a short, constructive 1-sentence hint to guide the student to try again.`,
+        `6. When "isCorrect" is true, provide brief, encouraging 1-sentence confirmation feedback.`,
+        `7. Return ONLY valid JSON with no markdown or commentary in this exact shape:`,
+        `{`,
+        `  "isCorrect": true or false,`,
+        `  "confidence": 0.0 to 1.0,`,
+        `  "feedback": "Concise 1-sentence feedback for the student"`,
+        `}`
+    ]
+        .filter((line) => line !== "")
+        .join("\n");
+}
+
+/**
+ * Parses and strictly validates Gemini's structured answer-evaluation JSON response.
+ */
+export function validateGeminiEvaluationResponse(rawText) {
+    let parsedJson;
+    try {
+        parsedJson = JSON.parse(stripMarkdownFences(rawText));
+    } catch {
+        throw new AppError("Gemini returned malformed evaluation JSON", {
+            statusCode: 502,
+            code: "GEMINI_INVALID_EVALUATION_JSON"
+        });
+    }
+
+    const parsed = geminiEvaluationResponseSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+        throw new AppError("Gemini evaluation output failed schema validation", {
+            statusCode: 502,
+            code: "GEMINI_EVALUATION_SCHEMA_FAILED",
+            details: parsed.error.issues.map((i) => ({
+                path: i.path.join("."),
+                message: i.message
+            }))
+        });
+    }
+
+    return parsed.data;
 }
 
 function defaultSleep(ms) {
@@ -208,7 +333,7 @@ export function createGeminiService({
         return env?.GEMINI_MODEL || "gemini-3.5-flash-lite";
     }
 
-    async function callGeminiWithRetry(promptText) {
+    async function callGeminiWithRetry(promptText, { temperature = 0.4 } = {}) {
         if (!isConfigured()) {
             throw new AppError(
                 "Gemini API is not configured on the server. Set GEMINI_API_KEY in backend/.env.",
@@ -246,7 +371,7 @@ export function createGeminiService({
                         ],
                         generationConfig: {
                             responseMimeType: "application/json",
-                            temperature: 0.4
+                            temperature
                         }
                     }),
                     signal: controller.signal
@@ -359,13 +484,20 @@ export function createGeminiService({
         };
 
         const promptText = buildMicroTaskPrompt(normalizedContext);
-        const rawText = await callGeminiWithRetry(promptText);
+        const rawText = await callGeminiWithRetry(promptText, { temperature: 0.4 });
         return validateGeminiTaskResponse(rawText, normalizedContext);
+    }
+
+    async function evaluateAnswer(context) {
+        const promptText = buildAnswerEvaluationPrompt(context);
+        const rawText = await callGeminiWithRetry(promptText, { temperature: 0.1 });
+        return validateGeminiEvaluationResponse(rawText);
     }
 
     return {
         isConfigured,
         getModel,
-        generateMicroTasks
+        generateMicroTasks,
+        evaluateAnswer
     };
 }

@@ -102,6 +102,21 @@ export const api = {
             userId,
             body: { status }
         }),
+    evaluateTaskAnswer: (
+        userId,
+        taskId,
+        { submittedAnswer, source = "dashboard", targetUrl, responseLatencyMs } = {}
+    ) =>
+        apiRequest(`/api/tasks/${encodeURIComponent(taskId)}/evaluate`, {
+            method: "POST",
+            userId,
+            body: {
+                submittedAnswer,
+                source,
+                ...(targetUrl ? { targetUrl } : {}),
+                ...(responseLatencyMs !== undefined ? { responseLatencyMs } : {})
+            }
+        }),
 
     // Behavioural Analytics & Telemetry (WP2 F7)
     getAnalytics: (userId, { range, timezone } = {}) => {

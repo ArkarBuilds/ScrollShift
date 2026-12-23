@@ -144,6 +144,17 @@ function createMockApi(overrides = {}) {
             status: "updated",
             task: { task_id: taskId, status }
         })),
+        evaluateTaskAnswer: vi.fn(async (_userId, taskId, { submittedAnswer }) => ({
+            taskId,
+            outcome: "correct",
+            isCorrect: true,
+            confidence: 1,
+            evaluationMethod: "deterministic",
+            feedback: "Correct! Well done.",
+            explanation: `Verified answer: ${submittedAnswer}`,
+            reflectionPrompt: null,
+            task: { task_id: taskId, status: "completed" }
+        })),
         recordTelemetryEvent: vi.fn(async () => ({ status: "recorded" })),
         getAnalytics: vi.fn(async () => ({
             userId: baseUser.userId,
@@ -571,7 +582,7 @@ describe("ScrollShift React Dashboard", () => {
         expect(await screen.findByRole("heading", { name: /^Your schedule$/i })).toBeInTheDocument();
         expect(screen.getByText(/Scheduled commitments/i)).toBeInTheDocument();
         expect(screen.getByText(/Available learning windows/i)).toBeInTheDocument();
-        expect(screen.getByRole("heading", { name: /Weekly planner/i })).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: /This week's availability/i })).toBeInTheDocument();
         expect(screen.getByText(/1 micro-task completed/i)).toBeInTheDocument();
         expect(screen.getByText(/An opportunity to make progress on your technical goals\./i)).toBeInTheDocument();
 
@@ -596,10 +607,7 @@ describe("ScrollShift React Dashboard", () => {
                 estimated_duration_sec: 15,
                 status: "available",
                 prompt: "Which method creates a new array by transforming every element?",
-                options: ["forEach", "map", "filter", "reduce"],
-                expected_answer: "map",
-                explanation: "Array.prototype.map transforms each item into a new array.",
-                reflection_prompt: "Where could you replace a manual loop with map today?"
+                options: ["forEach", "map", "filter", "reduce"]
             },
             {
                 task_id: "t-recall",
@@ -607,8 +615,7 @@ describe("ScrollShift React Dashboard", () => {
                 task_type: "concept_recall",
                 estimated_duration_sec: 15,
                 status: "available",
-                prompt: "What keyword declares a block-scoped read-only binding?",
-                expected_answer: "const"
+                prompt: "What keyword declares a block-scoped read-only binding?"
             },
             {
                 task_id: "t-read",
@@ -617,8 +624,7 @@ describe("ScrollShift React Dashboard", () => {
                 estimated_duration_sec: 30,
                 status: "available",
                 prompt: "What value is stored in total?",
-                code_snippet: "const total = [1, 2, 3].reduce((a, b) => a + b, 0);",
-                expected_answer: "6"
+                code_snippet: "const total = [1, 2, 3].reduce((a, b) => a + b, 0);"
             },
             {
                 task_id: "t-out",
@@ -627,8 +633,7 @@ describe("ScrollShift React Dashboard", () => {
                 estimated_duration_sec: 30,
                 status: "available",
                 prompt: "Predict the console output.",
-                code_snippet: "console.log(typeof null);",
-                expected_answer: "object"
+                code_snippet: "console.log(typeof null);"
             },
             {
                 task_id: "t-fill",
@@ -637,8 +642,7 @@ describe("ScrollShift React Dashboard", () => {
                 estimated_duration_sec: 45,
                 status: "available",
                 prompt: "Fill in the missing keyword.",
-                code_snippet: "____ function load() { return await fetch('/api'); }",
-                expected_answer: "async"
+                code_snippet: "____ function load() { return await fetch('/api'); }"
             },
             {
                 task_id: "t-bug",
@@ -647,8 +651,7 @@ describe("ScrollShift React Dashboard", () => {
                 estimated_duration_sec: 60,
                 status: "available",
                 prompt: "Fix the off-by-one loop condition.",
-                code_snippet: "for (let i = 0; i <= arr.length; i++) {}",
-                expected_answer: "i < arr.length"
+                code_snippet: "for (let i = 0; i <= arr.length; i++) {}"
             },
             {
                 task_id: "t-logic",
@@ -657,7 +660,6 @@ describe("ScrollShift React Dashboard", () => {
                 estimated_duration_sec: 45,
                 status: "completed",
                 prompt: "What is the time complexity of binary search?",
-                expected_answer: "O(log n)",
                 explanation: "Each step halves the search space.",
                 reflection_prompt: "Check if your data is sorted before applying binary search."
             }
@@ -702,7 +704,48 @@ describe("ScrollShift React Dashboard", () => {
         window.addEventListener("message", bridgeHandler);
 
         try {
+            const evaluateMock = vi.fn(async (_userId, taskId, { submittedAnswer }) => {
+                if (taskId === "t-mc" && submittedAnswer === "forEach") {
+                    return {
+                        taskId,
+                        outcome: "incorrect",
+                        isCorrect: false,
+                        confidence: 1,
+                        evaluationMethod: "deterministic",
+                        feedback: "Not quite. Review which method returns a new transformed array.",
+                        explanation: null,
+                        reflectionPrompt: null,
+                        task: null
+                    };
+                }
+                if (taskId === "t-mc" && submittedAnswer === "map") {
+                    return {
+                        taskId,
+                        outcome: "correct",
+                        isCorrect: true,
+                        confidence: 1,
+                        evaluationMethod: "deterministic",
+                        feedback: "Correct! Well done.",
+                        explanation: "Array.prototype.map transforms each item into a new array.",
+                        reflectionPrompt: "Where could you replace a manual loop with map today?",
+                        task: { task_id: taskId, status: "completed" }
+                    };
+                }
+                return {
+                    taskId,
+                    outcome: "uncertain",
+                    isCorrect: false,
+                    confidence: 0.4,
+                    evaluationMethod: "ai",
+                    feedback: "Please clarify your answer and try again.",
+                    explanation: null,
+                    reflectionPrompt: null,
+                    task: null
+                };
+            });
+
             const api = createMockApi({
+                evaluateTaskAnswer: evaluateMock,
                 getTaskStatus: vi.fn(async () => ({
                     userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
                     geminiConfigured: true,
@@ -743,17 +786,35 @@ describe("ScrollShift React Dashboard", () => {
             expect(screen.getByText(/Bug Fixing/i)).toBeInTheDocument();
             expect(screen.queryByText(/Array\.prototype\.map transforms each item/i)).not.toBeInTheDocument();
 
-            // Practise now attempts and submits answer, updating central backend & syncing extension
+            // Incorrect answer submits to backend evaluator, shows constructive feedback, and does NOT complete or sync
             const postMessageSpy = vi.spyOn(window, "postMessage");
             const practiseButtons = screen.getAllByRole("button", { name: /^Practise now$/i });
             await user.click(practiseButtons[0]);
+            await user.click(screen.getByLabelText("forEach"));
+            await user.click(screen.getByRole("button", { name: /Submit answer/i }));
+            await waitFor(() =>
+                expect(evaluateMock).toHaveBeenCalledWith(
+                    "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
+                    "t-mc",
+                    expect.objectContaining({ submittedAnswer: "forEach", source: "dashboard" })
+                )
+            );
+            expect(
+                await screen.findByText(/Not quite\. Review which method returns a new transformed array\./i)
+            ).toBeInTheDocument();
+            expect(postMessageSpy).not.toHaveBeenCalledWith(
+                expect.objectContaining({ type: "EXTENSION_TASK_STATUS_UPDATED" }),
+                window.location.origin
+            );
+
+            // Correct answer submits to backend evaluator, shows explanation + reflection, and syncs completion to extension
             await user.click(screen.getByLabelText("map"));
             await user.click(screen.getByRole("button", { name: /Submit answer/i }));
             await waitFor(() =>
-                expect(api.updateTaskStatus).toHaveBeenCalledWith(
+                expect(evaluateMock).toHaveBeenCalledWith(
                     "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
                     "t-mc",
-                    "completed"
+                    expect.objectContaining({ submittedAnswer: "map", source: "dashboard" })
                 )
             );
             expect(postMessageSpy).toHaveBeenCalledWith(
@@ -767,6 +828,13 @@ describe("ScrollShift React Dashboard", () => {
             );
             expect(screen.getByText(/Array\.prototype\.map transforms each item/i)).toBeInTheDocument();
             expect(screen.getByText(/Where could you replace a manual loop with map today\?/i)).toBeInTheDocument();
+
+            // Uncertain AI evaluation on a free-text exercise asks user to clarify and does NOT mark completed
+            const nextPractiseButtons = screen.getAllByRole("button", { name: /^Practise now$/i });
+            await user.click(nextPractiseButtons[0]);
+            await user.type(screen.getByLabelText(/Your answer/i), "maybe something");
+            await user.click(screen.getByRole("button", { name: /Submit answer/i }));
+            expect(await screen.findByText(/Please clarify your answer and try again\./i)).toBeInTheDocument();
 
             // Switch to Completed tab to see Logic Exercises + takeaway
             await user.click(screen.getByRole("tab", { name: /Completed \(1\)/i }));
