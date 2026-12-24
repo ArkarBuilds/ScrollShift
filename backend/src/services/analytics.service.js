@@ -2,6 +2,7 @@ import { getTaskCountsForUser } from "../queries/task.queries.js";
 import { getUserProfileById } from "../queries/user.queries.js";
 import {
     getInterceptionEventsForAnalytics,
+    getPostTaskLaunchesForAnalytics,
     getResolvedMicroTasksForAnalytics,
     getScrollReflectionEventsForUser,
     getTelemetrySessionsForAnalytics,
@@ -20,11 +21,65 @@ import {
 } from "../utils/timezone.js";
 import { AppError } from "../utils/app-error.js";
 
+const HANDOFF_ACTIONS = new Set(["open_vscode", "workspace_handoff"]);
 const VALID_RANGES = new Set(["7d", "30d", "all"]);
 
 // Periodic telemetry flushes (e.g. 60s VS Code T3 drains and adjacent Chrome T1/T2 drains)
 // within 10 minutes belong to the same continuous focus session.
 export const FOCUS_SESSION_GAP_MS = 10 * 60 * 1000;
+
+// Spans longer than this are corrupt rather than a real session; they stay on their start day.
+const MAX_SPLIT_SPAN_MS = 31 * 24 * 60 * 60 * 1000;
+
+// The first instant after `ms` that falls on a different local day. Searching for it, instead of
+// computing "local midnight", stays correct where a clock change removes or repeats midnight.
+function nextLocalDayStartMs(ms, dayKey, timeZone) {
+    let low = Math.floor(ms / 1000);
+    let high = low + 27 * 60 * 60; // no local day is longer than this
+    while (high - low > 1) {
+        const middle = Math.floor((low + high) / 2);
+        if (getLocalDayKey(new Date(middle * 1000), timeZone) === dayKey) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    return high * 1000;
+}
+
+/**
+ * The share of the span [startMs, endMs) that falls on each local calendar day.
+ * A session's recorded minutes are divided in these proportions, so their total is unchanged.
+ */
+export function splitByLocalDay(startMs, endMs, timeZone) {
+    const firstKey = getLocalDayKey(new Date(startMs), timeZone);
+    const spanMs = endMs - startMs;
+    if (
+        !(spanMs > 0) ||
+        spanMs > MAX_SPLIT_SPAN_MS ||
+        getLocalDayKey(new Date(endMs - 1), timeZone) === firstKey
+    ) {
+        return [{ dayKey: firstKey, share: 1 }];
+    }
+
+    const pieces = [];
+    let cursor = startMs;
+    while (cursor < endMs) {
+        const dayKey = getLocalDayKey(new Date(cursor), timeZone);
+        const boundary = Math.min(endMs, nextLocalDayStartMs(cursor, dayKey, timeZone));
+        pieces.push({ dayKey, share: (boundary - cursor) / spanMs });
+        cursor = boundary;
+    }
+    return pieces;
+}
+
+function addDayMinutes(days, dayKey, minutes) {
+    const total = days.get(dayKey) || { t1: 0, t2: 0, t3: 0 };
+    total.t1 += minutes.t1;
+    total.t2 += minutes.t2;
+    total.t3 += minutes.t3;
+    days.set(dayKey, total);
+}
 
 export function coalesceFocusSessions(sessions = [], timeZone = "Asia/Kuala_Lumpur") {
     const segments = sessions
@@ -44,6 +99,19 @@ export function coalesceFocusSessions(sessions = [], timeZone = "Asia/Kuala_Lump
                       : NaN;
             const dayKey = getLocalDayKey(session.start_timestamp, timeZone);
 
+            // Minutes are attributed to the days they were spent on; the session itself is still
+            // counted once, on the day it started.
+            const days = new Map();
+            if (dayKey) {
+                for (const piece of splitByLocalDay(startMs, endMs, timeZone)) {
+                    addDayMinutes(days, piece.dayKey, {
+                        t1: t1 * piece.share,
+                        t2: t2 * piece.share,
+                        t3: t3 * piece.share
+                    });
+                }
+            }
+
             return {
                 ...session,
                 t1,
@@ -52,7 +120,8 @@ export function coalesceFocusSessions(sessions = [], timeZone = "Asia/Kuala_Lump
                 wlr,
                 startMs,
                 endMs,
-                dayKey
+                dayKey,
+                days
             };
         })
         .sort((a, b) => {
@@ -78,6 +147,9 @@ export function coalesceFocusSessions(sessions = [], timeZone = "Asia/Kuala_Lump
             prev.t3 += seg.t3;
             prev.wlr = prev.wlr || seg.wlr;
             prev.segmentCount += 1;
+            for (const [key, minutes] of seg.days) {
+                addDayMinutes(prev.days, key, minutes);
+            }
         } else {
             distinct.push({
                 start_timestamp: seg.start_timestamp,
@@ -89,6 +161,7 @@ export function coalesceFocusSessions(sessions = [], timeZone = "Asia/Kuala_Lump
                 t2: seg.t2,
                 t3: seg.t3,
                 wlr: seg.wlr,
+                days: seg.days,
                 segmentCount: 1
             });
         }
@@ -322,14 +395,15 @@ export function createAnalyticsService({
             });
         }
 
-        const [userProfile, events, sessions, taskCounts, resolvedTasks, workspaceLaunchEvents] =
+        const [userProfile, events, sessions, taskCounts, resolvedTasks, workspaceLaunchEvents, postTaskLaunches] =
             await Promise.all([
                 getUserProfileById(db, userId),
                 getInterceptionEventsForAnalytics(db, userId),
                 getTelemetrySessionsForAnalytics(db, userId),
                 getTaskCountsForUser(db, userId),
                 getResolvedMicroTasksForAnalytics(db, userId),
-                getWorkspaceLaunchEventsForUser(db, userId, 200)
+                getWorkspaceLaunchEventsForUser(db, userId, 200),
+                getPostTaskLaunchesForAnalytics(db, userId)
             ]);
 
         const resolvedTimezone = timezone || userProfile?.timezone || defaultTimezone;
@@ -457,14 +531,38 @@ export function createAnalyticsService({
         let workspaceLaunchSessions = 0;
 
         for (const session of distinctSessions) {
-            if (session.dayKey) {
-                allActivityDayKeys.push(session.dayKey);
-            }
+            allActivityDayKeys.push(...session.days.keys());
             t1Total += session.t1;
             t2Total += session.t2;
             t3Total += session.t3;
             if (session.wlr) workspaceLaunchSessions += 1;
         }
+
+        // Workspace Launch Rate: of the completed interventions that offered the post-task screen,
+        // how many did the participant follow by choosing to open VS Code there. Coding time from
+        // VS Code opened any other way still counts towards T3 but not towards this rate.
+        const launchFailedByTask = new Map(postTaskLaunches.map((row) => [row.task_id, row.all_failed]));
+        const handoffOpportunities = new Map(); // key -> { dayKey, taskId, choseVsCode }
+        for (const event of extensionEvents) {
+            // Without a task or a recorded choice there was no screen a handoff could be tied to.
+            if (event.interaction_status !== "completed" || !(event.task_id || event.post_task_action)) {
+                continue;
+            }
+            const key = event.task_id ? `task:${event.task_id}` : `event:${event.event_id}`;
+            const opportunity = handoffOpportunities.get(key) || {
+                dayKey: getLocalDayKey(event.trigger_timestamp, resolvedTimezone),
+                taskId: event.task_id,
+                choseVsCode: false
+            };
+            opportunity.choseVsCode ||= HANDOFF_ACTIONS.has(event.post_task_action);
+            handoffOpportunities.set(key, opportunity);
+        }
+        for (const opportunity of handoffOpportunities.values()) {
+            const allFailed = launchFailedByTask.get(opportunity.taskId);
+            // A launch record also survives a later "Continue Browsing", which replaces the action.
+            opportunity.handedOff = allFailed === undefined ? opportunity.choseVsCode : !allFailed;
+        }
+        const handoffCount = [...handoffOpportunities.values()].filter((o) => o.handedOff).length;
 
         const totalInterceptions = extensionEvents.length;
         const sessionCount = distinctSessions.length;
@@ -484,7 +582,7 @@ export function createAnalyticsService({
 
         const focusStaminaIndex = computeFsi(t1Total, t2Total, t3Total);
         const taskCompletionRate = computeRate(deduplicatedCompleted, deduplicatedAttempted);
-        const workspaceLaunchRate = computeRate(workspaceLaunchSessions, sessionCount);
+        const workspaceLaunchRate = computeRate(handoffCount, handoffOpportunities.size);
         const practiceTimeMin = Number((t2Total + t3Total).toFixed(2));
         const interventionsCompleted = completedInterventionKeys.size;
 
@@ -576,6 +674,7 @@ export function createAnalyticsService({
                 dashboardPracticeCompleted: 0,
                 sessionCount: 0,
                 workspaceLaunches: 0,
+                workspaceLaunchEligible: 0,
                 t1DistractionMin: 0,
                 t2EducationalMin: 0,
                 t3WorkspaceMin: 0
@@ -617,14 +716,24 @@ export function createAnalyticsService({
         }
 
         for (const session of distinctSessions) {
+            for (const [dayKey, minutes] of session.days) {
+                const bucket = findBucket(dayKey);
+                if (!bucket) continue;
+                bucket.t1DistractionMin += minutes.t1;
+                bucket.t2EducationalMin += minutes.t2;
+                bucket.t3WorkspaceMin += minutes.t3;
+                bucket.practiceTimeMin += minutes.t2 + minutes.t3;
+            }
             const bucket = findBucket(session.dayKey);
             if (!bucket) continue;
             bucket.sessionCount += 1;
-            bucket.t1DistractionMin += session.t1;
-            bucket.t2EducationalMin += session.t2;
-            bucket.t3WorkspaceMin += session.t3;
-            bucket.practiceTimeMin += session.t2 + session.t3;
-            if (session.wlr) {
+        }
+
+        for (const opportunity of handoffOpportunities.values()) {
+            const bucket = findBucket(opportunity.dayKey);
+            if (!bucket) continue;
+            bucket.workspaceLaunchEligible += 1;
+            if (opportunity.handedOff) {
                 bucket.workspaceLaunches += 1;
             }
         }
@@ -638,6 +747,7 @@ export function createAnalyticsService({
         let periodDashboardPracticeCompleted = 0;
         let periodSessionCount = 0;
         let periodWorkspaceLaunches = 0;
+        let periodWorkspaceLaunchEligible = 0;
         let periodT1 = 0;
         let periodT2 = 0;
         let periodT3 = 0;
@@ -650,6 +760,7 @@ export function createAnalyticsService({
             periodDashboardPracticeCompleted += bucket.dashboardPracticeCompleted;
             periodSessionCount += bucket.sessionCount;
             periodWorkspaceLaunches += bucket.workspaceLaunches;
+            periodWorkspaceLaunchEligible += bucket.workspaceLaunchEligible;
             periodT1 += bucket.t1DistractionMin;
             periodT2 += bucket.t2EducationalMin;
             periodT3 += bucket.t3WorkspaceMin;
@@ -666,7 +777,9 @@ export function createAnalyticsService({
                 dashboardPracticeCompleted: bucket.dashboardPracticeCompleted
             });
 
-            if (bucket.sessionCount > 0) {
+            const hasMinutes =
+                bucket.t1DistractionMin + bucket.t2EducationalMin + bucket.t3WorkspaceMin > 0;
+            if (bucket.sessionCount > 0 || hasMinutes || bucket.workspaceLaunchEligible > 0) {
                 behaviouralTrend.push({
                     key: bucket.key,
                     label: bucket.label,
@@ -678,8 +791,9 @@ export function createAnalyticsService({
                         bucket.t2EducationalMin,
                         bucket.t3WorkspaceMin
                     ),
-                    workspaceLaunchRate: computeRate(bucket.workspaceLaunches, bucket.sessionCount),
+                    workspaceLaunchRate: computeRate(bucket.workspaceLaunches, bucket.workspaceLaunchEligible),
                     workspaceLaunches: bucket.workspaceLaunches,
+                    workspaceLaunchEligible: bucket.workspaceLaunchEligible,
                     t1DistractionMin: Number(bucket.t1DistractionMin.toFixed(2)),
                     t2EducationalMin: Number(bucket.t2EducationalMin.toFixed(2)),
                     t3WorkspaceMin: Number(bucket.t3WorkspaceMin.toFixed(2))
@@ -743,7 +857,8 @@ export function createAnalyticsService({
                 attemptedTasks: deduplicatedAttempted,
                 taskCompletionRate,
                 practiceTimeMin,
-                workspaceLaunches: workspaceLaunchSessions,
+                workspaceLaunches: handoffCount,
+                workspaceLaunchEligible: handoffOpportunities.size,
                 focusStaminaIndex,
                 interventions: totalInterceptions,
                 interventionsCompleted,
@@ -763,9 +878,10 @@ export function createAnalyticsService({
                 dashboardPracticeCompleted: periodDashboardPracticeCompleted,
                 sessionCount: periodSessionCount,
                 workspaceLaunches: periodWorkspaceLaunches,
+                workspaceLaunchEligible: periodWorkspaceLaunchEligible,
                 focusStaminaIndex: computeFsi(periodT1, periodT2, periodT3),
-                workspaceLaunchRate: computeRate(periodWorkspaceLaunches, periodSessionCount),
-                hasPracticeTime: periodSessionCount > 0
+                workspaceLaunchRate: computeRate(periodWorkspaceLaunches, periodWorkspaceLaunchEligible),
+                hasPracticeTime: periodSessionCount > 0 || periodT2 + periodT3 > 0
             },
             activitySeries,
             behaviouralTrend,

@@ -113,13 +113,51 @@ function hasOtherActiveTabs(state, tabId) {
     return Object.keys(state.activeTabs).some((id) => id !== String(tabId));
 }
 
+// Active feed time only counts while a feed tab has the user's attention (window focused and no
+// ScrollShift overlay over it) and no task, justification or reflection is waiting on the user.
+function canMeasureFeedTime(state) {
+    const attentive = Object.values(state.activeTabs || {}).some((tab) => tab.measuring !== false);
+    const intervention = state.session?.intervention;
+    const interventionPending = intervention?.status === INTERVENTION_STATUS.PENDING;
+    const postTaskPending =
+        intervention?.status === INTERVENTION_STATUS.COMPLETED && intervention.postTaskPending === true;
+    return attentive && !interventionPending && !postTaskPending && !state.reflectionStreak?.promptPending;
+}
+
+// Start or stop both clocks after anything that changes canMeasureFeedTime().
+function syncMeasurementClocks(state, now) {
+    const telemetry = state.telemetry || createEmptyTelemetryState();
+    const streak = state.reflectionStreak || createEmptyReflectionStreak();
+    state.telemetry = telemetry;
+    state.reflectionStreak = streak;
+
+    if (!canMeasureFeedTime(state)) {
+        telemetry.lastT1TickAt = null;
+        streak.lastTickAt = null;
+        return;
+    }
+    if (!Number.isFinite(telemetry.lastT1TickAt)) {
+        telemetry.lastT1TickAt = now;
+        if (!Number.isFinite(telemetry.t1SegmentStartAt)) {
+            telemetry.t1SegmentStartAt = now;
+        }
+    }
+    if (!Number.isFinite(streak.lastTickAt)) {
+        streak.lastTickAt = now;
+    }
+}
+
+// Content scripts report window focus and overlay visibility. Returns undefined when not reported.
+function measuringFlag({ focused, overlayOpen }) {
+    if (focused === undefined && overlayOpen === undefined) return undefined;
+    return focused !== false && overlayOpen !== true;
+}
+
 function advanceDistractionTime(state, now, config = SESSION_CONFIG) {
     const telemetry = state.telemetry || createEmptyTelemetryState();
     state.telemetry = telemetry;
 
-    const hasActiveTabs = Object.keys(state.activeTabs).length > 0;
-    const interventionPending = state.session?.intervention?.status === INTERVENTION_STATUS.PENDING;
-    if (!hasActiveTabs || interventionPending) {
+    if (!canMeasureFeedTime(state)) {
         telemetry.lastT1TickAt = null;
         return;
     }
@@ -194,8 +232,12 @@ function advanceContinuousStreak(state, now, config = SESSION_CONFIG) {
     const streak = state.reflectionStreak || createEmptyReflectionStreak();
     state.reflectionStreak = streak;
 
-    const hasActiveTabs = Object.keys(state.activeTabs).length > 0;
-    if (!hasActiveTabs || !Number.isFinite(streak.lastTickAt) || now <= streak.lastTickAt) {
+    if (!canMeasureFeedTime(state)) {
+        streak.lastTickAt = null;
+        return;
+    }
+    if (!Number.isFinite(streak.lastTickAt) || now <= streak.lastTickAt) {
+        streak.lastTickAt = Number.isFinite(streak.lastTickAt) ? streak.lastTickAt : now;
         return;
     }
 
@@ -257,7 +299,10 @@ function evaluateReflectionForState(
  */
 function evaluateFeedEntry(
     prevState,
-    { tabId, feedType, now, candidateTask, newSessionId, reflectionConfig = null, newReflectionId = null },
+    {
+        tabId, feedType, now, candidateTask, newSessionId, reflectionConfig = null, newReflectionId = null,
+        focused, overlayOpen
+    },
     config = SESSION_CONFIG
 ) {
     const state = cloneState(prevState);
@@ -292,7 +337,12 @@ function evaluateFeedEntry(
         gap > config.INACTIVITY_LIMIT_MS ||
         sessionAge >= config.MAX_SESSION_DURATION_MS;
 
-    state.activeTabs[String(tabId)] = { feedType, lastSeenAt: now };
+    const measuring = measuringFlag({ focused, overlayOpen });
+    state.activeTabs[String(tabId)] = {
+        feedType,
+        lastSeenAt: now,
+        ...(measuring === undefined ? {} : { measuring })
+    };
 
     let decision;
 
@@ -391,7 +441,7 @@ function evaluateFeedEntry(
         }
     }
 
-    advanceDistractionTime(state, now, config);
+    syncMeasurementClocks(state, now);
 
     return { state, decision, events };
 }
@@ -404,7 +454,7 @@ function evaluateFeedEntry(
  */
 function recordFeedHeartbeat(
     prevState,
-    { tabId, feedType, now, reflectionConfig = null, newReflectionId = null },
+    { tabId, feedType, now, reflectionConfig = null, newReflectionId = null, focused, overlayOpen },
     config = SESSION_CONFIG
 ) {
     const state = cloneState(prevState);
@@ -425,7 +475,12 @@ function recordFeedHeartbeat(
     advanceContinuousStreak(state, now, config);
     advanceDistractionTime(state, now, config);
 
-    state.activeTabs[key] = { feedType, lastSeenAt: now };
+    const measuring = measuringFlag({ focused, overlayOpen }) ?? state.activeTabs[key].measuring;
+    state.activeTabs[key] = {
+        feedType,
+        lastSeenAt: now,
+        ...(measuring === undefined ? {} : { measuring })
+    };
 
     if (state.session) {
         state.session.lastActiveAt = now;
@@ -439,12 +494,38 @@ function recordFeedHeartbeat(
         newReflectionId
     });
 
+    // A new prompt, or a change of focus, takes effect from now.
+    syncMeasurementClocks(state, now);
+
     return {
         state,
         registered: true,
         continuousMs: state.reflectionStreak.continuousMs,
         reflectionDecision
     };
+}
+
+/**
+ * A visible feed tab gained or lost window focus, or showed or removed an overlay.
+ * Credits the time up to now under the old state; the session and streak are otherwise untouched.
+ */
+function recordFeedAttention(prevState, { tabId, focused, overlayOpen, now }, config = SESSION_CONFIG) {
+    const state = cloneState(prevState);
+
+    pruneStaleTabs(state, now, config);
+
+    const tab = state.activeTabs[String(tabId)];
+    if (!tab) {
+        return { state, registered: false };
+    }
+
+    advanceContinuousStreak(state, now, config);
+    advanceDistractionTime(state, now, config);
+
+    tab.measuring = measuringFlag({ focused, overlayOpen }) ?? true;
+    syncMeasurementClocks(state, now);
+
+    return { state, registered: true };
 }
 
 /**
@@ -472,6 +553,8 @@ function recordFeedExit(prevState, { tabId, now }, config = SESSION_CONFIG) {
         state.reflectionStreak.lastTickAt = null;
         state.reflectionStreak.lastExitedAt = now;
         state.telemetry.lastT1TickAt = null;
+    } else {
+        syncMeasurementClocks(state, now);
     }
 
     return { state, wasRegistered, continuousMs: state.reflectionStreak.continuousMs };
@@ -503,6 +586,7 @@ function resolveReflectionPrompt(prevState, { reflectionId, choice, now }) {
     const promptSnapshot = { ...streak.activePrompt };
     streak.promptPending = false;
     streak.activePrompt = null;
+    syncMeasurementClocks(state, now);
 
     return {
         state,
@@ -539,6 +623,7 @@ function attachPivotIntervention(prevState, { task, feedType, now, newSessionId 
             resolvedAt: null
         }
     };
+    syncMeasurementClocks(state, now);
 
     return {
         state,
@@ -606,16 +691,7 @@ function resolveIntervention(
     const practiceDurationMs =
         outcome === INTERVENTION_STATUS.COMPLETED ? Math.min(rawAttemptMs, maxPracticeMs) : 0;
 
-    if (
-        Object.keys(state.activeTabs || {}).length > 0 &&
-        !intervention.postTaskPending &&
-        state.telemetry
-    ) {
-        state.telemetry.lastT1TickAt = now;
-        if (!Number.isFinite(state.telemetry.t1SegmentStartAt)) {
-            state.telemetry.t1SegmentStartAt = now;
-        }
-    }
+    syncMeasurementClocks(state, now);
 
     const events = [{
         type: eventType,
@@ -649,6 +725,7 @@ function resolvePostTaskChoice(prevState, { sessionId, taskId, action, justifica
     intervention.postTaskPending = false;
     intervention.postTaskAction = action;
     intervention.justificationText = justificationText || null;
+    syncMeasurementClocks(state, now);
 
     return {
         state,
@@ -674,6 +751,8 @@ if (typeof module !== "undefined" && module.exports) {
         createEmptySessionState,
         createEmptyReflectionStreak,
         createEmptyTelemetryState,
+        canMeasureFeedTime,
+        recordFeedAttention,
         drainPendingT1Telemetry,
         evaluateFeedEntry,
         recordFeedHeartbeat,

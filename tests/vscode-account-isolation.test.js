@@ -78,18 +78,24 @@ async function openWindow(machine) {
     const commands = new Map();
     let uriHandler = null;
     const disposable = () => ({ dispose() {} });
+    const emitters = {};
+    const on = (name) => (listener) => {
+        emitters[name] = listener;
+        return disposable();
+    };
     const vscode = {
         StatusBarAlignment: { Right: 2 },
         workspace: {
             getConfiguration: () => ({ get: (k) => (k === "backendUrl" ? "http://localhost:4000" : "") }),
-            onDidChangeTextDocument: disposable,
-            onDidSaveTextDocument: disposable
+            onDidChangeTextDocument: on("change"),
+            onDidSaveTextDocument: on("save")
         },
         window: {
             state: { focused: true },
             createStatusBarItem: () => ({ show() {}, dispose() {} }),
-            onDidChangeActiveTextEditor: disposable,
-            onDidChangeTextEditorSelection: disposable,
+            activeTextEditor: undefined,
+            onDidChangeActiveTextEditor: on("activeEditor"),
+            onDidChangeTextEditorSelection: on("selection"),
             onDidChangeWindowState: disposable,
             showQuickPick: async () => null,
             showInputBox: async () => null,
@@ -124,6 +130,8 @@ async function openWindow(machine) {
         api,
         ext,
         context,
+        vscode,
+        emit: (name, event) => emitters[name](event),
         disconnect: () => commands.get("scrollshift.disconnectAccount")(),
         // Pairing codes in these tests are simply the account name.
         connect: (userId) => uriHandler.handleUri({ path: "/connect", query: `code=${userId}` }),
@@ -472,4 +480,82 @@ test("shutdown writes tracked time to disk even while an upload is stuck", async
         release();
         await Promise.all([uploading, closing]);
     });
+});
+
+const documentOf = (scheme) => ({ uri: { scheme } });
+const editorOf = (document) => ({ document });
+
+async function codingMinutes(drive) {
+    let minutes = 0;
+    await withMachine({ state: { [USER_ID]: "A" }, secrets: { [TOKEN]: jwt("A") } }, async (machine) => {
+        const window = await openWindow(machine);
+        machine.online = false; // keep the session queued so it can be inspected
+        await drive(window, (ms) => {
+            machine.now += ms;
+        });
+        await window.api.flushNow();
+        minutes = pendingFor(machine, "A").reduce((sum, item) => sum + item.t3WorkspaceMin, 0);
+    });
+    return minutes;
+}
+
+for (const scheme of ["file", "untitled", "vscode-notebook-cell", "vscode-remote"]) {
+    test(`HIGH-21: typing, selecting and saving in a ${scheme} editor counts as coding`, async () => {
+        const minutes = await codingMinutes(async (window, wait) => {
+            const document = documentOf(scheme);
+            window.vscode.window.activeTextEditor = editorOf(document);
+            window.emit("activeEditor", editorOf(document));
+            wait(30_000);
+            window.emit("change", { document, contentChanges: [{}] });
+            wait(30_000);
+            window.emit("selection", { textEditor: editorOf(document) });
+            wait(30_000);
+            window.emit("save", document);
+        });
+        assert.equal(minutes, 1.5);
+    });
+}
+
+test("HIGH-21: output channels, logs, terminals and panels are not coding activity", async () => {
+    const minutes = await codingMinutes(async (window, wait) => {
+        const source = documentOf("file");
+        window.vscode.window.activeTextEditor = editorOf(source);
+        for (const scheme of ["output", "git", "vscode-scm", "debug", "search-editor"]) {
+            const document = documentOf(scheme);
+            window.emit("change", { document, contentChanges: [{}] });
+            window.emit("selection", { textEditor: editorOf(document) });
+            window.emit("save", document);
+            window.emit("activeEditor", editorOf(document));
+            wait(30_000);
+        }
+        window.emit("activeEditor", undefined); // focus moved to a terminal or panel
+        wait(30_000);
+        // A file rewritten in the background, not the one being edited.
+        window.emit("change", { document: documentOf("file"), contentChanges: [{}] });
+        window.emit("save", documentOf("file"));
+        wait(30_000);
+    });
+    assert.equal(minutes, 0);
+});
+
+test("VS Code renews an ageing sign-in before uploading", async () => {
+    const jwtAged = (sub, days) => {
+        const iat = Math.floor(Date.parse("2026-12-24T02:00:00.000Z") / 1000) - days * 86_400;
+        return `h.${Buffer.from(JSON.stringify({ sub, iat, exp: iat + 7 * 86_400 })).toString("base64url")}.s`;
+    };
+    await withMachine(
+        { state: { [PENDING]: { A: [queued("a-1", "A")] } }, secrets: { [TOKEN]: jwtAged("A", 5) } },
+        async (machine) => {
+            const backend = global.fetch;
+            const renewed = jwtAged("A", 0);
+            global.fetch = async (url, init) =>
+                url.endsWith("/api/auth/renew")
+                    ? { ok: true, status: 200, json: async () => ({ authToken: renewed }) }
+                    : backend(url, init);
+            const window = await openWindow(machine);
+            await window.api.flushNow();
+            assert.equal(machine.secrets.get(TOKEN), renewed);
+            assert.deepEqual(uploadedAs(machine, "A"), ["a-1"]);
+        }
+    );
 });

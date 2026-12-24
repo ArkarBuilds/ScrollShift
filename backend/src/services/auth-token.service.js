@@ -19,6 +19,8 @@ const TOKEN_AUDIENCE = "scrollshift-api";
 const DEFAULT_DASHBOARD_TTL_SEC = 24 * 60 * 60; // 24 hours
 const DEFAULT_EXTENSION_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
 const DEFAULT_COMPANION_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
+// Renewal keeps a client signed in, but never beyond this long after it was first linked.
+export const MAX_SESSION_AGE_SEC = 90 * 24 * 60 * 60;
 const PRUNE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const DEV_FALLBACK_SECRET = "scrollshift-dev-auth-token-secret-do-not-use-in-production";
 
@@ -98,7 +100,8 @@ export function createAuthTokenService({ env = {}, nowFn } = {}) {
             userId,
             scope = AUTH_TOKEN_SCOPES.DASHBOARD,
             tokenVersion = 1,
-            ttlSec
+            ttlSec,
+            sessionStartedAt = null
         }) {
             if (!userId || typeof userId !== "string") {
                 throw new AppError("Cannot issue auth token without a valid userId", {
@@ -134,6 +137,7 @@ export function createAuthTokenService({ env = {}, nowFn } = {}) {
                     tv,
                     jti,
                     iat: nowSec,
+                    sst: sessionStartedAt ?? nowSec,
                     exp
                 })
             );
@@ -238,6 +242,7 @@ export function createAuthTokenService({ env = {}, nowFn } = {}) {
                 tokenVersion: payload.tv,
                 jti: payload.jti,
                 iat: payload.iat,
+                sessionStartedAt: payload.sst ?? payload.iat,
                 exp: payload.exp
             };
         },

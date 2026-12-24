@@ -8,6 +8,7 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const RUNTIME_JS_FILES = [
     "background.js",
     "content.js",
+    "keyboard-shield.js",
     "dashboard-bridge.js",
     "progression-config.js",
     "schedule-enforcer.js",

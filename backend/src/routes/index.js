@@ -27,6 +27,7 @@ export function createApiRouter({
     analyticsService,
     companionPairingService,
     authTokenService,
+    requireConsent = false,
     nodeEnv = "development",
     nowFn
 }) {
@@ -40,6 +41,9 @@ export function createApiRouter({
             taskGenerationService,
             companionPairingService,
             authTokenService,
+            tokenService,
+            googleOAuthService,
+            requireConsent,
             nowFn
         })
     );
@@ -47,7 +51,7 @@ export function createApiRouter({
     if (googleOAuthService && tokenService) {
         router.use(
             "/auth",
-            createAuthRoutes({ db, googleOAuthService, tokenService, authTokenService, nowFn })
+            createAuthRoutes({ db, googleOAuthService, tokenService, authTokenService, requireConsent, nowFn })
         );
     }
 

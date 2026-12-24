@@ -390,6 +390,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
     async function onboard(email, domain = "Go Programming") {
         const res = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email,
             displayName: email.split("@")[0],
             targetDomain: domain,
@@ -1520,6 +1521,15 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         expect(eval1.isCorrect).toBe(true);
         expect(eval1.shapingWeek).toBe(3);
 
+        // T1 stays paused until the Week 3 justification has been given.
+        await sw.sendTabMessage({
+            type: "POST_TASK_ACTION",
+            sessionId: d1.sessionId,
+            taskId: activeTask.task_id,
+            action: "continue_browsing",
+            justificationText: "Finishing one video before studying"
+        }, 1);
+
         // 2. Offline T1 scrolling (2 minutes) + VS Code launch event -> queued & synced on reconnect
         offlineRef.offline = true;
         await sw.sendTabMessage({ type: "FEED_HEARTBEAT", feedType: "YOUTUBE_SHORTS" }, 1);
@@ -1531,7 +1541,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         await sw.sendTabMessage({
             type: "WORKSPACE_LAUNCH_EVENT",
             launchId: "b5-launch-1",
-            taskId: task1.task_id,
+            taskId: activeTask.task_id,
             sessionId: d1.sessionId,
             shapingWeek: 3,
             targetFeed: "YOUTUBE_SHORTS",

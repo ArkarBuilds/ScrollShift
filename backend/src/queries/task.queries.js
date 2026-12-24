@@ -11,6 +11,11 @@ const TASK_COLUMNS = `
     created_at, updated_at
 `;
 
+// Open tasks are only offered and counted in the progression week they were generated for.
+// Older rows stay in the table, so existing telemetry can still reference them.
+const CURRENT_WEEK_CONDITION =
+    "(shaping_week IS NULL OR shaping_week = (SELECT current_shaping_week FROM users WHERE user_id = $1))";
+
 export async function insertMicroTasks(db, userId, tasks) {
     const inserted = [];
 
@@ -70,7 +75,7 @@ export async function getMicroTaskByIdForUser(db, { userId, taskId }) {
 }
 
 export async function getAvailableTasksForUser(db, { userId, limit = 20, targetDomain, taskType } = {}) {
-    const conditions = ["user_id = $1", "status = 'available'"];
+    const conditions = ["user_id = $1", "status = 'available'", CURRENT_WEEK_CONDITION];
     const params = [userId];
 
     if (targetDomain) {
@@ -98,7 +103,8 @@ export async function getAvailableTasksForUser(db, { userId, limit = 20, targetD
 }
 
 export async function getTaskHistoryForUser(db, { userId, limit = 50, status } = {}) {
-    const conditions = ["user_id = $1"];
+    // Resolved tasks are history from every week; open ones only from the current week.
+    const conditions = ["user_id = $1", `(status IN ('completed', 'dismissed') OR ${CURRENT_WEEK_CONDITION})`];
     const params = [userId];
 
     if (status) {
@@ -132,11 +138,14 @@ export async function getRecentPromptsForUser(db, userId, limit = 50) {
     return result.rows.map((row) => row.prompt_text);
 }
 
-export async function getTaskCountsForUser(db, userId) {
+export async function getTaskCountsForUser(db, userId, { currentWeekOnly = false } = {}) {
+    const weekFilter = currentWeekOnly
+        ? `AND (status IN ('completed', 'dismissed') OR ${CURRENT_WEEK_CONDITION})`
+        : "";
     const result = await db.query(
         `SELECT status, COUNT(*)::int AS count
          FROM micro_tasks
-         WHERE user_id = $1
+         WHERE user_id = $1 ${weekFilter}
          GROUP BY status`,
         [userId]
     );
@@ -213,7 +222,8 @@ export async function getAvailableTaskIdsForUser(db, userId) {
         `SELECT task_id
          FROM micro_tasks
          WHERE user_id = $1
-           AND status = 'available'`,
+           AND status = 'available'
+           AND ${CURRENT_WEEK_CONDITION}`,
         [userId]
     );
 

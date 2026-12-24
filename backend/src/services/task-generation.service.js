@@ -70,7 +70,7 @@ export function createTaskGenerationService({
 
         const nowIso = nowFn().toISOString();
         const [counts, upcomingWindows] = await Promise.all([
-            getTaskCountsForUser(db, userId),
+            getTaskCountsForUser(db, userId, { currentWeekOnly: true }),
             getCalendarBlocksForUser(db, {
                 userId,
                 from: nowIso,
@@ -370,7 +370,7 @@ const neededToFillBuffer = Math.max(0, targetBufferSize - counts.available);
         const now = nowFn();
         const [user, counts, recentRows, upcomingWindows] = await Promise.all([
             getUserProfileById(db, userId, { now }),
-            getTaskCountsForUser(db, userId),
+            getTaskCountsForUser(db, userId, { currentWeekOnly: true }),
             getTaskHistoryForUser(db, { userId, limit: 10 }),
             getCalendarBlocksForUser(db, {
                 userId,

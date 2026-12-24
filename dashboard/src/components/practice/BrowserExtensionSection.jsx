@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api as defaultApi, getApiBaseUrl } from "../../api/client.js";
 import { StatusMessage } from "../StatusMessage.jsx";
+import { DownloadLinks } from "../DownloadLinks.jsx";
 
 const DASHBOARD_SOURCE = "scrollshift-dashboard";
 const EXTENSION_SOURCE = "scrollshift-extension";
@@ -55,7 +56,12 @@ function sendBridgeRequest(type, payload = {}) {
     });
 }
 
-export function BrowserExtensionSection({ api = defaultApi, user, onSynced }) {
+export function BrowserExtensionSection({
+    api = defaultApi,
+    user,
+    onSynced,
+    reloadPage = () => window.location.reload()
+}) {
     // "checking" | "not_detected" | "installed_disconnected" | "syncing" | "connected" | "error"
     const [extState, setExtState] = useState("checking");
     const [statusNote, setStatusNote] = useState("");
@@ -124,6 +130,12 @@ export function BrowserExtensionSection({ api = defaultApi, user, onSynced }) {
         const timer = setTimeout(() => setStatusNote(""), 4000);
         return () => clearTimeout(timer);
     }, [statusNote, extState]);
+
+    // Chrome only injects the extension into pages loaded after it was installed.
+    const recheckExtension = () => {
+        sessionStorage.setItem("scrollshift_return_view", "practice");
+        reloadPage();
+    };
 
     const handleConnectAutomatic = async () => {
         setExtState("syncing");
@@ -377,13 +389,14 @@ export function BrowserExtensionSection({ api = defaultApi, user, onSynced }) {
                                 return here and click <strong>Check again</strong> to link your
                                 account automatically.
                             </p>
+                            <DownloadLinks />
                         </div>
                     )}
 
                     <div className="flex flex-wrap items-center gap-3">
                         <button
                             type="button"
-                            onClick={checkExtension}
+                            onClick={recheckExtension}
                             className="rounded-lg bg-forest-800 px-4 py-2 text-sm font-medium text-white transition-colors duration-150 motion-reduce:transition-none hover:bg-forest-900 active:bg-forest-1000 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600"
                         >
                             Check again

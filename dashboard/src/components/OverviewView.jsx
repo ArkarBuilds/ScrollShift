@@ -312,23 +312,7 @@ export function OverviewView({ api, user, onNavigate }) {
     const practiceMinutes =
         (Number(analytics?.engagement?.t2EducationalMin) || 0) +
         (Number(analytics?.engagement?.t3WorkspaceMin) || 0);
-    const workspaceLaunches = Number(analytics?.engagement?.workspaceLaunchSessions) || 0;
-    const handoffAttempts = Number(analytics?.workspaceHandoffs?.totalAttempts) || 0;
-    const handoffsOpened = Number(analytics?.workspaceHandoffs?.apparentlyOpened) || 0;
-    const displayedWorkspaceLaunches =
-        workspaceLaunches > 0
-            ? workspaceLaunches
-            : handoffsOpened > 0
-              ? handoffsOpened
-              : handoffAttempts;
-    const workspaceLaunchesLabel =
-        workspaceLaunches > 0
-            ? "Coding sessions started"
-            : handoffsOpened > 0
-              ? "VS Code handoffs triggered"
-              : handoffAttempts > 0
-                ? "VS Code launch attempts"
-                : "Coding sessions started";
+    const workspaceHandoffCount = Number(analytics?.overall?.workspaceLaunches) || 0;
     const focusStaminaIndex =
         analytics?.focusStaminaIndex !== null && analytics?.focusStaminaIndex !== undefined
             ? analytics.focusStaminaIndex
@@ -372,11 +356,11 @@ export function OverviewView({ api, user, onNavigate }) {
                     </div>
 
                     <div className="rounded-xl border border-slate-200 bg-white p-5">
-                        <p className="text-xs font-medium text-slate-500">Workspace launches</p>
+                        <p className="text-xs font-medium text-slate-500">VS Code handoffs</p>
                         <p className="mt-2 text-2xl font-semibold text-slate-900 tabular-nums">
-                            {displayedWorkspaceLaunches}
+                            {workspaceHandoffCount}
                         </p>
-                        <p className="mt-1 text-xs text-slate-500">{workspaceLaunchesLabel}</p>
+                        <p className="mt-1 text-xs text-slate-500">After completed interventions</p>
                     </div>
 
                     <div className="rounded-xl border border-slate-200 bg-white p-5">

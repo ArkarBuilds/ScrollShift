@@ -435,6 +435,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
 
         // Duplicate signup with an existing email is blocked with 409 Conflict
         const duplicateOnboard = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email: "ALICE@sunway.edu.my",
             displayName: "Imposter",
             targetDomain: "Go Programming",
@@ -447,6 +448,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
 
         // Onboard User B (for isolation tests)
         const onboardB = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email: "bob@sunway.edu.my",
             targetDomain: "Python Programming",
             skillLevel: "intermediate",
@@ -503,8 +505,12 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
             .set("Authorization", bearerFor(userAId))
             .send({ limit: 10 });
         expect(syncRes.status).toBe(200);
-        expect(syncRes.body.syncedCount).toBe(3);
-        expect(syncRes.body.tasks[0]).toMatchObject({
+        // Only the Week 2 task is served; the two Week 1 tasks stay stored but are no longer offered.
+        expect(syncRes.body.syncedCount).toBe(1);
+        expect(syncRes.body.tasks[0].task_id).toBe(gen2.body.tasks[0].task_id);
+        const stored = await db.query(`SELECT COUNT(*)::int AS count FROM micro_tasks WHERE user_id = $1`, [userAId]);
+        expect(stored.rows[0].count).toBe(3);
+        expect(gen1.body.tasks[0]).toMatchObject({
             task_id: firstTaskId,
             target_domain: "JavaScript",
             prompt: "What does `Array.isArray([])` return?",
@@ -551,7 +557,8 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         expect(statusRes.status).toBe(200);
         expect(statusRes.body.generationActive).toBe(true);
         expect(statusRes.body.counts.completed).toBe(1);
-        expect(statusRes.body.counts.available).toBe(2);
+        // Only the Week 2 task counts as open inventory.
+        expect(statusRes.body.counts.available).toBe(1);
 
         const analytics = await request(app).get("/api/telemetry/analytics").set("Authorization", bearerFor(userAId));
         expect(analytics.status).toBe(200);
@@ -559,7 +566,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         // FSI = ((10 + 2.5*10) / (10 + 10 + 2.5*10)) * 100 = 77.8
         expect(analytics.body.focusStaminaIndex).toBe(77.8);
         expect(analytics.body.taskCompletionRate).toBe(100);
-        expect(analytics.body.workspaceLaunchRate).toBe(100);
+        expect(analytics.body.workspaceLaunchRate).toBe(0); // completed, but no VS Code handoff
 
         // 9. Disconnect Google endpoint clears credentials, calendar_blocks, and saved selection
         await db.query(
@@ -687,6 +694,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
 
         // 1. Onboarding trigger: returns 201 immediately and asynchronously fills target buffer (3 tasks)
         const onboardRes = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email: "auto@sunway.edu.my",
             displayName: "Auto Student",
             targetDomain: "JavaScript",
@@ -913,6 +921,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         });
 
         const onboardRes = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email: "sixpool@sunway.edu.my",
             displayName: "Six Pool User",
             targetDomain: "Backend Development",

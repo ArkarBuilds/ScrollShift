@@ -20,10 +20,23 @@
       "http://127.0.0.1:5173/*"
     ]
   },
+  "action": {
+    "default_title": "ScrollShift"
+  },
   "background": {
     "service_worker": "background.js"
   },
   "content_scripts": [
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://*.tiktok.com/*",
+        "https://*.instagram.com/*",
+        "https://*.reddit.com/*"
+      ],
+      "js": ["keyboard-shield.js"],
+      "run_at": "document_start"
+    },
     {
       "matches": [
         "https://*.youtube.com/*",

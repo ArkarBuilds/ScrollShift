@@ -7,6 +7,9 @@ import {
 import { detectBrowserTimeZone } from "../utils/timezone.js";
 import { BrandPanel } from "./onboarding/BrandPanel.jsx";
 import { StepProgress } from "./onboarding/StepProgress.jsx";
+import { ConsentDisclosure } from "./ConsentNotice.jsx";
+import { CONSENT_VERSION } from "../constants/consent.js";
+import { createGoogleChallenge } from "../utils/googleBinding.js";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD_LENGTH = 8;
@@ -76,6 +79,8 @@ export function OnboardingView({
             : ["concept_recall", "code_reading"]
     );
 
+    const [agreed, setAgreed] = useState(false);
+
     // Validation & submission state
     const [fieldErrors, setFieldErrors] = useState({});
     const [formError, setFormError] = useState(authNotice || "");
@@ -128,6 +133,10 @@ export function OnboardingView({
 
         if (trimmedName.length > 120) {
             errors.displayName = "Display name must be 120 characters or fewer.";
+        }
+
+        if (!agreed) {
+            errors.consent = "Accept the privacy notice and research consent to create an account.";
         }
 
         setFieldErrors(errors);
@@ -185,7 +194,8 @@ export function OnboardingView({
                 email: email.trim(),
                 password,
                 displayName: displayName.trim() || undefined,
-                timezone: detectedTimeZone
+                timezone: detectedTimeZone,
+                consentVersion: CONSENT_VERSION
             });
             setRegisteredUser(res.user);
             if (typeof onPendingUser === "function") {
@@ -214,7 +224,7 @@ export function OnboardingView({
                 typeof window !== "undefined"
                     ? `${window.location.origin}${window.location.pathname}`
                     : undefined;
-            const res = await api.getGoogleSignInUrl(returnTo);
+            const res = await api.getGoogleSignInUrl(returnTo, await createGoogleChallenge());
             if (res?.authorizationUrl && typeof window !== "undefined") {
                 window.location.assign(res.authorizationUrl);
                 return;
@@ -251,7 +261,7 @@ export function OnboardingView({
                 onAuthenticated(res.user, {
                     authToken: res.authToken,
                     welcomeMessage:
-                        "Account ownership verified. Your Google account and Calendar are now linked."
+                        "Account ownership verified. Your Google account is now linked."
                 });
             } else if (res?.user) {
                 setRegisteredUser(res.user);
@@ -285,6 +295,7 @@ export function OnboardingView({
         if (step === 2 && registeredUser) {
             setRegisteredUser(null);
             setPassword("");
+            setEmail("");
             if (typeof onSwitchAccount === "function") {
                 onSwitchAccount();
             }
@@ -821,6 +832,15 @@ export function OnboardingView({
                                 )}
                             </div>
 
+                            <ConsentDisclosure
+                                checked={agreed}
+                                onChange={(value) => {
+                                    setAgreed(value);
+                                    clearFieldError("consent");
+                                }}
+                                error={fieldErrors.consent}
+                            />
+
                             <button
                                 type="submit"
                                 disabled={submitting || googleLoading}
@@ -1048,7 +1068,7 @@ export function OnboardingView({
                                     onClick={handleBack}
                                     className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors duration-150 hover:bg-slate-50"
                                 >
-                                    Back
+                                    {registeredUser ? "Use a different account" : "Back"}
                                 </button>
                                 <button
                                     type="submit"

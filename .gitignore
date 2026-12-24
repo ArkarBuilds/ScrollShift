@@ -12,3 +12,7 @@ dist/
 *.key
 client_secret*.json
 coverage/
+
+# Encrypted database backups contain participant data
+backups/
+*.ssbk

@@ -14,24 +14,37 @@ import { CalendarSection } from "./components/CalendarSection.jsx";
 import { TaskStatusPanel } from "./components/TaskStatusPanel.jsx";
 import { AnalyticsPanel } from "./components/AnalyticsPanel.jsx";
 import { StatusMessage } from "./components/StatusMessage.jsx";
+import { ConsentGate } from "./components/ConsentNotice.jsx";
+import { takeGoogleVerifier } from "./utils/googleBinding.js";
+
+// Set by the extension panel's "Check again", which has to reload the page.
+const RETURN_VIEW_KEY = "scrollshift_return_view";
 
 export default function App({ api = defaultApi } = {}) {
     const [user, setUser] = useState(null);
     const [loadingProfile, setLoadingProfile] = useState(true);
-    const [activeView, setActiveView] = useState("overview");
+    const [activeView, setActiveView] = useState(() => {
+        const saved = sessionStorage.getItem(RETURN_VIEW_KEY);
+        return saved === "practice" ? saved : "overview";
+    });
     const [taskRefreshSignal, setTaskRefreshSignal] = useState(0);
     const [banner, setBanner] = useState("");
     const [pendingGoogleLink, setPendingGoogleLink] = useState(null);
     const [authErrorNotice, setAuthErrorNotice] = useState("");
+    const [errorBanner, setErrorBanner] = useState("");
 
     useEffect(() => {
+        sessionStorage.removeItem(RETURN_VIEW_KEY);
         let googleAuthCode = null;
+        let googleCalendarCode = null;
         if (typeof window !== "undefined") {
             const params = new URLSearchParams(window.location.search);
-            if (params.get("googleConnected") === "true") {
-                setBanner(
-                    "Google Calendar connected successfully. Select your busy calendars below and run sync."
-                );
+            if (params.get("googleCalendarCode")) {
+                googleCalendarCode = params.get("googleCalendarCode");
+                setActiveView("schedule");
+                window.history.replaceState({}, "", window.location.pathname);
+            } else if (params.get("googleCalendarError")) {
+                setErrorBanner("Google Calendar was not connected. Calendar access is optional.");
                 setActiveView("schedule");
                 window.history.replaceState({}, "", window.location.pathname);
             } else if (params.get("googleAuthCode")) {
@@ -46,7 +59,7 @@ export default function App({ api = defaultApi } = {}) {
         }
 
         if (googleAuthCode && typeof api.exchangeGoogleAuthCode === "function") {
-            api.exchangeGoogleAuthCode(googleAuthCode)
+            api.exchangeGoogleAuthCode(googleAuthCode, takeGoogleVerifier())
                 .then((res) => {
                     if (res?.status === "link_required" && res?.linkToken) {
                         setPendingGoogleLink({
@@ -59,12 +72,8 @@ export default function App({ api = defaultApi } = {}) {
                         if (res.authToken) {
                             setStoredAuthToken(res.authToken);
                         }
-                        if (res.user.onboardingCompleted && res.googleConnected) {
-                            setBanner(
-                                res.linkedExistingAccount
-                                    ? "Signed in with Google and linked your Google Calendar."
-                                    : "Signed in with Google. Your Google Calendar is connected."
-                            );
+                        if (res.user.onboardingCompleted) {
+                            setBanner("Signed in with Google.");
                         }
                         setUser(res.user);
                     }
@@ -87,8 +96,17 @@ export default function App({ api = defaultApi } = {}) {
         }
 
         api.getMyProfile()
-            .then((res) => {
+            .then(async (res) => {
                 setUser(res.user);
+                if (!googleCalendarCode) return;
+                try {
+                    await api.completeGoogleCalendar(googleCalendarCode, takeGoogleVerifier());
+                    setBanner(
+                        "Google Calendar connected successfully. Select your busy calendars below and run sync."
+                    );
+                } catch (err) {
+                    setErrorBanner(err?.message || "Could not connect Google Calendar. Please try again.");
+                }
             })
             .catch(() => {
                 clearStoredAuthToken();
@@ -137,10 +155,27 @@ export default function App({ api = defaultApi } = {}) {
         setBanner("");
     };
 
+    const handleAccountDeleted = (userId) => {
+        window.postMessage(
+            { source: "scrollshift-dashboard", type: "EXTENSION_ACCOUNT_DELETED", userId },
+            window.location.origin
+        );
+        clearStoredAuthToken();
+        setUser(null);
+        setActiveView("overview");
+        setBanner("");
+        setAuthErrorNotice("Your account and data were deleted.");
+    };
+
     // Keep the installed Chrome extension automatically bound to the active dashboard user
     // with a dedicated least-privilege `extension`-scoped token across login, reload, and switch.
     useEffect(() => {
-        if (typeof window === "undefined" || !user?.userId || !user?.onboardingCompleted) {
+        if (
+            typeof window === "undefined" ||
+            !user?.userId ||
+            !user?.onboardingCompleted ||
+            user.consentRequired
+        ) {
             return undefined;
         }
 
@@ -190,7 +225,7 @@ export default function App({ api = defaultApi } = {}) {
             cancelled = true;
             window.removeEventListener("message", handleBridgeReady);
         };
-    }, [api, user?.userId, user?.onboardingCompleted]);
+    }, [api, user?.userId, user?.onboardingCompleted, user?.consentRequired]);
 
     useEffect(() => {
         if (!banner) return undefined;
@@ -228,6 +263,18 @@ export default function App({ api = defaultApi } = {}) {
             <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
                 Loading ScrollShift...
             </div>
+        );
+    }
+
+    if (user?.consentRequired) {
+        return (
+            <ConsentGate
+                api={api}
+                onAccepted={(consentVersion) =>
+                    setUser((prev) => ({ ...prev, consentVersion, consentRequired: false }))
+                }
+                onSignOut={handleSignOut}
+            />
         );
     }
 
@@ -275,6 +322,10 @@ export default function App({ api = defaultApi } = {}) {
                     </div>
                 )}
 
+                {errorBanner && (
+                    <StatusMessage variant="error">{errorBanner}</StatusMessage>
+                )}
+
                 {activeView === "overview" && (
                     <OverviewView api={api} user={user} onNavigate={setActiveView} />
                 )}
@@ -300,7 +351,12 @@ export default function App({ api = defaultApi } = {}) {
                 {activeView === "progress" && <AnalyticsPanel api={api} user={user} />}
 
                 {activeView === "profile" && (
-                    <ProfileView api={api} user={user} onUserUpdated={setUser} />
+                    <ProfileView
+                        api={api}
+                        user={user}
+                        onUserUpdated={setUser}
+                        onAccountDeleted={handleAccountDeleted}
+                    />
                 )}
             </main>
         </div>

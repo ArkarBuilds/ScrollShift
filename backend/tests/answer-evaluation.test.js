@@ -439,6 +439,7 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
         });
 
         const onboard = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email: "eval-student@sunway.edu.my",
             displayName: "Eval Student",
             targetDomain: "JavaScript",

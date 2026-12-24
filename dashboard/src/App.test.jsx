@@ -283,6 +283,10 @@ describe("ScrollShift React Dashboard", () => {
         await user.type(screen.getByLabelText(/Email Address/i), "sam@example.com");
         await user.type(screen.getByLabelText(/^Password$/i), "StrongPass123!");
         await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+        expect(screen.getByText(/Accept the privacy notice and research consent/i)).toBeInTheDocument();
+        expect(api.registerUser).not.toHaveBeenCalled();
+        await user.click(screen.getByRole("checkbox", { name: /I have read the privacy notice/i }));
+        await user.click(screen.getByRole("button", { name: /^Continue$/i }));
         expect(
             await screen.findByText(/This email is already associated with an account\. Please log in instead\./i)
         ).toBeInTheDocument();
@@ -297,7 +301,8 @@ describe("ScrollShift React Dashboard", () => {
             email: "new@sunway.edu.my",
             password: "StrongPass123!",
             displayName: "New Student",
-            timezone: "Asia/Singapore"
+            timezone: "Asia/Singapore",
+            consentVersion: "pilot-2026-12-draft1"
         });
 
         // Step 2: Technical learning goals
@@ -410,7 +415,7 @@ describe("ScrollShift React Dashboard", () => {
         expect(
             await screen.findByRole("heading", { name: /What are your technical goals\?/i })
         ).toBeInTheDocument();
-        expect(apiNewGoogle.exchangeGoogleAuthCode).toHaveBeenCalledWith("new-google-code");
+        expect(apiNewGoogle.exchangeGoogleAuthCode).toHaveBeenCalledWith("new-google-code", "");
         unmount();
 
         // 2. Existing email/password user clicking Google -> prompts password ownership confirmation
@@ -1014,7 +1019,7 @@ describe("ScrollShift React Dashboard", () => {
         expect(within(overallSection).getByText("0%")).toBeInTheDocument();
         expect(within(overallSection).getByText("Practice time")).toBeInTheDocument();
         expect(within(overallSection).getByText("0 min")).toBeInTheDocument();
-        expect(within(overallSection).getByText("Workspace launches")).toBeInTheDocument();
+        expect(within(overallSection).getByText("VS Code handoffs")).toBeInTheDocument();
         expect(within(overallSection).getByText("Focus Stamina Index (FSI)")).toBeInTheDocument();
         expect(within(overallSection).getByText("—")).toBeInTheDocument();
         expect(within(overallSection).getByText("Interventions")).toBeInTheDocument();
@@ -1088,6 +1093,7 @@ describe("ScrollShift React Dashboard", () => {
                 taskCompletionRate: 75,
                 practiceTimeMin: 40,
                 workspaceLaunches: 2,
+                workspaceLaunchEligible: 5,
                 focusStaminaIndex: 112.5,
                 interventions: 5,
                 interventionsCompleted: 3,
@@ -1172,7 +1178,7 @@ describe("ScrollShift React Dashboard", () => {
         // Behavioural Improvement shows historical FSI & WLR trends and explicit WLR/intervention denominators
         expect(screen.getByRole("img", { name: /Focus Stamina Index trend across 2 recorded periods/i })).toBeInTheDocument();
         expect(screen.getByRole("img", { name: /Workspace Launch Rate trend across 2 recorded periods/i })).toBeInTheDocument();
-        expect(screen.getByText(/2 of 4 recorded focus sessions led to opening your coding workspace\./i)).toBeInTheDocument();
+        expect(screen.getByText(/VS Code was opened from the post-task screen after 2 of 5 completed interventions\./i)).toBeInTheDocument();
         expect(screen.getByText("3 / 5")).toBeInTheDocument();
 
         // Practice breakdown summary reflects top task type and peak weekday
@@ -1317,13 +1323,13 @@ describe("ScrollShift React Dashboard", () => {
 
         render(<App api={api} />);
         expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
-        expect(screen.getByText("VS Code handoffs triggered")).toBeInTheDocument();
+        expect(screen.getByText("VS Code handoffs")).toBeInTheDocument();
 
         const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
         await user.click(within(desktopNav).getByRole("button", { name: "Progress" }));
 
         expect(await screen.findByRole("heading", { name: /^Your progress$/i })).toBeInTheDocument();
-        expect(screen.getByText("VS Code handoffs triggered")).toBeInTheDocument();
+        expect(screen.getByText("VS Code handoffs")).toBeInTheDocument();
         expect(
             screen.getByText(/1 of 2 VS Code handoff attempts opened externally \(focus session time not yet recorded\)\./i)
         ).toBeInTheDocument();

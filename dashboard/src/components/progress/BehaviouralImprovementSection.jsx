@@ -100,8 +100,8 @@ export function BehaviouralImprovementSection({
     const sessionCount = Number(overall?.sessionCount ?? engagement?.sessionCount) || 0;
     const fsi = overall?.focusStaminaIndex ?? null;
     const wlr = overall?.workspaceLaunchRate ?? null;
-    const workspaceLaunches =
-        Number(overall?.workspaceLaunches ?? engagement?.workspaceLaunchSessions) || 0;
+    const workspaceLaunches = Number(overall?.workspaceLaunches) || 0;
+    const launchEligible = Number(overall?.workspaceLaunchEligible) || 0;
 
     const totalInterventions = Number(overall?.interventions ?? interventions?.total) || 0;
     const interventionsCompleted =
@@ -234,10 +234,10 @@ export function BehaviouralImprovementSection({
                             {formatPercent(wlr)}
                         </p>
                         <p className="mt-2 text-xs leading-relaxed text-slate-600">
-                            {sessionCount > 0
-                                ? `${workspaceLaunches} of ${sessionCount} recorded focus ${
-                                      sessionCount === 1 ? "session" : "sessions"
-                                  } led to opening your coding workspace.`
+                            {launchEligible > 0
+                                ? `VS Code was opened from the post-task screen after ${workspaceLaunches} of ${launchEligible} completed ${
+                                      launchEligible === 1 ? "intervention" : "interventions"
+                                  }.`
                                 : workspaceHandoffs?.totalAttempts > 0
                                   ? `${workspaceHandoffs.apparentlyOpened} of ${
                                         workspaceHandoffs.totalAttempts
@@ -246,7 +246,7 @@ export function BehaviouralImprovementSection({
                                             ? "attempt"
                                             : "attempts"
                                     } opened externally (focus session time not yet recorded).`
-                                  : "Percentage of recorded focus sessions that lead to launching your coding workspace."}
+                                  : "Percentage of completed interventions followed by opening VS Code from the post-task screen."}
                         </p>
                     </div>
 
@@ -262,9 +262,9 @@ export function BehaviouralImprovementSection({
                             />
                         ) : (
                             <p className="mt-4 pt-3 border-t border-slate-100 text-xs leading-relaxed text-slate-500">
-                                {sessionCount > 0
-                                    ? "Trend will appear once workspace launch telemetry spans multiple periods."
-                                    : "Unavailable until focus sessions with workspace launch telemetry are recorded."}
+                                {launchEligible > 0
+                                    ? "Trend will appear once completed interventions span multiple periods."
+                                    : "Unavailable until an intervention has been completed."}
                             </p>
                         )}
                     </div>

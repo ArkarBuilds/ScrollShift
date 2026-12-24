@@ -75,6 +75,9 @@ const MAX_CONSECUTIVE_SYNC_FAILURES = 3;
 const BASE_RETRY_BACKOFF_MS = 5_000;
 const MAX_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 const SYNC_FETCH_TIMEOUT_MS = 8_000;
+// Free-text answers may wait on Gemini. Kept under the 30 s after which Chrome may stop the worker.
+const EVALUATE_FETCH_TIMEOUT_MS = 25_000;
+const UNCONFIRMED_SUBMISSION_KEY = "unconfirmedSubmission";
 const HARD_BLOCK_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -109,6 +112,28 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = SYNC_FETCH_TIMEOU
         return await fetch(url, { ...options, signal: controller.signal });
     } finally {
         clearTimeout(timer);
+    }
+}
+
+// Like fetchWithTimeout, but the limit also covers reading the body. "data" is null if it is not JSON.
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = SYNC_FETCH_TIMEOUT_MS) {
+    const controller = typeof AbortController === "undefined" ? null : new AbortController();
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+        const response = await fetch(url, controller ? { ...options, signal: controller.signal } : options);
+        let data = null;
+        try {
+            data = await response.json();
+        } catch (error) {
+            if (controller?.signal.aborted) {
+                throw error;
+            }
+        }
+        return { response, data };
+    } finally {
+        if (timer !== null) {
+            clearTimeout(timer);
+        }
     }
 }
 
@@ -644,6 +669,7 @@ async function flushPendingActions({ force = false } = {}) {
         }
 
         await savePendingActions(remaining);
+        if (authPaused) setReconnectNeeded(true);
         return {
             flushed,
             remaining: remaining.length,
@@ -749,6 +775,84 @@ async function syncResolvedTaskStatus(taskId, outcome, now) {
         console.error("[Background][TaskVault] Failed to update task status:", taskId, vaultStatus, error);
     }
 }
+
+// ---------------------------------------------------------------------------
+// [Sign-in upkeep] Renew the extension token before it lapses, and say so if it has.
+// ---------------------------------------------------------------------------
+
+function readTokenTimes(token) {
+    try {
+        const part = String(token).split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+        const { iat, exp } = JSON.parse(atob(part));
+        return Number.isFinite(iat) && Number.isFinite(exp) ? { issuedMs: iat * 1000, expiresMs: exp * 1000 } : null;
+    } catch {
+        return null;
+    }
+}
+
+// Queued telemetry is kept either way; the badge tells the participant why it is not uploading.
+function setReconnectNeeded(needed) {
+    if (!chrome.action) return;
+    chrome.action.setBadgeText({ text: needed ? "!" : "" });
+    chrome.action.setBadgeBackgroundColor?.({ color: "#b45309" });
+    chrome.action.setTitle?.({
+        title: needed ? "ScrollShift: sign-in expired. Click to open the dashboard and reconnect." : "ScrollShift"
+    });
+}
+
+async function maintainSession(now = Date.now()) {
+    const config = await loadSyncConfig();
+    const times = config ? readTokenTimes(config.authToken) : null;
+    if (!times) return;
+    if (now >= times.expiresMs) {
+        setReconnectNeeded(true);
+        return;
+    }
+    // Renew from half way through the token's life.
+    if (now < times.issuedMs + (times.expiresMs - times.issuedMs) / 2) return;
+
+    const { response, data } = await fetchJsonWithTimeout(`${config.backendUrl}/api/auth/renew`, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${config.authToken}` }
+    });
+    if (response.status === 401 || response.status === 403) {
+        setReconnectNeeded(true);
+        return;
+    }
+    if (!response.ok || !data?.authToken) return;
+    const stored = (await chrome.storage.local.get(SYNC_CONFIG_KEY))[SYNC_CONFIG_KEY];
+    // Do not overwrite an account switch or disconnect that happened meanwhile.
+    if (stored?.authToken !== config.authToken) return;
+    await chrome.storage.local.set({ [SYNC_CONFIG_KEY]: { ...stored, authToken: data.authToken } });
+    setReconnectNeeded(false);
+}
+
+/** The account was deleted on the server: remove what this browser still holds for it. */
+async function forgetDeletedAccount(userId) {
+    const config = await loadSyncConfig();
+    if (config?.userId === userId) {
+        await clearUserScopedExtensionState({ clearConfig: true, preservePendingForUserId: userId });
+        await chrome.storage.local.set({ [EVENT_LOG_KEY]: [] });
+    }
+    await withSyncQueueLock(async () => {
+        const byUser = await loadPendingActionsByUser();
+        delete byUser[userId];
+        await savePendingActionsByUser(byUser);
+        await savePendingActions((await loadPendingActions()).filter((item) => item.userId !== userId));
+        const held = (await chrome.storage.local.get(QUARANTINED_ACTIONS_KEY))[QUARANTINED_ACTIONS_KEY];
+        if (Array.isArray(held)) {
+            await chrome.storage.local.set({
+                [QUARANTINED_ACTIONS_KEY]: held.filter((item) => item.userId !== userId)
+            });
+        }
+    });
+    setReconnectNeeded(false);
+}
+
+chrome.action?.onClicked?.addListener(() => {
+    const [dashboard] = ALLOWED_DASHBOARD_ORIGINS;
+    if (dashboard) chrome.tabs.create({ url: dashboard });
+});
 
 // ---------------------------------------------------------------------------
 // [Sync Config & Schedule Cache] User identity, schedule sync & notifications
@@ -952,7 +1056,7 @@ async function syncScheduleFromBackend() {
     const fromIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
     try {
-        const response = await fetch(
+        const { response, data } = await fetchJsonWithTimeout(
             `${syncConfig.backendUrl}/api/schedule?from=${encodeURIComponent(fromIso)}`,
             {
                 method: "GET",
@@ -968,7 +1072,9 @@ async function syncScheduleFromBackend() {
             return { status: "sync_failed", httpStatus: response.status, preservedCache: true };
         }
 
-        const data = await response.json();
+        if (!data) {
+            throw new Error("Schedule response was not valid JSON");
+        }
         const cache = buildScheduleCache({
             userId: syncConfig.userId,
             timezone: data?.timezone || null,
@@ -1081,28 +1187,56 @@ async function recordHardBlockTelemetry({ feedType, commitment, displayed = true
 
 // Fetches available Gemini-generated micro-tasks asynchronously from the WP2 backend
 // and authoritatively reconciles IndexedDB against PostgreSQL.
+// Quick retries after an empty or failed sync, so recovery does not wait for the 15-minute alarm.
+// The attempt count is stored because Chrome may stop the worker between retries.
+const REPLENISHMENT_RETRY_ALARM = "scrollshift_replenishment_retry";
+const REPLENISHMENT_RETRY_KEY = "replenishmentRetry";
+const REPLENISHMENT_RETRY_DELAYS_MS = [3500, 10_000, 30_000, 60_000, 120_000];
+// With tasks still cached there is no hurry: just the first two, to pick up a batch being generated.
+const MAX_TOP_UP_RETRIES = 2;
+const MIN_ALARM_DELAY_MS = 30_000;
 let replenishmentRetryTimer = null;
-let replenishmentRetryCount = 0;
-const MAX_REPLENISHMENT_SYNC_RETRIES = 2;
-const REPLENISHMENT_SYNC_RETRY_MS = 3500;
 
-function clearReplenishmentSyncRetry() {
+async function clearReplenishmentSyncRetry() {
     if (replenishmentRetryTimer !== null) {
         clearTimeout(replenishmentRetryTimer);
         replenishmentRetryTimer = null;
     }
-    replenishmentRetryCount = 0;
+    chrome.alarms?.clear?.(REPLENISHMENT_RETRY_ALARM);
+    await chrome.storage.local.set({ [REPLENISHMENT_RETRY_KEY]: null });
 }
 
-function scheduleReplenishmentSyncRetry() {
-    if (replenishmentRetryTimer !== null || replenishmentRetryCount >= MAX_REPLENISHMENT_SYNC_RETRIES) {
+async function scheduleReplenishmentSyncRetry({ fromRetry, maxAttempts = REPLENISHMENT_RETRY_DELAYS_MS.length }) {
+    const stored = await chrome.storage.local.get(REPLENISHMENT_RETRY_KEY);
+    const retry = stored[REPLENISHMENT_RETRY_KEY];
+    const now = Date.now();
+    // A sync from elsewhere joins the pending retry; once none is pending it starts a fresh series.
+    if (replenishmentRetryTimer !== null || (!fromRetry && retry?.nextAt > now)) {
         return;
     }
-    replenishmentRetryCount += 1;
+    const attempt = fromRetry ? retry?.attempt || 0 : 0;
+    if (attempt >= maxAttempts) {
+        return;
+    }
+    const delayMs = REPLENISHMENT_RETRY_DELAYS_MS[attempt];
+    await chrome.storage.local.set({
+        [REPLENISHMENT_RETRY_KEY]: { attempt: attempt + 1, nextAt: now + delayMs }
+    });
+    if (delayMs >= MIN_ALARM_DELAY_MS && chrome.alarms) {
+        chrome.alarms.create(REPLENISHMENT_RETRY_ALARM, { when: now + delayMs });
+        return;
+    }
     replenishmentRetryTimer = setTimeout(() => {
         replenishmentRetryTimer = null;
         prefetchTasksFromBackend(null, { fromRetry: true }).catch(() => {});
-    }, REPLENISHMENT_SYNC_RETRY_MS);
+    }, delayMs);
+}
+
+async function retryIfNoCachedTask(syncConfig, fromRetry) {
+    const cached = await getAvailableTask({ userId: syncConfig.userId, allowSeedFallback: false });
+    if (!cached) {
+        await scheduleReplenishmentSyncRetry({ fromRetry });
+    }
 }
 
 async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false } = {}) {
@@ -1123,7 +1257,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false
     await flushPendingActions({ force: true }).catch(() => {});
 
     try {
-        const response = await fetch(`${syncConfig.backendUrl}/api/tasks/sync`, {
+        const { response, data } = await fetchJsonWithTimeout(`${syncConfig.backendUrl}/api/tasks/sync`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -1134,10 +1268,15 @@ async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false
 
         if (!response.ok) {
             console.warn("[Background][TaskVault] Backend sync failed with HTTP", response.status);
+            if (classifyHttpStatus(response.status) === "retryable") {
+                await retryIfNoCachedTask(syncConfig, fromRetry);
+            }
             return { status: "sync_failed", httpStatus: response.status, inserted: 0, updated: 0, skipped: 0 };
         }
 
-        const data = await response.json();
+        if (!data) {
+            throw new Error("Task sync response was not valid JSON");
+        }
         const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
         const availableTaskIds = Array.isArray(data?.availableTaskIds) ? data.availableTaskIds : null;
         const resolvedTasks = Array.isArray(data?.resolvedTasks) ? data.resolvedTasks : [];
@@ -1182,6 +1321,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false
             }));
 
         if (eligibleTasks.length === 0) {
+            await scheduleReplenishmentSyncRetry({ fromRetry });
             return {
                 status: "synced",
                 inserted: 0,
@@ -1191,10 +1331,10 @@ async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false
             };
         }
 
-        if (data?.replenishmentInProgress) {
-            scheduleReplenishmentSyncRetry();
-        } else if (fromRetry || eligibleTasks.length > 0) {
-            clearReplenishmentSyncRetry();
+        if (data.replenishmentInProgress) {
+            await scheduleReplenishmentSyncRetry({ fromRetry, maxAttempts: MAX_TOP_UP_RETRIES });
+        } else {
+            await clearReplenishmentSyncRetry();
         }
 
         const summary = await upsertTasks(eligibleTasks, { source: TASK_SOURCE.BACKEND, now });
@@ -1205,6 +1345,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false
         return { status: "synced", ...summary, ...reconcileSummary };
     } catch (error) {
         console.warn("[Background][TaskVault] Offline or unreachable backend during prefetch:", error);
+        await retryIfNoCachedTask(syncConfig, fromRetry).catch(() => {});
         return { status: "offline", inserted: 0, updated: 0, skipped: 0 };
     }
 }
@@ -1364,7 +1505,7 @@ async function handleFeedEntered(message, tabId) {
             session: state.session ? structuredClone(state.session) : null,
             activeTabs: {
                 ...(state.activeTabs ? structuredClone(state.activeTabs) : {}),
-                [String(tabId)]: { feedType: message.feedType, lastSeenAt: now }
+                [String(tabId)]: { feedType: message.feedType, lastSeenAt: now, measuring: false }
             },
             reflectionStreak: state.reflectionStreak
                 ? { ...structuredClone(state.reflectionStreak), lastTickAt: null }
@@ -1404,7 +1545,9 @@ async function handleFeedEntered(message, tabId) {
         candidateTask: null,
         newSessionId,
         reflectionConfig: preProgression.reflection,
-        newReflectionId
+        newReflectionId,
+        focused: message.focused,
+        overlayOpen: message.overlayOpen
     });
 
     let result = preview;
@@ -1419,7 +1562,9 @@ async function handleFeedEntered(message, tabId) {
             feedType: message.feedType,
             now,
             candidateTask: selected.task,
-            newSessionId
+            newSessionId,
+            focused: message.focused,
+            overlayOpen: message.overlayOpen
         });
     } else if (
         preview.decision.resumed &&
@@ -1664,6 +1809,35 @@ async function syncTelemetrySessionToBackendOrQueue(payload) {
     }
 }
 
+// While time is being counted, send T1 in chunks of a minute or more. As soon as counting pauses,
+// send what was measured, so one record never stretches across a period that was not counted.
+function drainMeasuredT1(state, now) {
+    return drainPendingT1Telemetry(state, {
+        minDurationMs: canMeasureFeedTime(state) ? 60_000 : 1000,
+        now
+    });
+}
+
+async function handleFeedAttention(message, tabId) {
+    const now = Date.now();
+    const result = recordFeedAttention(await loadSessionState(), {
+        tabId,
+        focused: message.focused,
+        overlayOpen: message.overlayOpen,
+        now
+    });
+    if (!result.registered) {
+        return { registered: false };
+    }
+
+    const drainedT1 = drainMeasuredT1(result.state, now);
+    await saveSessionState(drainedT1.state);
+    if (drainedT1.sessionPayload) {
+        await syncTelemetrySessionToBackendOrQueue(drainedT1.sessionPayload);
+    }
+    return { registered: true };
+}
+
 async function handleFeedHeartbeat(message, tabId) {
     const now = Date.now();
     const [state, enforcement, syncConfig] = await Promise.all([
@@ -1707,10 +1881,12 @@ async function handleFeedHeartbeat(message, tabId) {
         feedType: message.feedType,
         now,
         reflectionConfig: progression.reflection,
-        newReflectionId: crypto.randomUUID()
+        newReflectionId: crypto.randomUUID(),
+        focused: message.focused,
+        overlayOpen: message.overlayOpen
     });
 
-    const drainedT1 = drainPendingT1Telemetry(result.state, { minDurationMs: 60_000, now });
+    const drainedT1 = drainMeasuredT1(result.state, now);
     await saveSessionState(drainedT1.state);
 
     if (drainedT1.sessionPayload) {
@@ -2061,6 +2237,31 @@ async function finalizeCompletedTaskLocally({
     return result;
 }
 
+// Submissions still waiting for the backend, so one answer is never sent twice at once.
+const pendingSubmissions = new Map();
+
+function submitTaskAnswer(message, senderTabId) {
+    const taskId = String(message.taskId);
+    const answer = String(message.submittedAnswer ?? "").trim();
+    const running = pendingSubmissions.get(taskId);
+    if (running) {
+        return running.answer === answer
+            ? running.promise
+            : Promise.resolve({
+                  ok: true,
+                  outcome: "uncertain",
+                  isCorrect: false,
+                  feedback: "Still checking your previous answer. Please wait a moment."
+              });
+    }
+    const promise = handleSubmitTaskAnswer(message, senderTabId).finally(() =>
+        pendingSubmissions.delete(taskId)
+    );
+    pendingSubmissions.set(taskId, { answer, promise });
+    return promise;
+}
+
+// Only local reads and writes hold the session lock; the backend request runs outside it.
 async function handleSubmitTaskAnswer(message, senderTabId) {
     const submittedAnswer = typeof message.submittedAnswer === "string"
         ? message.submittedAnswer.trim()
@@ -2079,172 +2280,229 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
 
     const now = Date.now();
 
-    // Never allow submitting a micro-task answer to bypass an active Allocated hard-block.
-    const enforcement = await getCurrentScheduleEnforcement(now);
-    if (enforcement.hardBlock) {
-        return {
-            ok: false,
-            outcome: "hard_blocked",
-            isCorrect: false,
-            hardBlock: true,
-            commitment: enforcement.commitment,
-            feedback: "This period is reserved for your scheduled commitment."
-        };
-    }
+    const prepared = await withSessionLock(async () => {
+        // Never allow submitting a micro-task answer to bypass an active Allocated hard-block.
+        const enforcement = await getCurrentScheduleEnforcement(now);
+        if (enforcement.hardBlock) {
+            return {
+                reply: {
+                    ok: false,
+                    outcome: "hard_blocked",
+                    isCorrect: false,
+                    hardBlock: true,
+                    commitment: enforcement.commitment,
+                    feedback: "This period is reserved for your scheduled commitment."
+                }
+            };
+        }
 
-    const state = await loadSessionState();
-    const isBackendUuid = typeof taskId === "string" && UUID_PATTERN.test(taskId);
+        const state = await loadSessionState();
+        if (!(typeof taskId === "string" && UUID_PATTERN.test(taskId))) {
+            return { reply: await evaluateLocalTaskAnswer({ state, sessionId, taskId, submittedAnswer, senderTabId, now }) };
+        }
 
-    // Compute latency from when the intervention was presented in this session.
-    const presentedAt = state?.session?.intervention?.presentedAt;
-    const responseLatencyMs = Number.isFinite(presentedAt) ? Math.max(0, now - presentedAt) : null;
-
-    if (isBackendUuid) {
         const syncConfig = await loadSyncConfig();
         if (!syncConfig || typeof fetch !== "function") {
             return {
-                ok: true,
-                outcome: "uncertain",
-                isCorrect: false,
-                feedback:
-                    "Connect ScrollShift in your dashboard to verify this exercise, or dismiss to continue."
-            };
-        }
-
-        try {
-            const response = await fetch(
-                `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/evaluate`,
-                {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Authorization": `Bearer ${syncConfig.authToken}`
-                    },
-                    body: JSON.stringify({
-                        submittedAnswer,
-                        source: "extension",
-                        targetUrl: message.feedType || state?.session?.feedType || "TARGET_FEED",
-                        responseLatencyMs
-                    })
-                }
-            );
-
-            let data = {};
-            try {
-                data = await response.json();
-            } catch {
-                data = {};
-            }
-
-            if (response.status === 409) {
-                const code = data?.error?.code;
-                const resolvedStatus =
-                    code === "TASK_ALREADY_COMPLETED"
-                        ? INTERVENTION_STATUS.COMPLETED
-                        : INTERVENTION_STATUS.DISMISSED;
-                await syncResolvedTaskStatus(taskId, resolvedStatus, now);
-                const resolution = resolveIntervention(state, {
-                    sessionId,
-                    taskId,
-                    outcome: resolvedStatus,
-                    now
-                });
-                if (resolution.accepted) {
-                    await saveSessionState(resolution.state);
-                }
-                return {
-                    ok: false,
-                    outcome: "already_resolved",
-                    isCorrect: false,
-                    feedback: data?.error?.message || "This exercise has already been resolved."
-                };
-            }
-
-            if (!response.ok) {
-                return {
+                reply: {
                     ok: true,
                     outcome: "uncertain",
                     isCorrect: false,
-                    feedback: "We couldn't verify your answer right now. Please try again in a moment."
-                };
-            }
-
-            if (data.isCorrect === true) {
-                const progression = resolveProgressionProfile({
-                    shapingWeek: data.shapingWeek ?? syncConfig.shapingWeek,
-                    backendProfile: data.shapingWeekProfile || syncConfig.shapingWeekProfile
-                });
-                const shapingWeek = progression.week;
-                await saveSyncConfig({
-                    backendUrl: syncConfig.backendUrl,
-                    userId: syncConfig.userId,
-                    shapingWeek,
-                    shapingWeekProfile: progression
-                });
-                const targetWorkspaceUri = data.targetWorkspaceUri || "vscode://";
-                const requirePostTaskChoice = Boolean(
-                    progression.postTaskRouting?.persistChoiceAcrossReload
-                );
-                await finalizeCompletedTaskLocally({
-                    state,
-                    sessionId,
-                    taskId,
-                    senderTabId,
-                    now,
-                    requirePostTaskChoice,
-                    shapingWeek,
-                    postTaskData: {
-                        feedback: data.feedback || "Correct! Micro-task completed.",
-                        explanation: data.explanation ?? null,
-                        reflectionPrompt: data.reflectionPrompt ?? null,
-                        targetWorkspaceUri,
-                        progression
-                    }
-                });
-                notifyOpenDashboardTabs({
-                    type: "EXTENSION_TASK_RESOLVED_IN_BROWSER",
-                    taskId,
-                    status: "completed"
-                });
-                // Proactively pull replenished tasks from PostgreSQL in the background.
-                prefetchTasksFromBackend().catch(() => {});
-                return {
-                    ok: true,
-                    outcome: "correct",
-                    isCorrect: true,
-                    shapingWeek,
-                    progression,
-                    workspaceTransitionMode:
-                        data.workspaceTransitionMode || progression.workspaceTransitionMode,
-                    targetWorkspaceUri,
-                    attemptCount: data.attemptCount ?? null,
-                    feedback: data.feedback || "Correct! Micro-task completed.",
-                    explanation: data.explanation ?? null,
-                    reflectionPrompt: data.reflectionPrompt ?? null
-                };
-            }
-
-            return {
-                ok: true,
-                outcome: data.outcome || "incorrect",
-                isCorrect: false,
-                attemptCount: data.attemptCount ?? null,
-                feedback: data.feedback || "Not quite — try again or dismiss to continue.",
-                explanation: null,
-                reflectionPrompt: null
+                    feedback:
+                        "Connect ScrollShift in your dashboard to verify this exercise, or dismiss to continue."
+                }
             };
-        } catch (error) {
-            console.warn("[Background][Evaluate] Could not reach backend to evaluate answer:", error);
+        }
+
+        // Kept until the backend answers, so a timeout (or a stopped worker) after the server has
+        // already accepted the answer can still be recognised as this submission on retry.
+        const stored = await chrome.storage.local.get(UNCONFIRMED_SUBMISSION_KEY);
+        const saved = stored[UNCONFIRMED_SUBMISSION_KEY];
+        const unconfirmed =
+            saved?.userId === syncConfig.userId && saved.taskId === taskId && saved.sessionId === sessionId
+                ? saved
+                : null;
+        if (!unconfirmed) {
+            await chrome.storage.local.set({
+                [UNCONFIRMED_SUBMISSION_KEY]: { userId: syncConfig.userId, taskId, sessionId, submittedAt: now }
+            });
+        }
+
+        // Latency from when the intervention was presented in this session.
+        const presentedAt = state?.session?.intervention?.presentedAt;
+        return {
+            syncConfig,
+            unconfirmed,
+            feedType: message.feedType || state?.session?.feedType || "TARGET_FEED",
+            responseLatencyMs: Number.isFinite(presentedAt) ? Math.max(0, now - presentedAt) : null
+        };
+    });
+
+    if (prepared.reply) {
+        return prepared.reply;
+    }
+
+    let response;
+    let data;
+    try {
+        ({ response, data } = await fetchJsonWithTimeout(
+            `${prepared.syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/evaluate`,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": `Bearer ${prepared.syncConfig.authToken}`
+                },
+                body: JSON.stringify({
+                    submittedAnswer,
+                    source: "extension",
+                    targetUrl: prepared.feedType,
+                    responseLatencyMs: prepared.responseLatencyMs
+                })
+            },
+            EVALUATE_FETCH_TIMEOUT_MS
+        ));
+    } catch (error) {
+        console.warn("[Background][Evaluate] Could not reach backend to evaluate answer:", error);
+        return {
+            ok: true,
+            outcome: "uncertain",
+            isCorrect: false,
+            feedback:
+                "Could not reach ScrollShift to verify your answer right now. Please try again or dismiss to continue."
+        };
+    }
+
+    return withSessionLock(() =>
+        applyEvaluation({ prepared, response, data: data || {}, taskId, sessionId, senderTabId, now })
+    );
+}
+
+async function applyEvaluation({ prepared, response, data, taskId, sessionId, senderTabId, now }) {
+    // Reload: the session and account may have changed while the request was in flight.
+    const [syncConfig, state] = await Promise.all([loadSyncConfig(), loadSessionState()]);
+    if (!syncConfig || syncConfig.userId !== prepared.syncConfig.userId) {
+        return {
+            ok: true,
+            outcome: "uncertain",
+            isCorrect: false,
+            feedback: "Your ScrollShift account changed while this answer was being checked."
+        };
+    }
+
+    if (response.ok || response.status === 409 || response.status === 404) {
+        await chrome.storage.local.set({ [UNCONFIRMED_SUBMISSION_KEY]: null });
+    }
+
+    let completion = response.ok && data.isCorrect === true ? data : null;
+    let completedAt = now;
+
+    if (response.status === 409) {
+        const code = data.error?.code;
+        if (code === "TASK_ALREADY_COMPLETED" && prepared.unconfirmed) {
+            // An earlier attempt reached the server but its reply never arrived: finish it now.
+            completion = { feedback: "Your earlier answer was accepted. Micro-task completed." };
+            completedAt = prepared.unconfirmed.submittedAt;
+        } else {
+            const resolvedStatus =
+                code === "TASK_ALREADY_COMPLETED"
+                    ? INTERVENTION_STATUS.COMPLETED
+                    : INTERVENTION_STATUS.DISMISSED;
+            await syncResolvedTaskStatus(taskId, resolvedStatus, now);
+            const resolution = resolveIntervention(state, {
+                sessionId,
+                taskId,
+                outcome: resolvedStatus,
+                now
+            });
+            if (resolution.accepted) {
+                await saveSessionState(resolution.state);
+            }
             return {
-                ok: true,
-                outcome: "uncertain",
+                ok: false,
+                outcome: "already_resolved",
                 isCorrect: false,
-                feedback:
-                    "Could not reach ScrollShift to verify your answer right now. Please try again or dismiss to continue."
+                feedback: data.error?.message || "This exercise has already been resolved."
             };
         }
     }
 
+    if (!response.ok && !completion) {
+        return {
+            ok: true,
+            outcome: "uncertain",
+            isCorrect: false,
+            feedback: "We couldn't verify your answer right now. Please try again in a moment."
+        };
+    }
+
+    if (completion) {
+        const progression = resolveProgressionProfile({
+            shapingWeek: completion.shapingWeek ?? syncConfig.shapingWeek,
+            backendProfile: completion.shapingWeekProfile || syncConfig.shapingWeekProfile
+        });
+        const shapingWeek = progression.week;
+        await saveSyncConfig({
+            backendUrl: syncConfig.backendUrl,
+            userId: syncConfig.userId,
+            shapingWeek,
+            shapingWeekProfile: progression
+        });
+        const targetWorkspaceUri = completion.targetWorkspaceUri || "vscode://";
+        const requirePostTaskChoice = Boolean(
+            progression.postTaskRouting?.persistChoiceAcrossReload
+        );
+        await finalizeCompletedTaskLocally({
+            state,
+            sessionId,
+            taskId,
+            senderTabId,
+            now: completedAt,
+            requirePostTaskChoice,
+            shapingWeek,
+            postTaskData: {
+                feedback: completion.feedback || "Correct! Micro-task completed.",
+                explanation: completion.explanation ?? null,
+                reflectionPrompt: completion.reflectionPrompt ?? null,
+                targetWorkspaceUri,
+                progression
+            }
+        });
+        notifyOpenDashboardTabs({
+            type: "EXTENSION_TASK_RESOLVED_IN_BROWSER",
+            taskId,
+            status: "completed"
+        });
+        // Proactively pull replenished tasks from PostgreSQL in the background.
+        prefetchTasksFromBackend().catch(() => {});
+        return {
+            ok: true,
+            outcome: "correct",
+            isCorrect: true,
+            shapingWeek,
+            progression,
+            workspaceTransitionMode:
+                completion.workspaceTransitionMode || progression.workspaceTransitionMode,
+            targetWorkspaceUri,
+            attemptCount: completion.attemptCount ?? null,
+            feedback: completion.feedback || "Correct! Micro-task completed.",
+            explanation: completion.explanation ?? null,
+            reflectionPrompt: completion.reflectionPrompt ?? null
+        };
+    }
+
+    return {
+        ok: true,
+        outcome: data.outcome || "incorrect",
+        isCorrect: false,
+        attemptCount: data.attemptCount ?? null,
+        feedback: data.feedback || "Not quite — try again or dismiss to continue.",
+        explanation: null,
+        reflectionPrompt: null
+    };
+}
+
+async function evaluateLocalTaskAnswer({ state, sessionId, taskId, submittedAnswer, senderTabId, now }) {
     // Offline bundled seed task (standalone unconfigured fallback only): deterministic exact option check.
     let localTask = null;
     try {
@@ -2613,6 +2871,8 @@ function handleDashboardBridgeMessage(message, sendResponse) {
                 authToken: incomingAuthToken
             });
 
+            setReconnectNeeded(false);
+
             // Restore any pending telemetry previously generated by this exact account.
             await restorePendingActionsForUser(incomingUserId);
 
@@ -2665,9 +2925,17 @@ function handleDashboardBridgeMessage(message, sendResponse) {
                 clearConfig: true,
                 preservePendingForUserId: existingConfig?.userId || null
             });
+            setReconnectNeeded(false);
             await reconcileActiveFeedTabsWithSchedule();
             sendResponse({ ok: true, connected: false });
         })().catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    if (message.type === "ACCOUNT_DELETED") {
+        forgetDeletedAccount(String(message.userId || ""))
+            .then(() => sendResponse({ ok: true, connected: false }))
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
         return true;
     }
 
@@ -2768,6 +3036,15 @@ function handleDashboardBridgeMessage(message, sendResponse) {
     return false;
 }
 
+function respondWith(promise, type, sendResponse) {
+    promise
+        .then((response) => sendResponse(response))
+        .catch((error) => {
+            console.error("[Background][Session] Failed to handle", type, error);
+            sendResponse({ error: String(error) });
+        });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || typeof message.type !== "string") {
         return false;
@@ -2776,6 +3053,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (
         (message.type === "CONFIGURE_SYNC" ||
             message.type === "DISCONNECT_SYNC" ||
+            message.type === "ACCOUNT_DELETED" ||
             message.type === "SYNC_TASKS_NOW" ||
             message.type === "SYNC_SCHEDULE_NOW" ||
             message.type === "TASK_STATUS_UPDATED" ||
@@ -2791,6 +3069,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return false;
     }
 
+    // Takes the session lock itself, only around its local steps.
+    if (message.type === "SUBMIT_TASK_ANSWER") {
+        respondWith(submitTaskAnswer(message, tabId), message.type, sendResponse);
+        return true;
+    }
+
     let work;
 
     switch (message.type) {
@@ -2799,6 +3083,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
         case "FEED_HEARTBEAT":
             work = () => handleFeedHeartbeat(message, tabId);
+            break;
+        case "FEED_ATTENTION":
+            work = () => handleFeedAttention(message, tabId);
             break;
         case "FEED_EXITED":
             work = () => handleFeedExited(tabId);
@@ -2811,9 +3098,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     displayed: message.displayed !== false,
                     now: Date.now()
                 });
-            break;
-        case "SUBMIT_TASK_ANSWER":
-            work = () => handleSubmitTaskAnswer(message, tabId);
             break;
         case "TASK_COMPLETED":
         case "TASK_DISMISSED":
@@ -2833,12 +3117,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return false;
     }
 
-    withSessionLock(work)
-        .then((response) => sendResponse(response))
-        .catch((error) => {
-            console.error("[Background][Session] Failed to handle", message.type, error);
-            sendResponse({ error: String(error) });
-        });
+    // A dismissal pressed while its answer is being checked is applied after the result, as before.
+    const submission = /^TASK_(COMPLETED|DISMISSED|BYPASSED)$/.test(message.type)
+        ? pendingSubmissions.get(String(message.taskId))
+        : null;
+    respondWith(
+        submission
+            ? submission.promise.catch(() => {}).then(() => withSessionLock(work))
+            : withSessionLock(work),
+        message.type,
+        sendResponse
+    );
 
     // Keep the message channel open for the async response.
     return true;
@@ -2861,15 +3150,23 @@ if (chrome.alarms) {
 
     if (chrome.runtime.onStartup) {
         chrome.runtime.onStartup.addListener(() => {
-            Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch(() => {});
+            maintainSession().catch(() => {})
+                .then(() => Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]))
+                .catch(() => {});
         });
     }
 
     chrome.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name === REPLENISHMENT_RETRY_ALARM) {
+            prefetchTasksFromBackend(null, { fromRetry: true }).catch(() => {});
+            return;
+        }
         if (alarm?.name === TASK_PREFETCH_ALARM) {
-            Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch((error) => {
-                console.warn("[Background][TaskVault] Periodic sync error:", error);
-            });
+            maintainSession().catch(() => {})
+                .then(() => Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]))
+                .catch((error) => {
+                    console.warn("[Background][TaskVault] Periodic sync error:", error);
+                });
         }
     });
 }

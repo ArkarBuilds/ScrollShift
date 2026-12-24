@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BOUND, VERIFIER } from "./helpers/oauth-binding.js";
 import { createApp } from "../src/app.js";
 import { hashPassword, verifyPassword } from "../src/utils/password.js";
 import { createTestDatabase } from "./helpers/test-db.js";
@@ -97,6 +98,13 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         await db.close();
     });
 
+    // Callback redirect followed by the dashboard's code exchange.
+    async function signIn(code, state) {
+        const callback = await request(app).get("/api/auth/google/callback").query({ code, state });
+        const authCode = new URL(callback.headers.location).searchParams.get("googleAuthCode");
+        return request(app).post("/api/auth/google/exchange").send({ code: authCode, verifier: VERIFIER });
+    }
+
     it("supports email/password registration, blocks duplicates & email-only lookup, validates login, and hides password_hash", async () => {
         // Weak password rejected
         const weakRes = await request(app).post("/api/users/register").send({
@@ -187,19 +195,17 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         expect(completeRes.body.user).not.toHaveProperty("password_hash");
     });
 
-    it("supports new Google Sign-Up (nullable password_hash + auto Calendar connect), onboarding completion, and returning Google login", async () => {
+    it("supports new Google Sign-Up (nullable password_hash with identity scopes only), onboarding completion, and returning Google login", async () => {
         // 1. Start unauthenticated Google Sign-In / Sign-Up
-        const startRes = await request(app)
-            .get("/api/auth/google/start")
-            .query({ returnTo: "http://localhost:5173/" });
+        const startRes = await request(app).get("/api/auth/google/start").query(BOUND);
         expect(startRes.status).toBe(200);
         const authUrl = new URL(startRes.body.authorizationUrl);
         expect(authUrl.searchParams.get("scope")).toContain("openid");
         expect(authUrl.searchParams.get("scope")).toContain("email");
-        expect(authUrl.searchParams.get("scope")).toContain("calendar.readonly");
+        expect(authUrl.searchParams.get("scope")).not.toContain("calendar");
         const state = authUrl.searchParams.get("state");
 
-        // 2. Callback creates new Google user + stores encrypted calendar tokens + redirects with single-use googleAuthCode
+        // 2. Callback creates new Google user (no Google tokens stored) + redirects with single-use googleAuthCode
         const cbRes = await request(app)
             .get("/api/auth/google/callback")
             .query({ code: "mock-google-code-1", state });
@@ -213,10 +219,10 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         // 3. Exchange single-use googleAuthCode for user profile + signed authToken
         const exchangeRes = await request(app)
             .post("/api/auth/google/exchange")
-            .send({ code: authCode });
+            .send({ code: authCode, verifier: VERIFIER });
         expect(exchangeRes.status).toBe(200);
         expect(exchangeRes.body.status).toBe("authenticated");
-        expect(exchangeRes.body.googleConnected).toBe(true);
+        expect(exchangeRes.body.googleConnected).toBe(false);
         expect(exchangeRes.body.isNewUser).toBe(true);
         expect(exchangeRes.body.user.email).toBe("google.student@sunway.edu.my");
         expect(exchangeRes.body.user.onboardingCompleted).toBe(false);
@@ -230,10 +236,10 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         // Replaying consumed googleAuthCode fails
         const replayRes = await request(app)
             .post("/api/auth/google/exchange")
-            .send({ code: authCode });
+            .send({ code: authCode, verifier: VERIFIER });
         expect(replayRes.status).toBe(401);
 
-        // Verify password_hash is NULL in PostgreSQL and Google Calendar is connected
+        // Verify password_hash is NULL and signing in did not connect Google Calendar
         const dbCheck = await db.query(
             `SELECT password_hash, google_sub FROM users WHERE user_id = $1`,
             [googleUserId]
@@ -245,7 +251,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
             .get("/api/auth/google/status")
             .set("Authorization", `Bearer ${googleAuthToken}`);
         expect(calStatus.status).toBe(200);
-        expect(calStatus.body.connected).toBe(true);
+        expect(calStatus.body.connected).toBe(false);
 
         // Google-only user cannot log in with email+password
         const passLoginRes = await request(app).post("/api/users/login").send({
@@ -270,11 +276,9 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         expect(finishOnboarding.body.user.onboardingCompleted).toBe(true);
 
         // 5. Returning Google login matches existing user without creating duplicate
-        const startRes2 = await request(app).get("/api/auth/google/start");
+        const startRes2 = await request(app).get("/api/auth/google/start").query(BOUND);
         const state2 = new URL(startRes2.body.authorizationUrl).searchParams.get("state");
-        const cbRes2 = await request(app)
-            .get("/api/auth/google/callback")
-            .query({ code: "mock-google-code-2", state: state2 });
+        const cbRes2 = await signIn("mock-google-code-2", state2);
         expect(cbRes2.status).toBe(200);
         expect(cbRes2.body.status).toBe("authenticated");
         expect(cbRes2.body.isNewUser).toBe(false);
@@ -319,9 +323,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
             });
 
         // 2. Click Continue with Google using the same verified email -> requires ownership confirmation
-        const startRes = await request(app)
-            .get("/api/auth/google/start")
-            .query({ returnTo: "http://localhost:5173/" });
+        const startRes = await request(app).get("/api/auth/google/start").query(BOUND);
         const state = new URL(startRes.body.authorizationUrl).searchParams.get("state");
 
         const cbRes = await request(app)
@@ -332,7 +334,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
 
         const exchangeRes = await request(app)
             .post("/api/auth/google/exchange")
-            .send({ code: authCode });
+            .send({ code: authCode, verifier: VERIFIER });
         expect(exchangeRes.status).toBe(200);
         expect(exchangeRes.body.status).toBe("link_required");
         expect(exchangeRes.body.email).toBe(email);
@@ -351,19 +353,19 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
             .send({ linkToken, password: "WrongPassword!" });
         expect(wrongConfirm.status).toBe(401);
 
-        // 4. Correct password verifies ownership, links google_sub & Google Calendar onto the SAME user_id
+        // 4. Correct password verifies ownership, links google_sub (not Calendar) onto the SAME user_id
         const confirmRes = await request(app)
             .post("/api/auth/google/link")
             .send({ linkToken, password });
         expect(confirmRes.status).toBe(200);
         expect(confirmRes.body.status).toBe("linked");
-        expect(confirmRes.body.googleConnected).toBe(true);
+        expect(confirmRes.body.googleConnected).toBe(false);
         expect(confirmRes.body.user.userId).toBe(originalUserId);
         expect(confirmRes.body.user.googleLinked).toBe(true);
         expect(confirmRes.body.user.hasPassword).toBe(true);
         expect(confirmRes.body.user).not.toHaveProperty("password_hash");
 
-        // Confirm only 1 user row exists and Google Calendar is connected
+        // Confirm only 1 user row exists and Calendar was not connected
         const countRes = await db.query(
             `SELECT COUNT(*)::int AS total FROM users WHERE LOWER(email) = LOWER($1)`,
             [email]
@@ -373,14 +375,12 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         const calAfter = await request(app)
             .get("/api/auth/google/status")
             .set("Authorization", `Bearer ${confirmRes.body.authToken}`);
-        expect(calAfter.body.connected).toBe(true);
+        expect(calAfter.body.connected).toBe(false);
 
         // 5. Subsequent Google Sign-In logs directly into the linked account without re-prompting password
-        const startRes2 = await request(app).get("/api/auth/google/start");
+        const startRes2 = await request(app).get("/api/auth/google/start").query(BOUND);
         const state2 = new URL(startRes2.body.authorizationUrl).searchParams.get("state");
-        const cbRes2 = await request(app)
-            .get("/api/auth/google/callback")
-            .query({ code: "mock-code-return", state: state2 });
+        const cbRes2 = await signIn("mock-code-return", state2);
         expect(cbRes2.status).toBe(200);
         expect(cbRes2.body.status).toBe("authenticated");
         expect(cbRes2.body.user.userId).toBe(originalUserId);
@@ -399,7 +399,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
             name: "Unverified User"
         };
 
-        const startRes = await request(app).get("/api/auth/google/start");
+        const startRes = await request(app).get("/api/auth/google/start").query(BOUND);
         const state = new URL(startRes.body.authorizationUrl).searchParams.get("state");
         const cbRes = await request(app)
             .get("/api/auth/google/callback")
@@ -410,11 +410,9 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
 
     it("supports secure single-use VS Code companion pairing codes and preserves T3 telemetry/analytics", async () => {
         // Create a Google-only user (proving pairing works even without a password!)
-        const startRes = await request(app).get("/api/auth/google/start");
+        const startRes = await request(app).get("/api/auth/google/start").query(BOUND);
         const state = new URL(startRes.body.authorizationUrl).searchParams.get("state");
-        const cbRes = await request(app)
-            .get("/api/auth/google/callback")
-            .query({ code: "mock-code-pairing", state });
+        const cbRes = await signIn("mock-code-pairing", state);
         const userId = cbRes.body.user.userId;
         const dashboardToken = cbRes.body.authToken;
         expect(dashboardToken).toBeTruthy();

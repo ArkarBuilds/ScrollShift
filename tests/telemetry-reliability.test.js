@@ -40,6 +40,17 @@ function createFakeIndexedDB() {
                             onerror: null,
                             onabort: null,
                             objectStore: () => ({
+                                index: (field) => ({
+                                    getAll: (value) => {
+                                        const r = {};
+                                        queueMicrotask(() => {
+                                            r.result = Array.from(map.values()).filter((row) => row[field] === value);
+                                            r.onsuccess?.();
+                                            tx.oncomplete?.();
+                                        });
+                                        return r;
+                                    }
+                                }),
                                 getAll: () => {
                                     const r = {};
                                     queueMicrotask(() => {
@@ -114,7 +125,9 @@ function createChromeBackgroundHarness({ storageData = {}, fetchImpl } = {}) {
     const messageListeners = [];
     const externalListeners = [];
     const alarms = {};
+    const alarmListeners = [];
     const store = storageData;
+    const badge = { text: "" };
     const context = {
         console: { log() {}, warn() {}, error() {} },
         crypto,
@@ -138,6 +151,7 @@ function createChromeBackgroundHarness({ storageData = {}, fetchImpl } = {}) {
         RegExp,
         encodeURIComponent,
         structuredClone,
+        atob,
         indexedDB: createFakeIndexedDB(),
         fetch: fetchImpl,
         importScripts(...files) {
@@ -176,9 +190,13 @@ function createChromeBackgroundHarness({ storageData = {}, fetchImpl } = {}) {
                 query: async () => [],
                 sendMessage: async () => {}
             },
+            action: {
+                setBadgeText: ({ text }) => { badge.text = text; },
+                onClicked: { addListener() {} }
+            },
             alarms: {
                 create: (name, info) => { alarms[name] = info; },
-                onAlarm: { addListener() {} }
+                onAlarm: { addListener: (fn) => alarmListeners.push(fn) }
             }
         }
     };
@@ -196,7 +214,19 @@ function createChromeBackgroundHarness({ storageData = {}, fetchImpl } = {}) {
         });
     }
 
-    return { context, storageData: store, sendDashboardMessage };
+    function sendTabMessage(msg, tabId = 1) {
+        return new Promise((resolve) => {
+            for (const listener of messageListeners) {
+                const handled = listener(msg, { tab: { id: tabId }, url: "https://www.youtube.com/shorts/a" }, resolve);
+                if (handled) return;
+            }
+            resolve(null);
+        });
+    }
+
+    const fireAlarm = (name) => alarmListeners.forEach((fn) => fn({ name }));
+
+    return { context, badge, storageData: store, alarms, fireAlarm, sendDashboardMessage, sendTabMessage };
 }
 
 test("Chrome extension: concurrent flushPendingActions calls coalesce without duplicate POSTs", async () => {
@@ -744,4 +774,350 @@ test("Chrome retry: ownerless items stay quarantined and quarantine is never tri
     assert.deepEqual(sent, []);
     assert.equal(sw.storageData.quarantinedSyncActions.length, 301);
     assert.equal(sw.storageData.quarantinedSyncActions.at(-1).reason, "missing_user_id");
+});
+
+test("HIGH-19: losing focus sends the measured T1 at once and nothing for the unfocused time", async () => {
+    const sessions = [];
+    const sw = createChromeBackgroundHarness({
+        storageData: { syncConfig: signedIn("user-A", "token-A") },
+        fetchImpl: async (url, options = {}) => {
+            if (url.endsWith("/api/telemetry/sessions")) sessions.push(JSON.parse(options.body));
+            return ok();
+        }
+    });
+    let now = Date.parse("2026-01-01T00:00:00.000Z");
+    sw.context.Date = class extends Date {
+        constructor(...args) {
+            super(...(args.length ? args : [now]));
+        }
+        static now() {
+            return now;
+        }
+    };
+    const feed = (type, extra = {}) =>
+        sw.sendTabMessage({ type, feedType: "YOUTUBE_SHORTS", focused: true, overlayOpen: false, ...extra });
+    const after = (seconds) => {
+        now += seconds * 1000;
+    };
+
+    const entry = await feed("FEED_ENTERED");
+    await feed("TASK_BYPASSED", { sessionId: entry.sessionId, taskId: entry.task?.task_id || null });
+    after(30);
+    await feed("FEED_HEARTBEAT");
+    after(15);
+    await feed("FEED_ATTENTION", { focused: false });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].t1DistractionMin, 0.75);
+    assert.equal(sessions[0].endTimestamp, "2026-01-01T00:00:45.000Z");
+
+    after(30);
+    await feed("FEED_HEARTBEAT", { focused: false });
+    after(30);
+    await feed("FEED_ATTENTION", { focused: true });
+    after(30);
+    await feed("FEED_EXITED");
+    assert.equal(sessions.length, 2);
+    assert.equal(sessions[1].t1DistractionMin, 0.5);
+    assert.equal(sessions[1].startTimestamp, "2026-01-01T00:01:45.000Z");
+});
+
+// ---- HIGH-18 (timeouts, session lock) and HIGH-15 (empty task cache) ----
+const SLOW_TASK_ID = "11111111-2222-4333-8444-555555555555";
+const json = (body, status = 200) => ({ ok: status < 300, status, json: async () => body });
+const pause = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+const backendTask = () => ({
+    task_id: SLOW_TASK_ID,
+    user_id: "user-A",
+    prompt: "What keyword declares a constant?",
+    task_type: "concept_recall",
+    target_domain: "JavaScript"
+});
+
+// Timers of one second or more are held until the test fires them.
+function holdTimers(sw) {
+    const held = [];
+    sw.context.setTimeout = (fn, ms) => {
+        if (ms < 1000) return setTimeout(fn, ms);
+        const timer = { fn, ms, cancelled: false };
+        held.push(timer);
+        return timer;
+    };
+    sw.context.clearTimeout = (timer) => {
+        if (timer && typeof timer === "object" && "cancelled" in timer) timer.cancelled = true;
+        else clearTimeout(timer);
+    };
+    return {
+        pending: () => held.filter((t) => !t.cancelled).map((t) => t.ms),
+        async fire(ms) {
+            const timer = held.find((t) => !t.cancelled && t.ms === ms);
+            assert.ok(timer, `no pending ${ms} ms timer`);
+            timer.cancelled = true;
+            timer.fn();
+            await pause();
+        }
+    };
+}
+
+// A request that only ends when its signal aborts.
+const hang = (signal) =>
+    new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+
+function connected(respond) {
+    const calls = [];
+    const sw = createChromeBackgroundHarness({
+        storageData: { syncConfig: signedIn("user-A", "token-A") },
+        fetchImpl: async (url, options = {}) => {
+            const route = url.replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+            calls.push({ route, options, body: options.body ? JSON.parse(options.body) : null });
+            const custom = respond?.(route, options);
+            if (custom) return custom;
+            if (route === "/api/schedule") return json({ blocks: [] });
+            if (route === "/api/tasks/sync") return json({ tasks: [backendTask()], availableTaskIds: [SLOW_TASK_ID] });
+            return json({});
+        }
+    });
+    const timers = holdTimers(sw);
+    const count = (route) => calls.filter((c) => c.route === route).length;
+    return { sw, calls, timers, count };
+}
+
+const EVALUATE = `/api/tasks/${SLOW_TASK_ID}/evaluate`;
+
+async function enterFeed(sw) {
+    const entry = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" });
+    assert.equal(entry.task?.task_id, SLOW_TASK_ID);
+    return entry;
+}
+
+const submit = (sw, entry, submittedAnswer = "const") =>
+    sw.sendTabMessage({ type: "SUBMIT_TASK_ANSWER", sessionId: entry.sessionId, taskId: SLOW_TASK_ID, submittedAnswer });
+
+test("HIGH-18: schedule sync, task sync and answer checks all give up after their limit", async () => {
+    let stall = null;
+    const { sw, timers } = connected((route, options) => {
+        if (route === stall) return hang(options.signal);
+        // Headers arrive but the body never does: the limit must cover that too.
+        if (route === "/api/schedule" && stall === "body") {
+            return { ok: true, status: 200, json: () => hang(options.signal) };
+        }
+        return null;
+    });
+    const entry = await enterFeed(sw);
+
+    for (stall of ["/api/schedule", "body"]) {
+        const pending = sw.sendDashboardMessage({ type: "SYNC_SCHEDULE_NOW" });
+        await pause();
+        await timers.fire(8000);
+        assert.equal((await pending).scheduleResult.status, "offline");
+    }
+
+    stall = "/api/tasks/sync";
+    const syncing = sw.context.prefetchTasksFromBackend();
+    await pause();
+    await timers.fire(8000);
+    assert.equal((await syncing).status, "offline");
+
+    stall = EVALUATE;
+    const checking = submit(sw, entry);
+    await pause();
+    await timers.fire(25000);
+    assert.equal((await checking).outcome, "uncertain");
+});
+
+test("HIGH-18: a slow answer check does not block the session, is sent once, and outranks a dismissal", async () => {
+    let answer;
+    const { sw, count } = connected((route) =>
+        route === EVALUATE ? new Promise((resolve) => (answer = resolve)) : null
+    );
+    const entry = await enterFeed(sw);
+
+    const first = submit(sw, entry);
+    await pause();
+    const second = submit(sw, entry);
+    const different = await submit(sw, entry, "let");
+    assert.match(different.feedback, /Still checking/);
+
+    const beat = await sw.sendTabMessage({ type: "FEED_HEARTBEAT", feedType: "YOUTUBE_SHORTS" });
+    assert.equal(beat.registered, true, "other session messages are handled while the answer is in flight");
+
+    const dismissal = sw.sendTabMessage({ type: "TASK_DISMISSED", sessionId: entry.sessionId, taskId: SLOW_TASK_ID });
+    await pause();
+    answer(json({ isCorrect: true, shapingWeek: 1 }));
+
+    assert.equal((await first).outcome, "correct");
+    assert.equal((await second).outcome, "correct");
+    assert.equal((await dismissal).accepted, false);
+    assert.equal(count(EVALUATE), 1);
+});
+
+test("HIGH-18: a retry after a lost reply completes the task once, timed to the first attempt", async () => {
+    let evaluations = 0;
+    const { sw, calls, timers } = connected((route, options) => {
+        if (route !== EVALUATE) return null;
+        evaluations += 1;
+        return evaluations === 1
+            ? hang(options.signal)
+            : json({ error: { code: "TASK_ALREADY_COMPLETED", message: "done" } }, 409);
+    });
+    let now = Date.parse("2026-01-01T00:00:00.000Z");
+    sw.context.Date = class extends Date {
+        constructor(...args) {
+            super(...(args.length ? args : [now]));
+        }
+        static now() {
+            return now;
+        }
+    };
+    const entry = await enterFeed(sw);
+
+    now += 30_000;
+    const lost = submit(sw, entry);
+    await pause();
+    await timers.fire(25000);
+    assert.equal((await lost).outcome, "uncertain");
+
+    now += 60_000;
+    assert.equal((await submit(sw, entry)).outcome, "correct");
+    const practice = calls.filter((c) => c.route === "/api/telemetry/sessions" && c.body.t2EducationalMin > 0);
+    assert.equal(practice.length, 1);
+    assert.equal(practice[0].body.t2EducationalMin, 0.5);
+    assert.equal(practice[0].body.endTimestamp, "2026-01-01T00:00:30.000Z");
+    assert.equal(sw.storageData.unconfirmedSubmission, null);
+});
+
+test("HIGH-18: completed elsewhere, or an account switch mid-check, adds no practice time", async () => {
+    let reply = async () => json({ error: { code: "TASK_ALREADY_COMPLETED" } }, 409);
+    const first = connected((route) => (route === EVALUATE ? reply() : null));
+    assert.equal((await submit(first.sw, await enterFeed(first.sw))).outcome, "already_resolved");
+    assert.equal(first.count("/api/telemetry/sessions"), 0);
+
+    const second = connected((route) => (route === EVALUATE ? reply() : null));
+    reply = async () => {
+        second.sw.storageData.syncConfig = signedIn("user-B", "token-B");
+        return json({ isCorrect: true });
+    };
+    const result = await submit(second.sw, await enterFeed(second.sw));
+    assert.match(result.feedback, /account changed/);
+    assert.equal(second.sw.storageData.syncConfig.userId, "user-B");
+    assert.equal(second.count("/api/telemetry/sessions"), 0);
+});
+
+test("HIGH-15: an empty cache retries quickly, then by alarm, a limited number of times", async () => {
+    const { sw, timers, count } = connected((route) =>
+        route === "/api/tasks/sync" ? json({ tasks: [], availableTaskIds: [], replenishmentInProgress: true }) : null
+    );
+    const RETRY = "scrollshift_replenishment_retry";
+    await sw.context.prefetchTasksFromBackend();
+    assert.deepEqual(timers.pending(), [3500]);
+    await sw.context.prefetchTasksFromBackend(); // joins the pending retry
+    assert.deepEqual(timers.pending(), [3500]);
+
+    await timers.fire(3500);
+    await timers.fire(10000);
+    for (let i = 0; i < 3; i += 1) {
+        assert.ok(sw.alarms[RETRY], "longer waits use an alarm, which outlives the worker");
+        delete sw.alarms[RETRY];
+        sw.fireAlarm(RETRY);
+        await pause();
+    }
+    assert.equal(sw.alarms[RETRY], undefined);
+    assert.deepEqual(timers.pending(), []);
+    assert.equal(count("/api/tasks/sync"), 7); // two direct syncs and five retries
+
+    sw.storageData.replenishmentRetry.nextAt = Date.now(); // the last wait has passed
+    await sw.context.prefetchTasksFromBackend(); // a later trigger starts over
+    assert.deepEqual(timers.pending(), [3500]);
+});
+
+test("HIGH-15: failed syncs retry only while no task is cached, and recovery clears the retry", async () => {
+    let mode = "offline";
+    const { sw, timers } = connected((route) => {
+        if (route !== "/api/tasks/sync") return null;
+        if (mode === "offline") return Promise.reject(new Error("offline"));
+        if (mode === "unauthorised") return json({}, 401);
+        if (mode === "busy") return json({}, 503);
+        return null;
+    });
+    await sw.context.prefetchTasksFromBackend();
+    assert.deepEqual(timers.pending(), [3500]);
+
+    mode = "busy";
+    await timers.fire(3500);
+    assert.deepEqual(timers.pending(), [10000]);
+
+    mode = "online";
+    await timers.fire(10000);
+    assert.deepEqual(timers.pending(), []);
+    assert.equal(sw.storageData.replenishmentRetry, null);
+
+    mode = "offline"; // a task is cached now
+    await sw.context.prefetchTasksFromBackend();
+    assert.deepEqual(timers.pending(), []);
+
+    const signedOut = connected((route) => (route === "/api/tasks/sync" ? json({}, 401) : null));
+    await signedOut.sw.context.prefetchTasksFromBackend();
+    assert.deepEqual(signedOut.timers.pending(), []);
+});
+
+const extensionJwt = (sub, issuedDaysAgo, lifeDays = 7) => {
+    const iat = Math.floor(Date.now() / 1000) - issuedDaysAgo * 86_400;
+    return `h.${Buffer.from(JSON.stringify({ sub, iat, exp: iat + lifeDays * 86_400 })).toString("base64url")}.s`;
+};
+const signedInStorage = (authToken) => ({
+    syncConfig: { backendUrl: "http://localhost:4000", userId: "user-A", authToken, shapingWeek: 3 }
+});
+
+test("the extension renews an ageing token and keeps the rest of its settings", async () => {
+    const renewed = extensionJwt("user-A", 0);
+    const calls = [];
+    const sw = createChromeBackgroundHarness({
+        storageData: signedInStorage(extensionJwt("user-A", 5)),
+        fetchImpl: async (url) => {
+            calls.push(String(url));
+            const body = String(url).endsWith("/api/auth/renew") ? { authToken: renewed } : {};
+            return { ok: true, status: 200, json: async () => body };
+        }
+    });
+    await sw.context.maintainSession();
+    assert.ok(calls.some((url) => url.endsWith("/api/auth/renew")));
+    assert.equal(sw.storageData.syncConfig.authToken, renewed);
+    assert.equal(sw.storageData.syncConfig.shapingWeek, 3);
+    assert.equal(sw.badge.text, "");
+});
+
+test("an expired or refused sign-in shows a badge and keeps the queued telemetry", async () => {
+    for (const token of [extensionJwt("user-A", 8), extensionJwt("user-A", 5)]) {
+        const sw = createChromeBackgroundHarness({
+            storageData: {
+                ...signedInStorage(token),
+                pendingSyncActions: [{ actionId: "a1", type: "TELEMETRY_SESSION", userId: "user-A", attempts: 0 }]
+            },
+            fetchImpl: async () => ({ ok: false, status: 401, json: async () => ({}) })
+        });
+        await sw.context.maintainSession();
+        assert.equal(sw.badge.text, "!");
+        assert.equal(sw.storageData.pendingSyncActions.length, 1);
+    }
+});
+
+test("deleting the account removes this browser's queued data for it only", async () => {
+    const queuedFor = (userId) => ({ actionId: userId, type: "TELEMETRY_SESSION", userId });
+    const sw = createChromeBackgroundHarness({
+        storageData: {
+            ...signedInStorage("token-A"),
+            pendingSyncActions: [queuedFor("user-A")],
+            pendingSyncActionsByUser: { "user-B": [queuedFor("user-B")] },
+            eventLog: [{ type: "FEED" }]
+        },
+        fetchImpl: async () => { throw new Error("no upload expected"); }
+    });
+    const reply = await sw.sendDashboardMessage({ type: "ACCOUNT_DELETED", userId: "user-A" });
+    assert.equal(reply.ok, true);
+    assert.equal(sw.storageData.syncConfig, null);
+    assert.equal(sw.storageData.pendingSyncActions.length, 0);
+    assert.equal(sw.storageData.pendingSyncActionsByUser["user-A"], undefined);
+    assert.equal(sw.storageData.pendingSyncActionsByUser["user-B"].length, 1);
+    assert.equal(sw.storageData.eventLog.length, 0);
 });

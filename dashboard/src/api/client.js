@@ -156,6 +156,11 @@ export const api = {
     getMyProfile: () => apiRequest("/api/users/me", { auth: true }),
     updateMyProfile: (_userId, payload) =>
         apiRequest("/api/users/me", { method: "PUT", auth: true, body: payload }),
+    acceptConsent: (consentVersion) =>
+        apiRequest("/api/users/me/consent", { method: "POST", auth: true, body: { consentVersion } }),
+    exportMyData: () => apiRequest("/api/users/me/export", { auth: true }),
+    deleteMyAccount: (confirmation) =>
+        apiRequest("/api/users/me", { method: "DELETE", auth: true, body: confirmation }),
     createCompanionPairingCode: () =>
         apiRequest("/api/users/companion-code", { method: "POST", auth: true }),
     createExtensionToken: () =>
@@ -164,27 +169,25 @@ export const api = {
     revokeAllSessions: () => apiRequest("/api/auth/revoke-all", { method: "POST", auth: true }),
 
     // Google Sign-In & Calendar OAuth (WP2 C & F3)
-    getGoogleSignInUrl: (returnTo) => {
-        const params = new URLSearchParams();
-        if (returnTo) params.set("returnTo", returnTo);
-        const qs = params.toString() ? `?${params.toString()}` : "";
-        return apiRequest(`/api/auth/google/start${qs}`);
-    },
-    exchangeGoogleAuthCode: (code) =>
-        apiRequest("/api/auth/google/exchange", { method: "POST", body: { code } }).then(
+    getGoogleSignInUrl: (returnTo, challenge) =>
+        apiRequest(`/api/auth/google/start?${new URLSearchParams({ returnTo, challenge })}`),
+    exchangeGoogleAuthCode: (code, verifier) =>
+        apiRequest("/api/auth/google/exchange", { method: "POST", body: { code, verifier } }).then(
             persistAuthTokenIfPresent
         ),
+    completeGoogleCalendar: (code, verifier) =>
+        apiRequest("/api/auth/google/calendar/complete", {
+            method: "POST",
+            auth: true,
+            body: { code, verifier }
+        }),
     confirmGoogleAccountLink: (payload) =>
         apiRequest("/api/auth/google/link", { method: "POST", body: payload }).then(
             persistAuthTokenIfPresent
         ),
     getGoogleStatus: () => apiRequest("/api/auth/google/status", { auth: true }),
-    getGoogleAuthUrl: (_userId, returnTo) => {
-        const params = new URLSearchParams();
-        if (returnTo) params.set("returnTo", returnTo);
-        const qs = params.toString() ? `?${params.toString()}` : "";
-        return apiRequest(`/api/auth/google${qs}`, { auth: true });
-    },
+    getGoogleAuthUrl: (_userId, returnTo, challenge) =>
+        apiRequest(`/api/auth/google?${new URLSearchParams({ returnTo, challenge })}`, { auth: true }),
     disconnectGoogle: () => apiRequest("/api/auth/google", { method: "DELETE", auth: true }),
 
     // Calendar Discovery, Preferences & Schedule Sync (WP2 C/D & F4)

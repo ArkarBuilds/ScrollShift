@@ -267,10 +267,23 @@ export async function getTelemetrySessionsSummaryForUser(db, userId) {
 
 export async function getInterceptionEventsForAnalytics(db, userId) {
     const result = await db.query(
-        `SELECT event_id, task_id, target_url, trigger_timestamp, interaction_status, response_latency_ms
+        `SELECT event_id, task_id, target_url, trigger_timestamp, interaction_status, response_latency_ms,
+                post_task_action
          FROM interception_events
          WHERE user_id = $1
          ORDER BY trigger_timestamp ASC, event_id ASC`,
+        [userId]
+    );
+    return result.rows;
+}
+
+// Launches started from the post-task screen. A task counts as failed only if no launch got further.
+export async function getPostTaskLaunchesForAnalytics(db, userId) {
+    const result = await db.query(
+        `SELECT task_id, BOOL_AND(launch_outcome = 'failed') AS all_failed
+         FROM workspace_launch_events
+         WHERE user_id = $1 AND launch_source = 'post_task_overlay' AND task_id IS NOT NULL
+         GROUP BY task_id`,
         [userId]
     );
     return result.rows;

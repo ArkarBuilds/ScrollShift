@@ -113,6 +113,7 @@ function normalizeAnalyticsPayload(data, range) {
             taskCompletionRate,
             practiceTimeMin,
             workspaceLaunches,
+            workspaceLaunchEligible: Number(data?.overall?.workspaceLaunchEligible) || 0,
             focusStaminaIndex,
             interventions: totalInterventions,
             interventionsCompleted,
@@ -299,23 +300,9 @@ export function AnalyticsPanel({ api, user }) {
                         }
                     />
                     <SummaryMetricCard
-                        label="Workspace launches"
-                        value={
-                            overall.workspaceLaunches > 0
-                                ? overall.workspaceLaunches
-                                : workspaceHandoffs.apparentlyOpened > 0
-                                  ? workspaceHandoffs.apparentlyOpened
-                                  : workspaceHandoffs.totalAttempts
-                        }
-                        description={
-                            overall.workspaceLaunches > 0
-                                ? "Coding workspace sessions"
-                                : workspaceHandoffs.apparentlyOpened > 0
-                                  ? "VS Code handoffs triggered"
-                                  : workspaceHandoffs.totalAttempts > 0
-                                    ? "VS Code launch attempts"
-                                    : "Coding workspace sessions"
-                        }
+                        label="VS Code handoffs"
+                        value={overall.workspaceLaunches}
+                        description="After completed interventions"
                     />
                     <SummaryMetricCard
                         label="Focus Stamina Index (FSI)"

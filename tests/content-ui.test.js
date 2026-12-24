@@ -73,8 +73,10 @@ function findAll(root, predicate, out = []) {
     return out;
 }
 
-function loadContentScript({ onMessage } = {}) {
+function loadContentScript({ onMessage, url = "https://www.youtube.com/shorts/abc123" } = {}) {
     const sentMessages = [];
+    const windowListeners = {};
+    const focus = { value: true };
     const docEl = createMockElement("html");
     const byId = new Map();
 
@@ -93,6 +95,7 @@ function loadContentScript({ onMessage } = {}) {
         getElementById(id) {
             return byId.get(id) || findAll(docEl, (n) => n.id === id)[0] || null;
         },
+        hasFocus: () => focus.value,
         querySelectorAll() {
             return [];
         },
@@ -101,8 +104,10 @@ function loadContentScript({ onMessage } = {}) {
     };
 
     const window = {
-        location: { href: "https://www.youtube.com/shorts/abc123" },
-        addEventListener() {},
+        location: { href: url },
+        addEventListener(type, fn) {
+            (windowListeners[type] ||= []).push(fn);
+        },
         open() {
             return null;
         }
@@ -142,7 +147,12 @@ function loadContentScript({ onMessage } = {}) {
 
     const source = fs.readFileSync(path.join(__dirname, "..", "content.js"), "utf8");
     vm.runInNewContext(source, sandbox, { filename: "content.js" });
-    return { sandbox, document, docEl, sentMessages };
+    const setFocus = async (value) => {
+        focus.value = value;
+        for (const fn of windowListeners[value ? "focus" : "blur"] || []) fn();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    return { sandbox, document, docEl, sentMessages, setFocus };
 }
 
 test("intervention overlay displays exactly two buttons (Submit Answer and Skip for now) and Skip sends one TASK_BYPASSED event", () => {
@@ -394,4 +404,213 @@ test("overlay isolates keyboard events from host-page shortcuts so typing 'b' an
     assert.equal(enterPrevented, true);
     assert.equal(enterStopped, true);
     assert.ok(sentMessages.some((m) => m.type === "SUBMIT_TASK_ANSWER" && m.submittedAnswer === "boolean"));
+});
+
+test("HIGH-20: every supported feed route is detected and excluded routes are not", () => {
+    const { sandbox } = loadContentScript({ url: "https://example.com/" });
+    const expected = {
+        YOUTUBE_SHORTS: [
+            "https://www.youtube.com/shorts",
+            "https://youtube.com/shorts/",
+            "https://m.youtube.com/shorts/abc"
+        ],
+        TIKTOK_FEED: [
+            "https://www.tiktok.com/",
+            "https://www.tiktok.com/foryou",
+            "https://www.tiktok.com/following",
+            "https://www.tiktok.com/explore",
+            "https://www.tiktok.com/explore/topic",
+            "https://www.tiktok.com/friends"
+        ],
+        INSTAGRAM_REELS: [
+            "https://www.instagram.com/reels/abc/",
+            "https://www.instagram.com/reel/abc/",
+            "https://www.instagram.com/some.creator/reel/abc/",
+            "https://www.instagram.com/some.creator/reels/"
+        ],
+        REDDIT_FEED: [
+            "https://www.reddit.com/",
+            "https://www.reddit.com/r/programming/",
+            "https://www.reddit.com/best/",
+            "https://www.reddit.com/hot",
+            "https://www.reddit.com/new/",
+            "https://www.reddit.com/top/?t=day",
+            "https://www.reddit.com/rising",
+            "https://www.reddit.com/explore/"
+        ]
+    };
+    for (const [feed, urls] of Object.entries(expected)) {
+        for (const url of urls) assert.equal(sandbox.detectTargetFeed(url), feed, url);
+    }
+    for (const url of [
+        "https://www.youtube.com/",
+        "https://www.youtube.com/watch?v=abc",
+        "https://www.youtube.com/shortsfilm",
+        "https://www.tiktok.com/live",
+        "https://www.tiktok.com/live/gaming",
+        "https://www.tiktok.com/@creator/live",
+        "https://www.tiktok.com/explorer",
+        "https://www.instagram.com/",
+        "https://www.instagram.com/some.creator/",
+        "https://www.instagram.com/p/abc/",
+        "https://www.reddit.com/settings",
+        "https://www.reddit.com/newsletter",
+        "https://www.reddit.com/user/someone"
+    ]) {
+        assert.equal(sandbox.detectTargetFeed(url), null, url);
+    }
+});
+
+test("HIGH-19: the page reports window focus and overlay visibility", async () => {
+    const { sandbox, sentMessages, setFocus } = loadContentScript({
+        onMessage: () => ({ showIntervention: false })
+    });
+    const entered = sentMessages.find((m) => m.type === "FEED_ENTERED");
+    assert.equal(entered.focused, true);
+    assert.equal(entered.overlayOpen, false);
+    const reports = () =>
+        sentMessages.filter((m) => m.type === "FEED_ATTENTION").map((m) => [m.focused, m.overlayOpen]);
+
+    await setFocus(false);
+    await setFocus(false); // unchanged: not repeated
+    await setFocus(true);
+    sandbox.showInterventionOverlay("YOUTUBE_SHORTS", null, {});
+    assert.deepEqual(reports(), [[false, false], [true, false], [true, true]]);
+});
+
+test("HIGH-19: removing an overlay reports that the feed is uncovered again", () => {
+    const { sandbox, document, sentMessages } = loadContentScript({
+        onMessage: () => ({ showIntervention: false })
+    });
+    sandbox.showInterventionOverlay("YOUTUBE_SHORTS", null, {});
+    const host = document.getElementById("unified-self-control-overlay");
+    host.remove = () => {
+        host.id = "";
+    };
+    sandbox.removeInterventionOverlay();
+    const last = sentMessages.filter((m) => m.type === "FEED_ATTENTION").at(-1);
+    assert.equal(last.overlayOpen, false);
+});
+
+// ---- HIGH-16: keyboard, focus, media ----
+function openOverlayWithControls() {
+    const loaded = loadContentScript({ onMessage: () => ({ showIntervention: false }) });
+    const { sandbox, document } = loaded;
+    sandbox.showInterventionOverlay("YOUTUBE_SHORTS", {
+        task_id: "t", prompt: "Q", task_type: "concept_recall"
+    }, {});
+    const host = document.getElementById("unified-self-control-overlay");
+    const root = host.shadowRoot;
+    const controls = findAll(root, (n) => n.tagName === "INPUT" || n.tagName === "BUTTON");
+    for (const control of controls) {
+        control.focus = () => {
+            root.activeElement = control;
+        };
+    }
+    root.querySelectorAll = () => controls;
+    root.querySelector = () => null;
+    const press = (key, { inside = true, target = root.activeElement, ...extra } = {}) => {
+        const event = {
+            type: "keydown",
+            key,
+            ...extra,
+            prevented: false,
+            stopped: false,
+            preventDefault() { this.prevented = true; },
+            stopImmediatePropagation() { this.stopped = true; },
+            composedPath: () => (inside ? [target, root, host] : []),
+        };
+        sandbox.scrollShiftKeyHandler(event);
+        return event;
+    };
+    return { ...loaded, host, root, controls, press };
+}
+
+test("HIGH-16: with an overlay open, keys never reach the site and Tab stays inside", () => {
+    const { root, controls, press } = openOverlayWithControls();
+    const [input, submitButton, skipButton] = controls;
+    input.focus();
+
+    assert.deepEqual([press("/").stopped, press("/").prevented], [true, false], "typing still works");
+    assert.equal(press("Tab").prevented, true);
+    assert.equal(root.activeElement, submitButton);
+    press("Tab", { shiftKey: true });
+    press("Tab", { shiftKey: true });
+    assert.equal(root.activeElement, skipButton, "Shift+Tab wraps from the first control to the last");
+    press("Tab");
+    assert.equal(root.activeElement, input);
+
+    assert.equal(press("ArrowDown").prevented, false, "arrows move the caret in a field");
+    assert.equal(press("PageDown").prevented, true, "page keys would scroll the feed");
+    submitButton.focus();
+    assert.equal(press("ArrowDown").prevented, true);
+    assert.equal(press(" ").prevented, false, "Space still presses a button");
+});
+
+test("HIGH-16: keys aimed at the page are swallowed and focus returns to the dialog", () => {
+    const { root, controls, press } = openOverlayWithControls();
+    for (const key of ["ArrowDown", "PageDown", " ", "k", "Tab"]) {
+        root.activeElement = null;
+        const event = press(key, { inside: false });
+        assert.deepEqual([event.stopped, event.prevented], [true, true], key);
+        assert.equal(root.activeElement, controls[0]);
+    }
+    assert.equal(press("Escape", { inside: false }).prevented, false);
+    assert.equal(press("l", { inside: false, ctrlKey: true }).stopped, false, "browser shortcuts");
+});
+
+test("HIGH-16: Enter submits through the shield, and nothing is intercepted without an overlay", () => {
+    const { sandbox, controls, press, host, sentMessages } = openOverlayWithControls();
+    controls[0].value = "const";
+    press("Enter", { target: controls[0] });
+    assert.ok(sentMessages.some((m) => m.type === "SUBMIT_TASK_ANSWER" && m.submittedAnswer === "const"));
+
+    sandbox.removeInterventionOverlay();
+    host.id = "";
+    const event = press("k", { inside: false });
+    assert.deepEqual([event.stopped, event.prevented], [false, false]);
+});
+
+test("HIGH-16: media inside shadow roots is paused and kept paused until the overlay closes", () => {
+    const { sandbox, document } = loadContentScript({ onMessage: () => ({ showIntervention: false }) });
+    const video = { paused: false, pause() { this.paused = true; } };
+    const listeners = new Set();
+    const shadow = {
+        querySelectorAll: (selector) => (selector === "*" ? [] : [video]),
+        addEventListener: (type) => listeners.add(type),
+        removeEventListener: (type) => listeners.delete(type)
+    };
+    document.querySelectorAll = (selector) => (selector === "*" ? [{ shadowRoot: shadow }] : []);
+
+    sandbox.showInterventionOverlay("REDDIT_FEED", null, {});
+    assert.equal(video.paused, true);
+    assert.ok(listeners.has("play"));
+    sandbox.removeInterventionOverlay();
+    assert.equal(listeners.size, 0);
+});
+
+test("HIGH-16: the key shield loads before site scripts on every feed and ships in the build", () => {
+    const root = path.join(__dirname, "..");
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+    const [shield, main] = manifest.content_scripts;
+    assert.deepEqual(shield.js, ["keyboard-shield.js"]);
+    assert.equal(shield.run_at, "document_start");
+    assert.deepEqual(shield.matches, main.matches);
+    assert.match(
+        fs.readFileSync(path.join(root, "scripts", "build-chrome-extension.mjs"), "utf8"),
+        /"keyboard-shield\.js"/
+    );
+
+    const registered = [];
+    const seen = [];
+    const context = {
+        window: { addEventListener: (type, fn, capture) => registered.push({ type, fn, capture }) }
+    };
+    vm.createContext(context);
+    vm.runInContext(fs.readFileSync(path.join(root, "keyboard-shield.js"), "utf8"), context);
+    assert.deepEqual(registered.map((r) => [r.type, r.capture]), [["keydown", true], ["keypress", true], ["keyup", true]]);
+    registered[0].fn({ key: "a" }); // before content.js has loaded
+    context.scrollShiftKeyHandler = (event) => seen.push(event.key);
+    registered[0].fn({ key: "b" });
+    assert.deepEqual(seen, ["b"]);
 });

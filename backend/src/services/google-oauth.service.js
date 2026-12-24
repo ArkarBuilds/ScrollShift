@@ -9,12 +9,17 @@ export const GOOGLE_CALENDAR_SCOPES = Object.freeze([
     "https://www.googleapis.com/auth/calendar.readonly"
 ]);
 
-export const GOOGLE_AUTH_SCOPES = Object.freeze([
-    "openid",
-    "email",
-    "profile",
-    "https://www.googleapis.com/auth/calendar.readonly"
-]);
+// Signing in asks for identity only. Calendar access is requested separately, when the user connects it.
+export const GOOGLE_AUTH_SCOPES = Object.freeze(["openid", "email", "profile"]);
+const GOOGLE_REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke";
+
+// Binds a flow to the browser that began it: only that browser holds the verifier behind the challenge.
+export function matchesChallenge(verifier, challenge) {
+    if (typeof verifier !== "string" || typeof challenge !== "string") return false;
+    const actual = Buffer.from(crypto.createHash("sha256").update(verifier).digest("base64url"));
+    const expected = Buffer.from(challenge);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
 
 const DEFAULT_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const DEFAULT_AUTH_HANDOFF_TTL_MS = 2 * 60 * 1000; // 2 minutes
@@ -149,7 +154,7 @@ export function createGoogleOAuthService({
         return parsed.toString();
     }
 
-    function createStateToken(userId, { returnTo = null, mode = "calendar" } = {}) {
+    function createStateToken(userId, { returnTo = null, mode = "calendar", challenge = null } = {}) {
         const key = deriveStateSigningKey(env);
         const now = nowFn();
         pruneExpiredNonces(now);
@@ -165,6 +170,9 @@ export function createGoogleOAuthService({
         }
         if (safeReturnTo) {
             payloadObj.ret = safeReturnTo;
+        }
+        if (challenge) {
+            payloadObj.ch = challenge;
         }
 
         const payload = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
@@ -253,12 +261,13 @@ export function createGoogleOAuthService({
             mode,
             userId: decoded.uid || null,
             returnTo: decoded.ret || null,
+            challenge: decoded.ch || null,
             issuedAt: decoded.iat,
             expiresAt: decoded.exp
         };
     }
 
-    function buildAuthorizationUrl({ userId, scopes = GOOGLE_CALENDAR_SCOPES, returnTo = null }) {
+    function buildAuthorizationUrl({ userId, scopes = GOOGLE_CALENDAR_SCOPES, returnTo = null, challenge = null }) {
         assertOAuthConfigured(env);
 
         if (!userId) {
@@ -268,7 +277,7 @@ export function createGoogleOAuthService({
             });
         }
 
-        const { state, expiresAt } = createStateToken(userId, { returnTo, mode: "calendar" });
+        const { state, expiresAt } = createStateToken(userId, { returnTo, mode: "calendar", challenge });
         const url = new URL(GOOGLE_AUTH_ENDPOINT);
 
         url.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
@@ -288,19 +297,17 @@ export function createGoogleOAuthService({
         };
     }
 
-    function buildAuthAuthorizationUrl({ scopes = GOOGLE_AUTH_SCOPES, returnTo = null } = {}) {
+    function buildAuthAuthorizationUrl({ scopes = GOOGLE_AUTH_SCOPES, returnTo = null, challenge = null } = {}) {
         assertOAuthConfigured(env);
 
-        const { state, expiresAt } = createStateToken(null, { returnTo, mode: "auth" });
+        const { state, expiresAt } = createStateToken(null, { returnTo, mode: "auth", challenge });
         const url = new URL(GOOGLE_AUTH_ENDPOINT);
 
         url.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
         url.searchParams.set("redirect_uri", env.GOOGLE_REDIRECT_URI);
         url.searchParams.set("response_type", "code");
         url.searchParams.set("scope", scopes.join(" "));
-        url.searchParams.set("access_type", "offline");
-        url.searchParams.set("prompt", "consent");
-        url.searchParams.set("include_granted_scopes", "true");
+        url.searchParams.set("prompt", "select_account");
         url.searchParams.set("state", state);
 
         return {
@@ -309,6 +316,15 @@ export function createGoogleOAuthService({
             stateExpiresAt: expiresAt,
             scopes
         };
+    }
+
+    async function revokeToken({ token }) {
+        const response = await fetchImpl(GOOGLE_REVOKE_ENDPOINT, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token }).toString()
+        });
+        return Boolean(response?.ok);
     }
 
     async function fetchGoogleUserProfile({ accessToken }) {
@@ -604,6 +620,7 @@ export function createGoogleOAuthService({
         verifyAndConsumeStateToken,
         exchangeCodeForTokens,
         refreshAccessToken,
+        revokeToken,
         fetchGoogleUserProfile,
         createAuthHandoffCode,
         consumeAuthHandoffCode,

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { SUPPORTED_TASK_TYPES } from "../config/shaping-weeks.js";
 import { createTaskController } from "../controllers/task.controller.js";
 import { createUserContextMiddleware } from "../middleware/user-context.middleware.js";
+import { createRateLimiter } from "../middleware/rate-limit.middleware.js";
 import { validateRequest } from "../middleware/validation.middleware.js";
 import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 
@@ -28,7 +29,7 @@ const historyQuerySchema = z.object({
 });
 
 const updateStatusParamsSchema = z.object({
-    taskId: z.string().uuid("taskId must be a valid UUID")
+    taskId: z.guid("taskId must be a valid UUID")
 });
 
 const updateStatusBodySchema = z.object({
@@ -79,9 +80,15 @@ export function createTaskRoutes({
         nowFn
     });
 
+    // Both can call Gemini. Task sync is not limited: replenishment has its own failure cooldown.
+    const byUser = (req) => req.user.userId;
+    const generateLimit = createRateLimiter({ limit: 20, windowMs: 10 * 60_000, keyFn: byUser, nowFn });
+    const evaluateLimit = createRateLimiter({ limit: 60, windowMs: 10 * 60_000, keyFn: byUser, nowFn });
+
     router.post(
         "/generate",
         requireDashboardUser,
+        generateLimit,
         validateRequest({ body: generateBodySchema }),
         controller.generateTasks
     );
@@ -120,6 +127,7 @@ export function createTaskRoutes({
         router.post(
             "/:taskId/evaluate",
             requireDashboardOrExtension,
+            evaluateLimit,
             validateRequest({ params: updateStatusParamsSchema, body: evaluateAnswerBodySchema }),
             controller.evaluateTaskAnswer
         );

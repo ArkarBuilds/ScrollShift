@@ -7,6 +7,8 @@ import {
 } from "../constants/options.js";
 import { getUserInitials } from "./TopNav.jsx";
 import { StatusMessage } from "./StatusMessage.jsx";
+import { AccountDataSection } from "./AccountDataSection.jsx";
+import { DownloadLinks } from "./DownloadLinks.jsx";
 
 const PRESET_DURATIONS = [15, 30, 45, 60];
 
@@ -53,7 +55,7 @@ function resolveDomainFields(domain) {
     return { selected: "Other", custom: trimmed };
 }
 
-export function ProfileView({ api, user, onUserUpdated }) {
+export function ProfileView({ api, user, onUserUpdated, onAccountDeleted }) {
     const initialDomain = resolveDomainFields(user.targetDomain);
 
     const [displayName, setDisplayName] = useState(user.displayName || "");
@@ -185,7 +187,9 @@ export function ProfileView({ api, user, onUserUpdated }) {
             preferredWorkspaceUri: preferredWorkspaceUri.trim() || null
         };
 
-        if (preferredDuration !== "auto") {
+        if (preferredDuration === "auto") {
+            payload.preferredTaskDurationSec = "auto";
+        } else {
             const parsedDuration = Number(preferredDuration);
             if (Number.isInteger(parsedDuration) && parsedDuration >= 15 && parsedDuration <= 60) {
                 payload.preferredTaskDurationSec = parsedDuration;
@@ -715,6 +719,9 @@ export function ProfileView({ api, user, onUserUpdated }) {
                     </p>
                 </section>
             </form>
+
+            <DownloadLinks />
+            <AccountDataSection api={api} user={user} onAccountDeleted={onAccountDeleted} />
         </div>
     );
 }

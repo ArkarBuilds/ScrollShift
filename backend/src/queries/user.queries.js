@@ -10,7 +10,7 @@ const USER_PROFILE_COLUMNS = `
     stamina_baseline_sec, current_shaping_week, progression_started_at, selected_calendar_ids,
     preferred_workspace_uri, onboarding_completed, last_task_generation_at,
     last_task_generation_error, google_sub, (password_hash IS NOT NULL) AS has_password,
-    token_version, created_at, updated_at
+    token_version, consent_version, consent_accepted_at, created_at, updated_at
 `;
 
 const USER_AUTH_COLUMNS = `
@@ -39,6 +39,11 @@ function resolveNowDate(now) {
 export async function syncUserShapingWeek(db, userRow, { now } = {}) {
     if (!userRow) {
         return null;
+    }
+
+    // The four-week programme has not started until onboarding is complete.
+    if (userRow.onboarding_completed === false) {
+        return userRow;
     }
 
     const storedWeek = normalizeShapingWeek(userRow.current_shaping_week ?? 1);
@@ -200,6 +205,7 @@ export async function upsertOnboardedUser(
     const existing = await getUserProfileByEmail(db, email, options);
 
     if (existing) {
+        const completedAtIso = resolveNowDate(options.now).toISOString();
         const result = await db.query(
             `UPDATE users
              SET display_name = COALESCE($2, display_name),
@@ -210,11 +216,16 @@ export async function upsertOnboardedUser(
                  preferred_task_duration_sec = COALESCE($7, preferred_task_duration_sec),
                  wake_up_time = COALESCE($8, wake_up_time),
                  timezone = COALESCE($9, timezone),
-                 current_shaping_week = COALESCE($10, current_shaping_week),
+                 current_shaping_week = COALESCE(
+                     $10, CASE WHEN onboarding_completed THEN current_shaping_week ELSE 1 END
+                 ),
                  stamina_baseline_sec = COALESCE($11, stamina_baseline_sec),
                  preferred_workspace_uri = COALESCE($12, preferred_workspace_uri),
                  password_hash = COALESCE($13, password_hash),
-                 progression_started_at = COALESCE(progression_started_at, created_at, NOW()),
+                 progression_started_at = CASE
+                     WHEN onboarding_completed THEN COALESCE(progression_started_at, created_at, NOW())
+                     ELSE $14::timestamptz
+                 END,
                  onboarding_completed = TRUE,
                  updated_at = NOW()
              WHERE user_id = $1
@@ -232,7 +243,8 @@ export async function upsertOnboardedUser(
                 currentShapingWeek ?? null,
                 staminaBaselineSec ?? null,
                 preferredWorkspaceUri ?? null,
-                passwordHash ?? null
+                passwordHash ?? null,
+                completedAtIso
             ]
         );
         const syncedUser = await syncUserShapingWeek(db, result.rows[0], options);
@@ -313,10 +325,25 @@ export async function updateUserProfile(
     addField("preferred_task_duration_sec", preferredTaskDurationSec);
     addField("wake_up_time", wakeUpTime);
     addField("timezone", timezone);
+    if (onboardingCompleted === true) {
+        // Column references on the right-hand side are the values before this update, so only the
+        // first completion starts the four-week programme; later saves leave progression alone.
+        params.push(resolveNowDate(options.now).toISOString());
+        sets.push(
+            `progression_started_at = CASE WHEN onboarding_completed THEN progression_started_at ELSE $${params.length}::timestamptz END`
+        );
+        if (currentShapingWeek === undefined) {
+            sets.push("current_shaping_week = CASE WHEN onboarding_completed THEN current_shaping_week ELSE 1 END");
+        }
+    }
     addField("current_shaping_week", currentShapingWeek);
     addField("stamina_baseline_sec", staminaBaselineSec);
     addField("preferred_workspace_uri", preferredWorkspaceUri);
-    addField("onboarding_completed", onboardingCompleted);
+    // Onboarding cannot be undone, which would otherwise let a later save restart the programme.
+    if (onboardingCompleted !== undefined) {
+        params.push(onboardingCompleted);
+        sets.push(`onboarding_completed = onboarding_completed OR $${params.length}`);
+    }
 
     if (sets.length === 0) {
         return getUserProfileById(db, userId, options);

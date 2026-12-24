@@ -11,28 +11,32 @@ function detectTargetFeed(urlString){
 
     if (
         (hostname === "youtube.com" || hostname.endsWith(".youtube.com")) && 
-         path.startsWith("/shorts/")
+         (path === "/shorts" || path.startsWith("/shorts/"))
     ){
         return "YOUTUBE_SHORTS";    
     }
 
      if (
         (hostname === "tiktok.com" || hostname.endsWith(".tiktok.com")) &&
-        (path === "/" || path.startsWith("/foryou") || path.startsWith("/following"))
+        (path === "/" || path.startsWith("/foryou") || path.startsWith("/following") ||
+            /^\/(explore|friends)(\/|$)/.test(path))
     ) {
         return "TIKTOK_FEED";
     }
 
      if (
         (hostname === "instagram.com" || hostname.endsWith(".instagram.com")) &&
-        (path.startsWith("/reels") || path.startsWith("/reel/"))
+        (path.startsWith("/reels") || path.startsWith("/reel/") ||
+            // Reels opened from a profile: /<username>/reel/<id>/ and /<username>/reels/
+            /^\/[^/]+\/reels?(\/|$)/.test(path))
     ) {
         return "INSTAGRAM_REELS";
     }
 
      if (
         (hostname === "reddit.com" || hostname.endsWith(".reddit.com")) &&
-        (path === "/" || path.startsWith("/r/"))
+        (path === "/" || path.startsWith("/r/") ||
+            /^\/(best|hot|new|top|rising|explore)(\/|$)/.test(path))
     ) {
         return "REDDIT_FEED";
     }
@@ -64,13 +68,180 @@ function handleActiveMediaPlay(event) {
     }
 }
 
+// "play" events and querySelectorAll do not cross shadow boundaries (Reddit's video player lives in
+// one), so each open shadow root is visited and listened to separately.
+const MEDIA_RESCAN_MS = 1000;
+const guardedShadowRoots = new Set();
+let mediaRescanTimer = null;
+
+function pauseAllMedia(root = document) {
+    root.querySelectorAll("video, audio").forEach(pauseElement);
+    root.querySelectorAll("*").forEach((element) => {
+        const shadow = element.shadowRoot;
+        if (!shadow || element.id === OVERLAY_HOST_ID || typeof shadow.querySelectorAll !== "function") {
+            return;
+        }
+        shadow.addEventListener("play", handleActiveMediaPlay, true);
+        guardedShadowRoots.add(shadow);
+        pauseAllMedia(shadow);
+    });
+}
+
 function pauseBackgroundMedia() {
-    document.querySelectorAll("video, audio").forEach(pauseElement);
+    pauseAllMedia();
     document.addEventListener("play", handleActiveMediaPlay, true);
+    if (mediaRescanTimer === null && typeof setInterval === "function") {
+        // Catches players the feed creates while the overlay is open.
+        mediaRescanTimer = setInterval(() => {
+            if (document.getElementById(OVERLAY_HOST_ID)) {
+                pauseAllMedia();
+            }
+        }, MEDIA_RESCAN_MS);
+    }
 }
 
 function resumeMediaListeners() {
     document.removeEventListener("play", handleActiveMediaPlay, true);
+    guardedShadowRoots.forEach((shadow) => shadow.removeEventListener("play", handleActiveMediaPlay, true));
+    guardedShadowRoots.clear();
+    if (mediaRescanTimer !== null) {
+        clearInterval(mediaRescanTimer);
+        mediaRescanTimer = null;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard and focus: while an overlay is open it behaves as a modal dialog.
+// ---------------------------------------------------------------------------
+
+const PAGE_SCROLL_KEYS = new Set([
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", " "
+]);
+let focusBeforeOverlay = null;
+let recentFocusReclaims = [];
+
+function overlayFocusables(shadowRoot) {
+    if (typeof shadowRoot?.querySelectorAll !== "function") {
+        return [];
+    }
+    return Array.from(shadowRoot.querySelectorAll("input, textarea, button, select, a[href]")).filter(
+        (element) =>
+            !element.disabled &&
+            (typeof element.getClientRects !== "function" || element.getClientRects().length > 0)
+    );
+}
+
+function focusOverlay() {
+    const shadowRoot = document.getElementById(OVERLAY_HOST_ID)?.shadowRoot;
+    if (!shadowRoot || (shadowRoot.activeElement && !shadowRoot.activeElement.disabled)) {
+        return;
+    }
+    const focusables = overlayFocusables(shadowRoot);
+    const target =
+        focusables.find((element) => element.tagName === "INPUT" || element.tagName === "TEXTAREA") ||
+        focusables[0] ||
+        shadowRoot.querySelector?.('[role="dialog"]');
+    target?.focus?.({ preventScroll: true });
+}
+
+function moveFocusWithinOverlay(shadowRoot, backwards) {
+    const focusables = overlayFocusables(shadowRoot);
+    if (focusables.length === 0) {
+        return;
+    }
+    const index = focusables.indexOf(shadowRoot.activeElement);
+    const last = focusables.length - 1;
+    const next = backwards ? (index <= 0 ? last : index - 1) : index < 0 || index === last ? 0 : index + 1;
+    focusables[next].focus();
+}
+
+// Scroll keys pressed inside the dialog would otherwise move the feed behind it. A dialog that is
+// itself taller than the window keeps them, so its content stays reachable by keyboard.
+function scrollsThePage(event, target, shadowRoot) {
+    if (!PAGE_SCROLL_KEYS.has(event.key)) {
+        return false;
+    }
+    const isPageKey = event.key === "PageUp" || event.key === "PageDown";
+    const tag = target?.tagName;
+    if (!isPageKey && (tag === "INPUT" || tag === "TEXTAREA" || (tag === "BUTTON" && event.key === " "))) {
+        return false;
+    }
+    const dialog = shadowRoot.querySelector?.('[role="dialog"]');
+    return !(dialog && dialog.scrollHeight > dialog.clientHeight);
+}
+
+// Called by keyboard-shield.js in the capture phase, before the site sees the key.
+function handleOverlayKey(event) {
+    const host = document.getElementById(OVERLAY_HOST_ID);
+    if (!host) {
+        return;
+    }
+
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    const inside = path.includes(host);
+    const isBrowserShortcut =
+        event.ctrlKey || event.metaKey || event.altKey || /^F\d+$/.test(event.key);
+    if (!inside && isBrowserShortcut) {
+        return;
+    }
+
+    event.stopImmediatePropagation();
+
+    if (inside) {
+        if (event.type !== "keydown") {
+            return;
+        }
+        if (event.key === "Tab") {
+            event.preventDefault();
+            moveFocusWithinOverlay(host.shadowRoot, event.shiftKey);
+            return;
+        }
+        if (scrollsThePage(event, path[0], host.shadowRoot)) {
+            event.preventDefault();
+        }
+        // The event stops here, so hand it to the field's own handler (Enter to submit).
+        path[0]?.scrollShiftKeydown?.(event);
+        return;
+    }
+
+    // A key aimed at the page behind the dialog must not scroll or drive the feed.
+    if (event.key === "Tab" || event.key.length === 1 || PAGE_SCROLL_KEYS.has(event.key)) {
+        event.preventDefault();
+    }
+    if (event.type === "keydown") {
+        focusOverlay();
+    }
+}
+
+globalThis.scrollShiftKeyHandler = handleOverlayKey;
+
+// Some sites pull focus to their own controls while the dialog is open. The limit stops two
+// competing focus traps from looping.
+document.addEventListener(
+    "focusin",
+    (event) => {
+        const host = document.getElementById(OVERLAY_HOST_ID);
+        if (!host || event.target === host) {
+            return;
+        }
+        const now = Date.now();
+        recentFocusReclaims = recentFocusReclaims.filter((at) => now - at < 1000);
+        if (recentFocusReclaims.length >= 5) {
+            return;
+        }
+        recentFocusReclaims.push(now);
+        setTimeout(focusOverlay, 0);
+    },
+    true
+);
+
+function mountOverlay(host) {
+    if (!focusBeforeOverlay) {
+        focusBeforeOverlay = document.activeElement || null;
+    }
+    document.documentElement.appendChild(host);
+    focusOverlay();
+    reportFeedAttention();
 }
 
 function removeInterventionOverlay() {
@@ -78,9 +249,15 @@ function removeInterventionOverlay() {
 
     if (existingHost) {
         existingHost.remove();
+        const previous = focusBeforeOverlay;
+        focusBeforeOverlay = null;
+        if (previous && previous !== document.body && previous.isConnected) {
+            previous.focus?.({ preventScroll: true });
+        }
     }
 
     resumeMediaListeners();
+    reportFeedAttention();
 }
 
 function isValidMicroTask(task) {
@@ -244,6 +421,7 @@ function showHardBlockOverlay(feedType, commitment = null) {
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
     card.setAttribute("aria-labelledby", "dsc-hard-block-title");
+    card.tabIndex = -1;
 
     if (typeof document.createElementNS === "function") {
         const svgNs = "http://www.w3.org/2000/svg";
@@ -308,7 +486,7 @@ function showHardBlockOverlay(feedType, commitment = null) {
 
     backdrop.appendChild(card);
     shadowRoot.append(style, backdrop);
-    document.documentElement.appendChild(host);
+    mountOverlay(host);
 
     // Record display confirmation telemetry via the background service worker.
     sendSessionMessage({
@@ -447,6 +625,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
             width: min(560px, 100%);
             max-height: calc(100vh - 32px);
             overflow-y: auto;
+            overscroll-behavior: contain;
             padding: 24px 28px;
             border-radius: 12px;
             border: 1px solid #e2e8f0;
@@ -698,6 +877,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
     modal.setAttribute("role", "dialog");
     modal.setAttribute("aria-modal", "true");
     modal.setAttribute("aria-labelledby", "dsc-overlay-title");
+    modal.tabIndex = -1;
 
     const metaRow = document.createElement("div");
     metaRow.className = "meta-row";
@@ -750,7 +930,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
         if (typeConfig.inputMode === "options") {
             const choicesContainer = document.createElement("div");
             choicesContainer.className = "choices";
-            choicesContainer.setAttribute("role", "radiogroup");
+            choicesContainer.setAttribute("role", "group");
             choicesContainer.setAttribute("aria-label", typeConfig.inputLabel);
 
             microTask.options.forEach((optionText) => {
@@ -817,6 +997,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
 
         const feedback = document.createElement("div");
         feedback.className = "feedback";
+        feedback.setAttribute("role", "status");
         modal.appendChild(feedback);
 
         const actions = document.createElement("div");
@@ -1203,6 +1384,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
 
                 const jError = document.createElement("div");
                 jError.className = "input-hint";
+                jError.setAttribute("role", "alert");
                 jError.style.color = "#991b1b";
                 jError.style.display = "none";
 
@@ -1379,7 +1561,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
 
         if (answerInput) {
             const isTextarea = answerInput.tagName === "TEXTAREA";
-            answerInput.addEventListener("keydown", (event) => {
+            const onAnswerKeydown = (event) => {
                 if (event.isComposing) {
                     return;
                 }
@@ -1392,7 +1574,9 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
                     event.preventDefault();
                     handleSubmit();
                 }
-            });
+            };
+            answerInput.scrollShiftKeydown = onAnswerKeydown;
+            answerInput.addEventListener("keydown", onAnswerKeydown);
         }
 
         if (overlayOptions?.postTaskPending) {
@@ -1456,7 +1640,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
     shadowRoot.append(style, backdrop);
 
     // Insert host into webpage
-    document.documentElement.appendChild(host);
+    mountOverlay(host);
 }
 
 function showReflectionOverlay(feedType, reflectionDecision) {
@@ -1602,6 +1786,7 @@ function showReflectionOverlay(feedType, reflectionDecision) {
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
     card.setAttribute("aria-labelledby", "dsc-reflection-title");
+    card.tabIndex = -1;
 
     const continuousMin = Math.max(1, Math.round((reflectionDecision.continuousMs || 0) / 60000));
     const requirePivot = Boolean(reflectionDecision.requireTaskPivot);
@@ -1630,6 +1815,7 @@ function showReflectionOverlay(feedType, reflectionDecision) {
 
     const errorBox = document.createElement("div");
     errorBox.className = "error-text";
+    errorBox.setAttribute("role", "alert");
 
     const actions = document.createElement("div");
     actions.className = "actions";
@@ -1688,7 +1874,7 @@ function showReflectionOverlay(feedType, reflectionDecision) {
     card.append(eyebrow, title, body, errorBox, actions);
     backdrop.appendChild(card);
     shadowRoot.append(style, backdrop);
-    document.documentElement.appendChild(host);
+    mountOverlay(host);
 }
 
 
@@ -1732,6 +1918,33 @@ function sendSessionMessage(message, onResponse) {
     }
 }
 
+// Whether this tab has the user's attention. Feed time is only measured while it does.
+let lastAttention = "";
+
+function rememberAttention() {
+    const attention = {
+        focused: typeof document.hasFocus === "function" ? document.hasFocus() : true,
+        overlayOpen: Boolean(document.getElementById(OVERLAY_HOST_ID))
+    };
+    lastAttention = `${attention.focused}:${attention.overlayOpen}`;
+    return attention;
+}
+
+function reportFeedAttention() {
+    if (!isRegisteredOnFeed) {
+        return;
+    }
+    const previous = lastAttention;
+    const attention = rememberAttention();
+    if (lastAttention !== previous) {
+        sendSessionMessage({ type: "FEED_ATTENTION", ...attention });
+    }
+}
+
+// Deferred a tick: focus moving into an embedded frame fires "blur" although the page keeps focus.
+window.addEventListener("focus", () => setTimeout(reportFeedAttention, 0));
+window.addEventListener("blur", () => setTimeout(reportFeedAttention, 0));
+
 function startFeedHeartbeat() {
     if (feedHeartbeatTimer !== null) {
         return;
@@ -1742,7 +1955,7 @@ function startFeedHeartbeat() {
             return;
         }
 
-        sendSessionMessage({ type: "FEED_HEARTBEAT", feedType: registeredFeedType }, (response) => {
+        sendSessionMessage({ type: "FEED_HEARTBEAT", feedType: registeredFeedType, ...rememberAttention() }, (response) => {
             if (!response || !isRegisteredOnFeed) {
                 return;
             }
@@ -1786,7 +1999,8 @@ function announceFeedEntry(feedType) {
     sendSessionMessage(
         {
             type: "FEED_ENTERED",
-            feedType
+            feedType,
+            ...rememberAttention()
         },
         (decision) => applyInterventionDecision(feedType, decision)
     );

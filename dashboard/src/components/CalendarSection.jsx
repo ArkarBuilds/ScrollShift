@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { detectBrowserTimeZone } from "../utils/timezone.js";
 import { StatusMessage } from "./StatusMessage.jsx";
+import { createGoogleChallenge } from "../utils/googleBinding.js";
 
 function safeTimeZone(tz) {
     try {
@@ -202,7 +203,7 @@ export function CalendarSection({ api, user, onScheduleSynced }) {
         setError("");
         try {
             const returnTo = typeof window !== "undefined" ? window.location.origin : undefined;
-            const res = await api.getGoogleAuthUrl(user.userId, returnTo);
+            const res = await api.getGoogleAuthUrl(user.userId, returnTo, await createGoogleChallenge());
             if (res.authorizationUrl && typeof window !== "undefined") {
                 window.location.assign(res.authorizationUrl);
             }
@@ -670,7 +671,7 @@ export function CalendarSection({ api, user, onScheduleSynced }) {
                                                         <span
                                                             className={`text-[11px] font-medium ${
                                                                 isAllocated
-                                                                    ? "text-slate-500"
+                                                                    ? "text-slate-600"
                                                                     : "text-slate-200"
                                                             }`}
                                                         >
@@ -679,7 +680,7 @@ export function CalendarSection({ api, user, onScheduleSynced }) {
                                                                 : "Available to learn"}
                                                         </span>
                                                         {activity && (
-                                                            <span className="text-[11px] font-medium text-forest-800">
+                                                            <span className="text-[11px] font-medium text-forest-100">
                                                                 {activity.label}
                                                             </span>
                                                         )}

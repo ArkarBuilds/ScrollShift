@@ -41,6 +41,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
 
     async function onboardUser(email, timezone = "Asia/Kuala_Lumpur") {
         const res = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email,
             displayName: email.split("@")[0],
             targetDomain: "JavaScript",
@@ -76,6 +77,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
             attemptedTasks: 0,
             taskCompletionRate: null,
             practiceTimeMin: 0,
+            workspaceLaunchEligible: 0,
             workspaceLaunches: 0,
             focusStaminaIndex: null,
             interventions: 0,
@@ -259,9 +261,9 @@ describe("Phase 4 Behavioural Analytics API", () => {
 
         // Practice time = actual recorded T2 + T3 only = (10 + 0) + (10 + 10) = 30 min (not estimated task seconds)
         expect(resA.body.overall.practiceTimeMin).toBe(30);
-        expect(resA.body.overall.workspaceLaunches).toBe(1);
+        expect(resA.body.overall.workspaceLaunches).toBe(0);
         expect(resA.body.overall.sessionCount).toBe(2);
-        expect(resA.body.overall.workspaceLaunchRate).toBe(50);
+        expect(resA.body.overall.workspaceLaunchRate).toBe(0);
 
         // Overall FSI: T1=30, T2=20, T3=10 => ((1.0*20 + 2.5*10)/60)*100 = 75.0
         expect(resA.body.overall.focusStaminaIndex).toBe(60);
@@ -271,17 +273,17 @@ describe("Phase 4 Behavioural Analytics API", () => {
         expect(resA.body.overall.interventions).toBe(3);
         expect(resA.body.overall.interventionsCompleted).toBe(1);
 
-        // Behavioural trend has 2 valid session days (Dec 21 FSI=33.3 WLR=0, Dec 23 FSI=116.7 WLR=100)
+        // Behavioural trend has 2 valid session days (no intervention on Dec 21; one on Dec 23 without a VS Code handoff)
         expect(resA.body.behaviouralTrend).toHaveLength(2);
         expect(resA.body.behaviouralTrend[0]).toMatchObject({
             startDate: "2026-12-21",
             focusStaminaIndex: 33.3,
-            workspaceLaunchRate: 0
+            workspaceLaunchRate: null
         });
         expect(resA.body.behaviouralTrend[1]).toMatchObject({
             startDate: "2026-12-23",
             focusStaminaIndex: 77.8,
-            workspaceLaunchRate: 100
+            workspaceLaunchRate: 0
         });
 
         // Task type breakdown: only completed tasks (code_reading=1, bug_fix=1); dismissed multiple_choice=0; User B's output_prediction=0
@@ -616,8 +618,8 @@ describe("Phase 4 Behavioural Analytics API", () => {
         // All 5 contiguous segments belong to 1 distinct focus session
         expect(firstRes.body.overall.sessionCount).toBe(1);
         expect(firstRes.body.engagement.sessionCount).toBe(1);
-        expect(firstRes.body.overall.workspaceLaunches).toBe(1);
-        expect(firstRes.body.overall.workspaceLaunchRate).toBe(100);
+        expect(firstRes.body.overall.workspaceLaunches).toBe(0);
+        expect(firstRes.body.overall.workspaceLaunchRate).toBeNull();
         expect(firstRes.body.behaviouralTrend).toHaveLength(1);
         expect(firstRes.body.behaviouralTrend[0].sessionCount).toBe(1);
         // Exact T1/T2/T3 totals and FSI formula preserved: T1=2, T2=1, T3=3 => (8.5 / 10.5)*100 = 81.0
@@ -643,8 +645,8 @@ describe("Phase 4 Behavioural Analytics API", () => {
 
         expect(secondRes.body.overall.sessionCount).toBe(2);
         expect(secondRes.body.engagement.sessionCount).toBe(2);
-        expect(secondRes.body.overall.workspaceLaunches).toBe(1);
-        expect(secondRes.body.overall.workspaceLaunchRate).toBe(50);
+        expect(secondRes.body.overall.workspaceLaunches).toBe(0);
+        expect(secondRes.body.overall.workspaceLaunchRate).toBeNull();
         expect(secondRes.body.behaviouralTrend).toHaveLength(1);
         expect(secondRes.body.behaviouralTrend[0].sessionCount).toBe(2);
     });

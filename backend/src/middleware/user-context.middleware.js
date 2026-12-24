@@ -2,7 +2,7 @@ import { z } from "zod";
 import { findUserById } from "../queries/oauth.queries.js";
 import { AppError } from "../utils/app-error.js";
 
-const uuidSchema = z.string().uuid();
+const uuidSchema = z.guid();
 const BEARER_PREFIX_REGEX = /^Bearer\s+(.+)$/i;
 
 /**
@@ -118,9 +118,11 @@ export function createUserContextMiddleware({
                 userId: user.user_id,
                 email: user.email,
                 currentShapingWeek: user.current_shaping_week,
-                tokenVersion: currentTokenVersion
+                tokenVersion: currentTokenVersion,
+                consentVersion: user.consent_version ?? null
             };
             req.auth = {
+                sessionStartedAt: claims.sessionStartedAt,
                 scope: claims.scope,
                 jti: claims.jti,
                 exp: claims.exp,

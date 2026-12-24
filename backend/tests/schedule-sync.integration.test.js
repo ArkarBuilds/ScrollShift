@@ -1,3 +1,4 @@
+import { BOUND, VERIFIER } from "./helpers/oauth-binding.js";
 import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import request from "supertest";
@@ -106,6 +107,7 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
             env: {
                 NODE_ENV: "test",
                 CORS_ORIGINS: ["http://localhost:5173"],
+                DASHBOARD_URL: "http://localhost:5173",
                 GOOGLE_CLIENT_ID: "cid.apps.googleusercontent.com",
                 GOOGLE_CLIENT_SECRET: "csecret",
                 GOOGLE_REDIRECT_URI: "http://localhost:4000/api/auth/google/callback",
@@ -131,20 +133,26 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
         // Step 2: Initiate OAuth and extract CSRF state
         const initRes = await request(app)
             .get("/api/auth/google")
+            .query(BOUND)
             .set("Authorization", `Bearer ${authToken}`);
         expect(initRes.status).toBe(200);
         const authUrl = new URL(initRes.body.authorizationUrl);
         const state = authUrl.searchParams.get("state");
         expect(state).toBeTruthy();
 
-        // Step 3: Complete OAuth callback
+        // Step 3: Callback stores nothing; the signed-in browser completes the connection
         const cbRes = await request(app)
             .get("/api/auth/google/callback")
             .query({ code: "mock-google-auth-code", state });
-        expect(cbRes.status).toBe(200);
-        expect(cbRes.body.status).toBe("connected");
-        expect(cbRes.body.userId).toBe(userId);
-        expect(cbRes.body.accessToken).toBeUndefined();
+        expect(cbRes.status).toBe(302);
+        expect(await getOAuthCredentialsByUserId(db, userId)).toBeNull();
+        const completeRes = await request(app)
+            .post("/api/auth/google/calendar/complete")
+            .set("Authorization", `Bearer ${authToken}`)
+            .send({ code: new URL(cbRes.headers.location).searchParams.get("googleCalendarCode"), verifier: VERIFIER });
+        expect(completeRes.status).toBe(200);
+        expect(completeRes.body.status).toBe("connected");
+        expect(completeRes.body.accessToken).toBeUndefined();
 
         // Confirm tokens stored encrypted in DB
         const credRow = await getOAuthCredentialsByUserId(db, userId);

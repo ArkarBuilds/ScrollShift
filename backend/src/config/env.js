@@ -79,6 +79,8 @@ const envSchema = z.object({
     PG_SSL_REJECT_UNAUTHORIZED: z
         .preprocess((val) => parseBooleanEnv(val, true), z.boolean())
         .default(true),
+    // Participants must accept the privacy notice before clients can collect data. Always on in production.
+    REQUIRE_CONSENT: z.preprocess((val) => parseBooleanEnv(val, true), z.boolean()).default(true),
     CORS_ORIGIN: z.string().trim().default("http://localhost:5173"),
     EXTENSION_ORIGINS: optionalNonEmptyString,
 

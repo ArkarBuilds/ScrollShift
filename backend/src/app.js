@@ -40,6 +40,7 @@ function buildCorsOptions(corsOrigins = [], { nodeEnv = "development" } = {}) {
                 })
             );
         },
+        exposedHeaders: ["Content-Disposition"],
         methods: ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
         allowedHeaders: ["Content-Type", "Authorization", "Accept"],
         credentials: true,
@@ -185,6 +186,7 @@ export function createApp({
             analyticsService,
             companionPairingService,
             authTokenService,
+            requireConsent: resolvedNodeEnv === "production" || env.REQUIRE_CONSENT === true,
             nodeEnv: resolvedNodeEnv,
             nowFn
         })

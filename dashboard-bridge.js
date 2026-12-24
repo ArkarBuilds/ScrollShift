@@ -114,6 +114,11 @@
             return;
         }
 
+        if (msg.type === "EXTENSION_ACCOUNT_DELETED") {
+            sendToExtension({ type: "ACCOUNT_DELETED", userId: msg.userId }, { ok: true });
+            return;
+        }
+
         if (msg.type === "EXTENSION_TASK_STATUS_UPDATED") {
             sendToExtension(
                 {

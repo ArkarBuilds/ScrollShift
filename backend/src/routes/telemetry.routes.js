@@ -7,7 +7,7 @@ import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 
 const eventBodySchema = z.object({
     clientEventId: z.string().trim().min(1).max(120).optional(),
-    taskId: z.string().uuid().nullable().optional(),
+    taskId: z.guid().nullable().optional(),
     targetUrl: z.string().trim().min(1),
     triggerTimestamp: z.string().datetime({ offset: true }).optional(),
     interactionStatus: z.enum([
@@ -71,7 +71,7 @@ const reflectionQuerySchema = z.object({
 
 const workspaceLaunchBodySchema = z.object({
     launchId: z.string().trim().min(1).max(100),
-    taskId: z.string().uuid().nullable().optional(),
+    taskId: z.guid().nullable().optional(),
     sessionId: z.string().trim().max(100).nullable().optional(),
     shapingWeek: z.number().int().min(1).max(4),
     targetFeed: z.string().trim().max(100).nullable().optional(),

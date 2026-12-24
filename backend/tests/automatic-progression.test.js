@@ -234,6 +234,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
 
     it("jumps directly to the correct elapsed week even if the user did not open the app during earlier weeks", async () => {
         const onboardRes = await request(app).post("/api/users/onboard").send({
+            password: "Password123!",
             email: "away@sunway.edu.my",
             displayName: "Returning Student",
             targetDomain: "Python Programming",

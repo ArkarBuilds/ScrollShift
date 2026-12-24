@@ -15,6 +15,7 @@ const {
     resolvePostTaskChoice,
     resolveReflectionPrompt,
     attachPivotIntervention,
+    recordFeedAttention,
     REFLECTION_CHOICE
 } = require("../session-manager.js");
 
@@ -442,7 +443,8 @@ test("WP3 Batch 3: continuous streak tracking, Week 1-4 thresholds, leaving feed
         s = hb.state;
         assert.equal(hb.reflectionDecision, null);
     }
-    assert.equal(s.reflectionStreak.continuousMs, 20 * MIN);
+    // The 10 s spent solving the micro-task is not scrolling time.
+    assert.equal(s.reflectionStreak.continuousMs, 20 * MIN - 10_000);
 
     // Week 2: triggers reflection at 15 minutes and does NOT trigger repeatedly in same streak
     const w2Ref = resolveProgressionProfile({ shapingWeek: 2 }).reflection;
@@ -497,7 +499,8 @@ test("WP3 Batch 3: continuous streak tracking, Week 1-4 thresholds, leaving feed
             triggeredAt = t;
         }
     }
-    assert.equal(triggeredAt, 15 * MIN);
+    // 15 minutes of scrolling after the 5 s micro-task, seen at the next 30 s heartbeat.
+    assert.equal(triggeredAt, 15 * MIN + 30_000);
 
     // Respond with intentional browsing, then ensure further heartbeats do NOT trigger again
     const respondedW2 = resolveReflectionPrompt(s2, {
@@ -551,7 +554,8 @@ test("WP3 Batch 3: continuous streak tracking, Week 1-4 thresholds, leaving feed
         now: 5000
     }).state;
 
-    for (let t = 30_000; t <= 10 * MIN; t += 30_000) {
+    // The first 5 s were the micro-task, so 10 minutes of scrolling is reached one heartbeat later.
+    for (let t = 30_000; t <= 10 * MIN + 30_000; t += 30_000) {
         s4 = recordFeedHeartbeat(s4, {
             tabId: 1,
             feedType: "YOUTUBE_SHORTS",
@@ -566,7 +570,7 @@ test("WP3 Batch 3: continuous streak tracking, Week 1-4 thresholds, leaving feed
     const rejectedW4 = resolveReflectionPrompt(s4, {
         reflectionId: "ref-w4",
         choice: REFLECTION_CHOICE.INTENTIONAL,
-        now: 10 * MIN + 2000
+        now: 10 * MIN + 32_000
     });
     assert.equal(rejectedW4.accepted, false);
     assert.equal(rejectedW4.error, "WEEK4_TASK_PIVOT_REQUIRED");
@@ -574,13 +578,13 @@ test("WP3 Batch 3: continuous streak tracking, Week 1-4 thresholds, leaving feed
     const acceptedW4 = resolveReflectionPrompt(s4, {
         reflectionId: "ref-w4",
         choice: REFLECTION_CHOICE.TASK_PIVOT,
-        now: 10 * MIN + 3000
+        now: 10 * MIN + 33_000
     });
     assert.equal(acceptedW4.accepted, true);
     const pivoted = attachPivotIntervention(acceptedW4.state, {
         task: TASK,
         feedType: "YOUTUBE_SHORTS",
-        now: 10 * MIN + 3000,
+        now: 10 * MIN + 33_000,
         newSessionId: "s4-pivot"
     });
     assert.equal(pivoted.state.session.intervention.status, "pending");
@@ -685,4 +689,102 @@ test("WP3 Batch 5: T1 distraction duration tracks non-blocking browsing without 
         }
     );
     assert.equal(bypassed.events[0].practiceDurationMs, 0);
+});
+
+// HIGH-19: only active, unobstructed, focused feed time counts.
+const SHORTS = "YOUTUBE_SHORTS";
+const SEC = 1000;
+
+function measuredSession() {
+    const state = evaluateFeedEntry(createEmptySessionState(), {
+        tabId: 1, feedType: SHORTS, now: 0, candidateTask: TASK, newSessionId: "m1", focused: true, overlayOpen: false
+    }).state;
+    return resolveIntervention(state, { sessionId: "m1", taskId: TASK.task_id, outcome: "completed", now: 20 * SEC }).state;
+}
+const beat = (state, now, extra = {}) =>
+    recordFeedHeartbeat(state, { tabId: 1, feedType: SHORTS, now, focused: true, overlayOpen: false, ...extra }).state;
+const attend = (state, now, focused, overlayOpen = false, tabId = 1) =>
+    recordFeedAttention(state, { tabId, focused, overlayOpen, now }).state;
+const t1 = (state) => state.telemetry.t1PendingMs;
+const scrolled = (state) => state.reflectionStreak.continuousMs;
+
+test("HIGH-19: T1 and the scroll streak exclude the micro-task, then count", () => {
+    let state = measuredSession();
+    assert.equal(t1(state), 0);
+    state = beat(state, 50 * SEC);
+    assert.equal(t1(state), 30 * SEC);
+    assert.equal(scrolled(state), 30 * SEC);
+});
+
+test("HIGH-19: losing window focus pauses counting and returning resumes it in the same session", () => {
+    let state = beat(measuredSession(), 30 * SEC);
+    state = attend(state, 35 * SEC, false); // 15 s counted
+    state = beat(state, 60 * SEC, { focused: false });
+    state = beat(state, 90 * SEC, { focused: false });
+    assert.equal(t1(state), 15 * SEC);
+    state = attend(state, 100 * SEC, true);
+    state = beat(state, 120 * SEC);
+    assert.equal(t1(state), 35 * SEC);
+    assert.equal(scrolled(state), 35 * SEC);
+    assert.equal(state.session.sessionId, "m1");
+});
+
+test("HIGH-19: an overlay left on screen after completion is not feed time", () => {
+    let state = attend(measuredSession(), 20 * SEC, true, true);
+    state = beat(state, 50 * SEC, { overlayOpen: true });
+    assert.equal(t1(state), 0);
+    state = attend(state, 60 * SEC, true, false);
+    state = beat(state, 80 * SEC);
+    assert.equal(t1(state), 20 * SEC);
+});
+
+test("HIGH-19: a Week 3 justification prompt pauses counting until it is answered", () => {
+    let state = evaluateFeedEntry(createEmptySessionState(), {
+        tabId: 1, feedType: SHORTS, now: 0, candidateTask: TASK, newSessionId: "w3"
+    }).state;
+    state = resolveIntervention(state, {
+        sessionId: "w3", taskId: TASK.task_id, outcome: "completed", now: 10 * SEC,
+        requirePostTaskChoice: true, shapingWeek: 3
+    }).state;
+    state = beat(state, 40 * SEC);
+    assert.equal(t1(state), 0);
+    state = resolvePostTaskChoice(state, {
+        sessionId: "w3", taskId: TASK.task_id, action: "continue_browsing", now: 45 * SEC
+    }).state;
+    state = beat(state, 70 * SEC);
+    assert.equal(t1(state), 25 * SEC);
+});
+
+test("HIGH-19: a reflection prompt pauses counting until it is answered", () => {
+    const reflectionConfig = { enabled: true, thresholdMs: 60 * SEC };
+    let state = beat(measuredSession(), 50 * SEC, { reflectionConfig });
+    state = beat(state, 80 * SEC, { reflectionConfig, newReflectionId: "r1" });
+    assert.equal(state.reflectionStreak.promptPending, true);
+    assert.equal(t1(state), 60 * SEC);
+    state = beat(state, 110 * SEC, { reflectionConfig });
+    assert.equal(t1(state), 60 * SEC);
+    state = resolveReflectionPrompt(state, {
+        reflectionId: "r1", choice: REFLECTION_CHOICE.INTENTIONAL, now: 120 * SEC
+    }).state;
+    state = beat(state, 140 * SEC, { reflectionConfig });
+    assert.equal(t1(state), 80 * SEC);
+});
+
+test("HIGH-19: switching tabs counts only the focused feed, and background tabs count nothing", () => {
+    let state = beat(measuredSession(), 30 * SEC); // 10 s
+    state = recordFeedExit(state, { tabId: 1, now: 40 * SEC }).state; // hidden: 20 s
+    assert.equal(t1(state), 20 * SEC);
+    state = evaluateFeedEntry(state, {
+        tabId: 2, feedType: SHORTS, now: 200 * SEC, candidateTask: null, newSessionId: "x", focused: false
+    }).state;
+    state = recordFeedHeartbeat(state, { tabId: 2, feedType: SHORTS, now: 230 * SEC, focused: false }).state;
+    assert.equal(t1(state), 20 * SEC);
+
+    // A second window: one focused feed keeps counting, once.
+    state = evaluateFeedEntry(state, {
+        tabId: 3, feedType: SHORTS, now: 240 * SEC, candidateTask: null, newSessionId: "x", focused: true
+    }).state;
+    state = recordFeedHeartbeat(state, { tabId: 2, feedType: SHORTS, now: 250 * SEC, focused: false }).state;
+    state = recordFeedHeartbeat(state, { tabId: 3, feedType: SHORTS, now: 260 * SEC, focused: true }).state;
+    assert.equal(t1(state), 40 * SEC);
 });

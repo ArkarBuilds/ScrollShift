@@ -13,6 +13,14 @@ const AUTH_TOKEN_SECRET_KEY = "scrollshift.authToken";
 const FLUSH_INTERVAL_MS = 60 * 1000;
 const TICK_INTERVAL_MS = 15 * 1000;
 const DEFAULT_FETCH_TIMEOUT_MS = 6 * 1000;
+const EDITOR_SCHEMES = new Set([
+    "file",
+    "untitled",
+    "vscode-notebook-cell",
+    "vscode-remote",
+    "vscode-vfs",
+    "vscode-userdata"
+]);
 const DEACTIVATE_FETCH_TIMEOUT_MS = 3 * 1000;
 const BASE_RETRY_BACKOFF_MS = 15 * 1000;
 const MAX_RETRY_BACKOFF_MS = 10 * 60 * 1000;
@@ -212,6 +220,60 @@ async function activate(context) {
     let cachedUserId = resolveUserId(context, cachedAuthToken);
     let flushLock = Promise.resolve();
     let inFlightFlush = null;
+    let needsReconnect = false;
+
+    function setReconnectNeeded(needed) {
+        const newlyNeeded = needed && !needsReconnect;
+        needsReconnect = needed;
+        updateStatusBar();
+        if (newlyNeeded) {
+            Promise.resolve(
+                vscode.window.showWarningMessage(
+                    "ScrollShift sign-in expired. Coding time is saved on this computer. Reconnect to upload it.",
+                    "Reconnect"
+                )
+            ).then((choice) => {
+                if (choice) vscode.commands.executeCommand("scrollshift.connectAccount");
+            });
+        }
+    }
+
+    // Renews from half way through the token's life. Callers must hold the flush lock.
+    async function maintainSession() {
+        const token = cachedAuthToken;
+        let times;
+        try {
+            times = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+        } catch {
+            return;
+        }
+        if (!Number.isFinite(times.iat) || !Number.isFinite(times.exp)) return;
+        const nowSec = Date.now() / 1000;
+        if (nowSec >= times.exp) {
+            setReconnectNeeded(true);
+            return;
+        }
+        if (nowSec < times.iat + (times.exp - times.iat) / 2) return;
+        try {
+            const res = await fetchWithTimeout(`${getBackendUrl()}/api/auth/renew`, {
+                method: "POST",
+                headers: { Authorization: `Bearer ${token}` }
+            });
+            if (res.status === 401 || res.status === 403) {
+                setReconnectNeeded(true);
+                return;
+            }
+            const data = res.ok ? await res.json() : null;
+            // Another window may have changed the account while we were waiting.
+            if (data?.authToken && (await readStoredAuthToken(context)) === token) {
+                cachedAuthToken = data.authToken;
+                await storeAuthToken(context, data.authToken);
+                setReconnectNeeded(false);
+            }
+        } catch {
+            // Offline: try again at the next sync.
+        }
+    }
 
     function withFlushLock(work) {
         const run = flushLock.then(work);
@@ -303,6 +365,9 @@ async function activate(context) {
     async function adoptStoredIdentity() {
         const token = await readStoredAuthToken(context);
         const userId = resolveUserId(context, token);
+        if (token !== cachedAuthToken) {
+            needsReconnect = false;
+        }
         if (cachedUserId && cachedUserId !== userId) {
             await stashTrackedTime(cachedUserId);
             tracker.reset({ focused: vscode.window.state.focused });
@@ -323,6 +388,9 @@ async function activate(context) {
             statusBar.text = "$(plug) ScrollShift: Not linked";
             statusBar.tooltip =
                 "Click to link your ScrollShift account for T3 coding time tracking.";
+        } else if (needsReconnect) {
+            statusBar.text = "$(warning) ScrollShift: Reconnect";
+            statusBar.tooltip = "Sign-in expired. Coding time is saved locally until you reconnect.";
         } else {
             const state = tracker.getState();
             const mins = (state.accumulatedMs / 60_000).toFixed(1);
@@ -348,6 +416,9 @@ async function activate(context) {
         const run = withFlushLock(async () => {
             if (!overrideUserId) {
                 await adoptStoredIdentity();
+            }
+            if (!overrideUserId && cachedAuthToken) {
+                await maintainSession();
             }
             const authToken = overrideAuthToken !== null ? overrideAuthToken : cachedAuthToken;
             const userId = overrideUserId !== null ? overrideUserId : cachedUserId;
@@ -461,6 +532,9 @@ async function activate(context) {
                 }
             }
 
+            if (!overrideUserId && (authPaused || flushed > 0)) {
+                setReconnectNeeded(authPaused);
+            }
             updateStatusBar();
 
             return {
@@ -492,15 +566,27 @@ async function activate(context) {
         updateStatusBar();
     };
 
+    // Only source editors count. Output channels, logs, diffs of Git objects, the debug console and
+    // commit boxes are also "text documents", and terminals and panels leave no active editor.
+    const isEditorDocument = (document) => EDITOR_SCHEMES.has(document?.uri?.scheme);
+    const isActiveDocument = (document) =>
+        isEditorDocument(document) && vscode.window.activeTextEditor?.document === document;
+
     context.subscriptions.push(
         vscode.workspace.onDidChangeTextDocument((e) => {
-            if (e.contentChanges && e.contentChanges.length > 0) {
+            if (e.contentChanges && e.contentChanges.length > 0 && isActiveDocument(e.document)) {
                 onActivity();
             }
         }),
-        vscode.window.onDidChangeActiveTextEditor(() => onActivity()),
-        vscode.window.onDidChangeTextEditorSelection(() => onActivity()),
-        vscode.workspace.onDidSaveTextDocument(() => onActivity()),
+        vscode.window.onDidChangeActiveTextEditor((editor) => {
+            if (isEditorDocument(editor?.document)) onActivity();
+        }),
+        vscode.window.onDidChangeTextEditorSelection((e) => {
+            if (isEditorDocument(e.textEditor?.document)) onActivity();
+        }),
+        vscode.workspace.onDidSaveTextDocument((document) => {
+            if (isActiveDocument(document)) onActivity();
+        }),
         vscode.window.onDidChangeWindowState((windowState) => {
             if (!cachedAuthToken || !cachedUserId) {
                 tracker.onFocusChange(windowState.focused, Date.now());
@@ -556,6 +642,7 @@ async function activate(context) {
             }
             cachedAuthToken = nextAuthToken;
             cachedUserId = nextUserId;
+            needsReconnect = false;
             await storeAuthToken(context, nextAuthToken);
             await context.globalState.update(USER_ID_STATE_KEY, nextUserId);
 

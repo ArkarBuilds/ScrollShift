@@ -8,7 +8,9 @@ import {
     linkGoogleAccountToUser
 } from "../queries/user.queries.js";
 import { formatUserProfile } from "./user.controller.js";
-import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
+import { AUTH_TOKEN_SCOPES, MAX_SESSION_AGE_SEC } from "../services/auth-token.service.js";
+import { CURRENT_CONSENT_VERSION } from "../config/consent.js";
+import { GOOGLE_CALENDAR_SCOPES, matchesChallenge } from "../services/google-oauth.service.js";
 import { AppError } from "../utils/app-error.js";
 import { verifyPassword } from "../utils/password.js";
 
@@ -17,6 +19,7 @@ export function createAuthController({
     googleOAuthService,
     tokenService,
     authTokenService = null,
+    requireConsent = false,
     nowFn
 }) {
     const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
@@ -37,12 +40,93 @@ export function createAuthController({
         };
     }
 
+    // Single-use, and only for the browser holding the verifier.
+    function consumeBoundCode(code, verifier, expectCalendar) {
+        const payload = googleOAuthService.consumeAuthHandoffCode(code);
+        const isCalendar = payload.status === "calendar_pending";
+        if (isCalendar !== expectCalendar || !matchesChallenge(verifier, payload.challenge)) {
+            throw new AppError("This Google request was not started in this browser. Please try again.", {
+                statusCode: 401,
+                code: "INVALID_AUTH_CODE"
+            });
+        }
+        return payload;
+    }
+
+    const redirectTo = (res, returnTo, name, value) => {
+        const url = new URL(returnTo);
+        url.searchParams.set(name, value);
+        return res.redirect(302, url.toString());
+    };
+
     return {
+        async renewToken(req, res, next) {
+            try {
+                const { scope, sessionStartedAt } = req.auth;
+                const nowSec = Math.floor((getNow()?.getTime() ?? Date.now()) / 1000);
+                if (nowSec - sessionStartedAt >= MAX_SESSION_AGE_SEC) {
+                    throw new AppError("Please reconnect your ScrollShift account.", {
+                        statusCode: 401,
+                        code: "SESSION_TOO_OLD"
+                    });
+                }
+                if (requireConsent && req.user.consentVersion !== CURRENT_CONSENT_VERSION) {
+                    throw new AppError("Accept the latest privacy notice in the dashboard first.", {
+                        statusCode: 403,
+                        code: "CONSENT_REQUIRED"
+                    });
+                }
+                const issued = authTokenService.issueAccessToken({
+                    userId: req.user.userId,
+                    scope,
+                    tokenVersion: req.user.tokenVersion,
+                    sessionStartedAt
+                });
+                return res.status(200).json({ authToken: issued.token, authTokenExpiresAt: issued.expiresAt });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async completeGoogleCalendar(req, res, next) {
+            try {
+                const pending = consumeBoundCode(req.body.code, req.body.verifier, true);
+                if (pending.userId !== req.user.userId) {
+                    throw new AppError("Sign in to the account that started connecting Google Calendar.", {
+                        statusCode: 403,
+                        code: "OAUTH_ACCOUNT_MISMATCH"
+                    });
+                }
+                const tokens = await googleOAuthService.exchangeCodeForTokens({ code: pending.googleCode });
+                const granted = String(tokens.scope).split(/\s+/);
+                if (!GOOGLE_CALENDAR_SCOPES.every((scope) => granted.includes(scope))) {
+                    throw new AppError("Calendar access was not granted, so nothing was connected.", {
+                        statusCode: 400,
+                        code: "CALENDAR_SCOPE_DECLINED"
+                    });
+                }
+                const stored = await tokenService.storeCredentials(db, {
+                    userId: req.user.userId,
+                    accessToken: tokens.accessToken,
+                    refreshToken: tokens.refreshToken,
+                    tokenExpiry: tokens.tokenExpiry,
+                    scope: tokens.scope
+                });
+                return res.status(200).json({ status: "connected", scope: stored.scope });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
         async initiateGoogleOAuth(req, res, next) {
             try {
                 const { userId } = req.user;
                 const returnTo = req.query.returnTo || null;
-                const result = googleOAuthService.buildAuthorizationUrl({ userId, returnTo });
+                const result = googleOAuthService.buildAuthorizationUrl({
+                    userId,
+                    returnTo,
+                    challenge: req.query.challenge
+                });
 
                 if (req.query.redirect === "true") {
                     return res.redirect(302, result.authorizationUrl);
@@ -61,7 +145,7 @@ export function createAuthController({
         async initiateGoogleAuth(req, res, next) {
             try {
                 const returnTo = req.query.returnTo || null;
-                const result = googleOAuthService.buildAuthAuthorizationUrl({ returnTo });
+                const result = googleOAuthService.buildAuthAuthorizationUrl({ returnTo, challenge: req.query.challenge });
 
                 if (req.query.redirect === "true") {
                     return res.redirect(302, result.authorizationUrl);
@@ -82,20 +166,17 @@ export function createAuthController({
                 const { code, state, error: oauthError } = req.query;
 
                 if (oauthError) {
-                    // If this was an auth-mode redirect with a valid state & returnTo, redirect gracefully.
                     if (state) {
                         try {
                             const verified = googleOAuthService.verifyAndConsumeStateToken(state);
-                            if (verified.mode === "auth" && verified.returnTo) {
-                                const redirectUrl = new URL(verified.returnTo);
-                                redirectUrl.searchParams.set("googleAuthError", String(oauthError));
-                                return res.redirect(302, redirectUrl.toString());
+                            if (verified.returnTo) {
+                                const name = verified.mode === "auth" ? "googleAuthError" : "googleCalendarError";
+                                return redirectTo(res, verified.returnTo, name, String(oauthError));
                             }
                         } catch {
                             // Fall through to standard error response.
                         }
                     }
-
                     return next(
                         new AppError(`Google OAuth authorization was denied or failed: ${oauthError}`, {
                             statusCode: 400,
@@ -106,174 +187,76 @@ export function createAuthController({
                 }
 
                 // 1. Validate signed CSRF state token and recover mode / application userId.
-                const verifiedState = googleOAuthService.verifyAndConsumeStateToken(state);
-
-                // --- Mode A: Unauthenticated Google Sign-In / Sign-Up (+ automatic Calendar connect) ---
-                if (verifiedState.mode === "auth") {
-                    const now = getNow();
-                    const tokens = await googleOAuthService.exchangeCodeForTokens({ code });
-                    const googleProfile = await googleOAuthService.fetchGoogleUserProfile({
-                        accessToken: tokens.accessToken
-                    });
-
-                    // Prefer immutable google_sub match, then fall back to verified email lookup.
-                    let existing = await getUserAuthRecordByGoogleSub(db, googleProfile.sub, { now });
-                    if (!existing) {
-                        existing = await getUserAuthRecordByEmail(db, googleProfile.email, { now });
-                    }
-
-                    let handoffPayload;
-
-                    if (existing && existing.google_sub === googleProfile.sub) {
-                        // Returning Google user (or already-linked email+Google user)
-                        await tokenService.storeCredentials(db, {
-                            userId: existing.user_id,
-                            accessToken: tokens.accessToken,
-                            refreshToken: tokens.refreshToken,
-                            tokenExpiry: tokens.tokenExpiry,
-                            scope: tokens.scope
-                        });
-                        handoffPayload = {
-                            status: "authenticated",
-                            userId: existing.user_id,
-                            googleConnected: true,
-                            isNewUser: false,
-                            linkedExistingAccount: false
-                        };
-                    } else if (existing && existing.password_hash) {
-                        // Existing email/password account not yet linked to this Google account:
-                        // verify ownership of the existing password account before linking.
-                        const linkToken = googleOAuthService.createPendingLinkToken({
-                            userId: existing.user_id,
-                            email: existing.email,
-                            googleSub: googleProfile.sub,
-                            displayName: googleProfile.name,
-                            tokens
-                        });
-                        handoffPayload = {
-                            status: "link_required",
-                            email: existing.email,
-                            linkToken
-                        };
-                    } else if (existing) {
-                        // Legacy account with no password_hash and no prior google_sub: link safely.
-                        const linked = await linkGoogleAccountToUser(
-                            db,
-                            {
-                                userId: existing.user_id,
-                                googleSub: googleProfile.sub,
-                                displayName: googleProfile.name
-                            },
-                            { now }
-                        );
-                        await tokenService.storeCredentials(db, {
-                            userId: linked.user_id,
-                            accessToken: tokens.accessToken,
-                            refreshToken: tokens.refreshToken,
-                            tokenExpiry: tokens.tokenExpiry,
-                            scope: tokens.scope
-                        });
-                        handoffPayload = {
-                            status: "authenticated",
-                            userId: linked.user_id,
-                            googleConnected: true,
-                            isNewUser: false,
-                            linkedExistingAccount: true
-                        };
-                    } else {
-                        // Brand-new Google user: create user with password_hash = NULL and store tokens.
-                        const created = await createGoogleUser(
-                            db,
-                            {
-                                email: googleProfile.email,
-                                displayName: googleProfile.name,
-                                googleSub: googleProfile.sub
-                            },
-                            { now }
-                        );
-                        await tokenService.storeCredentials(db, {
-                            userId: created.user_id,
-                            accessToken: tokens.accessToken,
-                            refreshToken: tokens.refreshToken,
-                            tokenExpiry: tokens.tokenExpiry,
-                            scope: tokens.scope
-                        });
-                        handoffPayload = {
-                            status: "authenticated",
-                            userId: created.user_id,
-                            googleConnected: true,
-                            isNewUser: true,
-                            linkedExistingAccount: false
-                        };
-                    }
-
-                    const authCode = googleOAuthService.createAuthHandoffCode(handoffPayload);
-
-                    if (verifiedState.returnTo) {
-                        const redirectUrl = new URL(verifiedState.returnTo);
-                        redirectUrl.searchParams.set("googleAuthCode", authCode);
-                        return res.redirect(302, redirectUrl.toString());
-                    }
-
-                    if (handoffPayload.status === "link_required") {
-                        return res.status(200).json({
-                            status: "link_required",
-                            email: handoffPayload.email,
-                            linkToken: handoffPayload.linkToken,
-                            authCode
-                        });
-                    }
-
-                    const user = await getUserProfileById(db, handoffPayload.userId, { now });
-                    return res.status(200).json({
-                        status: "authenticated",
-                        authCode,
-                        user: formatUserProfile(user),
-                        ...buildDashboardTokenPayload(user),
-                        googleConnected: true,
-                        isNewUser: Boolean(handoffPayload.isNewUser),
-                        linkedExistingAccount: Boolean(handoffPayload.linkedExistingAccount)
-                    });
+                const verified = googleOAuthService.verifyAndConsumeStateToken(state);
+                const { returnTo, challenge } = verified;
+                if (!returnTo || !challenge) {
+                    throw new AppError("Invalid OAuth state", { statusCode: 400, code: "INVALID_OAUTH_STATE" });
                 }
 
-                // --- Mode B: Existing authenticated Google Calendar connect flow ---
-                const { userId, returnTo } = verifiedState;
-
-                // 2. Verify the application user still exists before storing credentials.
-                const user = await findUserById(db, userId, { now: getNow() });
-                if (!user) {
-                    return next(
-                        new AppError("Application user associated with OAuth state was not found", {
-                            statusCode: 404,
-                            code: "USER_NOT_FOUND"
-                        })
-                    );
+                // Calendar: nothing is stored until the initiating, signed-in browser confirms.
+                if (verified.mode !== "auth") {
+                    const pending = googleOAuthService.createAuthHandoffCode({
+                        status: "calendar_pending",
+                        userId: verified.userId,
+                        googleCode: code,
+                        challenge
+                    });
+                    return redirectTo(res, returnTo, "googleCalendarCode", pending);
                 }
 
-                // 3. Exchange authorization code for Google access & refresh tokens.
+                // Sign-in / sign-up: identity only. No Google tokens are stored.
+                const now = getNow();
                 const tokens = await googleOAuthService.exchangeCodeForTokens({ code });
-
-                // 4. Encrypt tokens with AES-256-GCM and store in oauth_credentials.
-                const stored = await tokenService.storeCredentials(db, {
-                    userId,
-                    accessToken: tokens.accessToken,
-                    refreshToken: tokens.refreshToken,
-                    tokenExpiry: tokens.tokenExpiry,
-                    scope: tokens.scope
+                const googleProfile = await googleOAuthService.fetchGoogleUserProfile({
+                    accessToken: tokens.accessToken
                 });
 
-                if (returnTo) {
-                    const redirectUrl = new URL(returnTo);
-                    redirectUrl.searchParams.set("googleConnected", "true");
-                    return res.redirect(302, redirectUrl.toString());
+                // Prefer immutable google_sub match, then fall back to verified email lookup.
+                let existing = await getUserAuthRecordByGoogleSub(db, googleProfile.sub, { now });
+                if (!existing) {
+                    existing = await getUserAuthRecordByEmail(db, googleProfile.email, { now });
                 }
 
-                return res.status(200).json({
-                    status: "connected",
-                    userId: stored.user_id,
-                    tokenExpiry: new Date(stored.token_expiry).toISOString(),
-                    scope: stored.scope
+                const signedIn = (userId, extra = {}) => ({
+                    status: "authenticated",
+                    userId,
+                    isNewUser: false,
+                    linkedExistingAccount: false,
+                    ...extra
                 });
+                let handoffPayload;
+
+                if (existing && existing.google_sub === googleProfile.sub) {
+                    handoffPayload = signedIn(existing.user_id);
+                } else if (existing && existing.password_hash) {
+                    // Existing email/password account not yet linked to this Google account:
+                    // verify ownership of the existing password account before linking.
+                    const linkToken = googleOAuthService.createPendingLinkToken({
+                        userId: existing.user_id,
+                        email: existing.email,
+                        googleSub: googleProfile.sub,
+                        displayName: googleProfile.name
+                    });
+                    handoffPayload = { status: "link_required", email: existing.email, linkToken };
+                } else if (existing) {
+                    // Legacy account with no password_hash and no prior google_sub: link safely.
+                    const linked = await linkGoogleAccountToUser(
+                        db,
+                        { userId: existing.user_id, googleSub: googleProfile.sub, displayName: googleProfile.name },
+                        { now }
+                    );
+                    handoffPayload = signedIn(linked.user_id, { linkedExistingAccount: true });
+                } else {
+                    const created = await createGoogleUser(
+                        db,
+                        { email: googleProfile.email, displayName: googleProfile.name, googleSub: googleProfile.sub },
+                        { now }
+                    );
+                    handoffPayload = signedIn(created.user_id, { isNewUser: true });
+                }
+
+                const authCode = googleOAuthService.createAuthHandoffCode({ ...handoffPayload, challenge });
+                return redirectTo(res, returnTo, "googleAuthCode", authCode);
             } catch (error) {
                 return next(error);
             }
@@ -281,7 +264,7 @@ export function createAuthController({
 
         async exchangeGoogleAuthCode(req, res, next) {
             try {
-                const payload = googleOAuthService.consumeAuthHandoffCode(req.body.code);
+                const payload = consumeBoundCode(req.body.code, req.body.verifier, false);
 
                 if (payload.status === "link_required") {
                     return res.status(200).json({
@@ -305,7 +288,7 @@ export function createAuthController({
                     status: "authenticated",
                     user: formatUserProfile(user),
                     ...buildDashboardTokenPayload(user),
-                    googleConnected: Boolean(payload.googleConnected),
+                    googleConnected: (await tokenService.getConnectionStatus(db, payload.userId)).connected,
                     isNewUser: Boolean(payload.isNewUser),
                     linkedExistingAccount: Boolean(payload.linkedExistingAccount)
                 });
@@ -356,19 +339,11 @@ export function createAuthController({
                     { now }
                 );
 
-                await tokenService.storeCredentials(db, {
-                    userId: linkedUser.user_id,
-                    accessToken: consumed.tokens.accessToken,
-                    refreshToken: consumed.tokens.refreshToken,
-                    tokenExpiry: consumed.tokens.tokenExpiry,
-                    scope: consumed.tokens.scope
-                });
-
                 return res.status(200).json({
                     status: "linked",
                     user: formatUserProfile(linkedUser),
                     ...buildDashboardTokenPayload(linkedUser),
-                    googleConnected: true
+                    googleConnected: (await tokenService.getConnectionStatus(db, linkedUser.user_id)).connected
                 });
             } catch (error) {
                 return next(error);

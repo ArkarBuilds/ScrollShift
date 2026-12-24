@@ -68,6 +68,16 @@ export function createTokenService({
         });
     }
 
+    /** Asks Google to withdraw this account's grant. Stored tokens are deleted by the caller. */
+    async function revokeGoogleGrant(db, userId) {
+        const record = await getOAuthCredentialsByUserId(db, userId);
+        if (!record) return false;
+        const refreshToken = decryptSecret(record.encrypted_refresh_token, getEncryptionKey(), {
+            aad: tokenAad(userId, "refresh_token")
+        });
+        return googleOAuthService.revokeToken({ token: refreshToken });
+    }
+
     async function getConnectionStatus(db, userId) {
         const record = await getOAuthCredentialsByUserId(db, userId);
         if (!record) {
@@ -191,6 +201,7 @@ export function createTokenService({
     }
 
     async function disconnect(db, userId) {
+        await revokeGoogleGrant(db, userId).catch(() => {});
         return withTransaction(db, async (tx) => {
             const deleted = await deleteOAuthCredentialsByUserId(tx, userId);
             const clearedBlocks = await deleteCalendarBlocksForUser(tx, userId);
@@ -206,6 +217,7 @@ export function createTokenService({
     return {
         storeCredentials,
         getConnectionStatus,
+        revokeGoogleGrant,
         getValidAccessToken,
         disconnect
     };

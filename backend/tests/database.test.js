@@ -85,7 +85,8 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "008_progression_started_at.sql",
             "009_user_password_and_google_auth.sql",
             "010_auth_token_revocation.sql",
-            "011_telemetry_reliability.sql"
+            "011_telemetry_reliability.sql",
+            "012_consent_and_account_deletion.sql"
         ]);
         expect(firstRun.skipped).toEqual([]);
 
@@ -102,7 +103,8 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "008_progression_started_at.sql",
             "009_user_password_and_google_auth.sql",
             "010_auth_token_revocation.sql",
-            "011_telemetry_reliability.sql"
+            "011_telemetry_reliability.sql",
+            "012_consent_and_account_deletion.sql"
         ]);
 
         const tablesResult = await db.query(
@@ -116,6 +118,7 @@ describe("Database migrations, schema constraints, and relational integrity", ()
 
         expect(tableNames).toEqual([
             "calendar_blocks",
+            "deletion_log",
             "interception_events",
             "micro_tasks",
             "oauth_credentials",

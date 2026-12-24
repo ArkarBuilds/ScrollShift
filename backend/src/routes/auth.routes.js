@@ -2,12 +2,18 @@ import { Router } from "express";
 import { z } from "zod";
 import { createAuthController } from "../controllers/auth.controller.js";
 import { createUserContextMiddleware } from "../middleware/user-context.middleware.js";
+import { createPasswordAttemptLimiters, createRateLimiter } from "../middleware/rate-limit.middleware.js";
 import { validateRequest } from "../middleware/validation.middleware.js";
 import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 
+// Both are required: see matchesChallenge in google-oauth.service.js.
+const flowStartShape = {
+    returnTo: z.string().url(),
+    challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/, "Invalid sign-in challenge")
+};
 const initiateQuerySchema = z.object({
     redirect: z.enum(["true", "false"]).optional(),
-    returnTo: z.string().url().optional()
+    ...flowStartShape
 });
 
 const callbackQuerySchema = z.object({
@@ -16,13 +22,11 @@ const callbackQuerySchema = z.object({
     error: z.string().min(1).optional()
 });
 
-const startAuthQuerySchema = z.object({
-    redirect: z.enum(["true", "false"]).optional(),
-    returnTo: z.string().url().optional()
-});
+const startAuthQuerySchema = initiateQuerySchema;
 
 const exchangeBodySchema = z.object({
-    code: z.string().trim().min(1, "Authorization code is required")
+    code: z.string().trim().min(1, "Authorization code is required"),
+    verifier: z.string().min(43).max(128)
 });
 
 const linkAccountBodySchema = z.object({
@@ -35,6 +39,7 @@ export function createAuthRoutes({
     googleOAuthService,
     tokenService,
     authTokenService = null,
+    requireConsent = false,
     nowFn
 }) {
     const router = Router();
@@ -43,6 +48,7 @@ export function createAuthRoutes({
         googleOAuthService,
         tokenService,
         authTokenService,
+        requireConsent,
         nowFn
     });
     const requireDashboardUser = createUserContextMiddleware({
@@ -77,6 +83,7 @@ export function createAuthRoutes({
 
     router.post(
         "/google/link",
+        ...createPasswordAttemptLimiters(nowFn),
         validateRequest({ body: linkAccountBodySchema }),
         controller.confirmGoogleAccountLink
     );
@@ -106,6 +113,23 @@ export function createAuthRoutes({
         requireDashboardUser,
         controller.disconnectGoogleCalendar
     );
+
+    router.post(
+        "/google/calendar/complete",
+        requireDashboardUser,
+        validateRequest({ body: exchangeBodySchema }),
+        controller.completeGoogleCalendar
+    );
+
+    // Keeps the extension and VS Code signed in. A revoked or expired token cannot be renewed.
+    const requireClient = createUserContextMiddleware({
+        db,
+        authTokenService,
+        allowedScopes: [AUTH_TOKEN_SCOPES.EXTENSION, AUTH_TOKEN_SCOPES.COMPANION],
+        nowFn
+    });
+    const renewLimit = createRateLimiter({ limit: 30, windowMs: 60 * 60_000, keyFn: (req) => req.user.userId, nowFn });
+    router.post("/renew", requireClient, renewLimit, controller.renewToken);
 
     // Session token revocation
     router.post("/logout", requireAnyAuthenticatedUser, controller.logout);

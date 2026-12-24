@@ -6,6 +6,8 @@ import {
     updateUserProfile,
     upsertOnboardedUser
 } from "../queries/user.queries.js";
+import { collectAccountData, deleteAccount, recordConsent } from "../queries/account.queries.js";
+import { CURRENT_CONSENT_VERSION } from "../config/consent.js";
 import { getShapingWeekProfile, toClientProgressionProfile } from "../config/shaping-weeks.js";
 import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 import { AppError } from "../utils/app-error.js";
@@ -40,6 +42,8 @@ export function formatUserProfile(row) {
             ? row.selected_calendar_ids
             : null,
         onboardingCompleted: Boolean(row.onboarding_completed),
+        consentVersion: row.consent_version ?? null,
+        consentRequired: row.consent_version !== CURRENT_CONSENT_VERSION,
         hasPassword: Boolean(row.has_password),
         googleLinked: Boolean(row.google_sub),
         lastTaskGenerationAt: row.last_task_generation_at
@@ -56,6 +60,9 @@ export function createUserController({
     taskGenerationService = null,
     companionPairingService = null,
     authTokenService = null,
+    tokenService = null,
+    googleOAuthService = null,
+    requireConsent = false,
     nowFn
 }) {
     const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
@@ -76,9 +83,68 @@ export function createUserController({
         };
     }
 
+    const consentError = () =>
+        new AppError("Accept the privacy notice and research consent in the ScrollShift dashboard first.", {
+            statusCode: 403,
+            code: "CONSENT_REQUIRED"
+        });
+    const lacksConsent = (version) => requireConsent && version !== CURRENT_CONSENT_VERSION;
+
     return {
+        async acceptConsent(req, res, next) {
+            try {
+                if (req.body.consentVersion !== CURRENT_CONSENT_VERSION) {
+                    return next(new AppError("The privacy notice has changed. Reload the page and read it again.", {
+                        statusCode: 409,
+                        code: "CONSENT_VERSION_MISMATCH"
+                    }));
+                }
+                await recordConsent(db, req.user.userId, CURRENT_CONSENT_VERSION);
+                const user = await getUserProfileById(db, req.user.userId, { now: getNow() });
+                return res.status(200).json({ status: "accepted", user: formatUserProfile(user) });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async exportMyData(req, res, next) {
+            try {
+                const data = await collectAccountData(db, req.user.userId);
+                res.setHeader("Content-Disposition", 'attachment; filename="scrollshift-data.json"');
+                res.setHeader("Cache-Control", "no-store");
+                return res.status(200).json({ exportedAt: new Date().toISOString(), ...data });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async deleteMyAccount(req, res, next) {
+            try {
+                const { userId, email } = req.user;
+                const record = await getUserAuthRecordByEmail(db, email, { now: getNow() });
+                const confirmed = record?.password_hash
+                    ? await verifyPassword(req.body.password ?? "", record.password_hash)
+                    : String(req.body.confirmEmail ?? "").toLowerCase() === email.toLowerCase();
+                if (!confirmed) {
+                    // 400, not 401: the session is valid and must not be signed out.
+                    return next(new AppError(
+                        record?.password_hash ? "Incorrect password." : "Type your account email address to confirm.",
+                        { statusCode: 400, code: "DELETION_NOT_CONFIRMED" }
+                    ));
+                }
+                // Best effort: deleting the account must not depend on Google being reachable.
+                await tokenService?.revokeGoogleGrant?.(db, userId).catch(() => {});
+                await deleteAccount(db, userId);
+                console.log(`[Account] Deleted account ${userId}`);
+                return res.status(200).json({ status: "deleted", userId });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
         async registerUser(req, res, next) {
             try {
+                if (lacksConsent(req.body.consentVersion)) return next(consentError());
                 const now = getNow();
                 const existing = await getUserProfileByEmail(db, req.body.email, { now });
                 if (existing) {
@@ -104,6 +170,10 @@ export function createUserController({
                     },
                     { now }
                 );
+                if (req.body.consentVersion === CURRENT_CONSENT_VERSION) {
+                    await recordConsent(db, user.user_id, CURRENT_CONSENT_VERSION);
+                    user.consent_version = CURRENT_CONSENT_VERSION;
+                }
 
                 return res.status(201).json({
                     status: "created",
@@ -169,6 +239,9 @@ export function createUserController({
                         })
                     );
                 }
+                if (req.body.clientType === AUTH_TOKEN_SCOPES.COMPANION && lacksConsent(authUser.consent_version)) {
+                    return next(consentError());
+                }
 
                 const loginScope =
                     req.body.clientType === AUTH_TOKEN_SCOPES.COMPANION
@@ -187,6 +260,7 @@ export function createUserController({
 
         async onboardUser(req, res, next) {
             try {
+                if (lacksConsent(req.body.consentVersion)) return next(consentError());
                 const now = getNow();
                 const existing = await getUserProfileByEmail(db, req.body.email, { now });
                 if (existing) {
@@ -213,6 +287,11 @@ export function createUserController({
                     },
                     { now }
                 );
+
+                if (req.body.consentVersion === CURRENT_CONSENT_VERSION) {
+                    await recordConsent(db, user.user_id, CURRENT_CONSENT_VERSION);
+                    user.consent_version = CURRENT_CONSENT_VERSION;
+                }
 
                 // Asynchronously prepare initial exercises after onboarding completes.
                 taskGenerationService?.triggerReplenishmentAsync(db, {
@@ -249,6 +328,7 @@ export function createUserController({
 
         async updateMyProfile(req, res, next) {
             try {
+                if (lacksConsent(req.user.consentVersion)) return next(consentError());
                 const now = getNow();
                 const previousProfile = await getUserProfileById(db, req.user.userId, { now });
                 if (!previousProfile) {
@@ -301,6 +381,7 @@ export function createUserController({
                         })
                     );
                 }
+                if (lacksConsent(req.user.consentVersion)) return next(consentError());
                 const issued = companionPairingService.issuePairingCode(req.user.userId);
                 return res.status(201).json(issued);
             } catch (error) {
@@ -348,6 +429,7 @@ export function createUserController({
                         })
                     );
                 }
+                if (lacksConsent(req.user.consentVersion)) return next(consentError());
                 const issued = authTokenService.issueAccessToken({
                     userId: req.user.userId,
                     scope: AUTH_TOKEN_SCOPES.EXTENSION,
