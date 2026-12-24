@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { getApiBaseUrl } from "../../api/client.js";
+import { api as defaultApi, getApiBaseUrl } from "../../api/client.js";
 import { StatusMessage } from "../StatusMessage.jsx";
 
 const DASHBOARD_SOURCE = "scrollshift-dashboard";
@@ -55,7 +55,7 @@ function sendBridgeRequest(type, payload = {}) {
     });
 }
 
-export function BrowserExtensionSection({ user, onSynced }) {
+export function BrowserExtensionSection({ api = defaultApi, user, onSynced }) {
     // "checking" | "not_detected" | "installed_disconnected" | "syncing" | "connected" | "error"
     const [extState, setExtState] = useState("checking");
     const [statusNote, setStatusNote] = useState("");
@@ -128,9 +128,21 @@ export function BrowserExtensionSection({ user, onSynced }) {
     const handleConnectAutomatic = async () => {
         setExtState("syncing");
         setStatusNote("");
+        let extensionToken = null;
+        try {
+            const issued = await api.createExtensionToken();
+            extensionToken = issued?.authToken || null;
+        } catch {
+            if (!mountedRef.current) return;
+            setExtState("error");
+            setStatusNote("Could not authorize the browser extension. Please sign in again.");
+            return;
+        }
+        if (!mountedRef.current) return;
         const result = await sendBridgeRequest("EXTENSION_CONNECT", {
             backendUrl: getApiBaseUrl(),
-            userId: user.userId
+            userId: user.userId,
+            authToken: extensionToken
         });
         if (!mountedRef.current) return;
 
@@ -168,7 +180,7 @@ export function BrowserExtensionSection({ user, onSynced }) {
         }
     };
 
-    const handleManualConnect = (event) => {
+    const handleManualConnect = async (event) => {
         event.preventDefault();
         const trimmed = manualId.trim();
         if (!trimmed) {
@@ -189,12 +201,24 @@ export function BrowserExtensionSection({ user, onSynced }) {
 
         setExtState("syncing");
         setStatusNote("");
+        let extensionToken = null;
+        try {
+            const issued = await api.createExtensionToken();
+            extensionToken = issued?.authToken || null;
+        } catch {
+            if (!mountedRef.current) return;
+            setExtState("error");
+            setStatusNote("Could not authorize the browser extension. Please sign in again.");
+            return;
+        }
+        if (!mountedRef.current) return;
         window.chrome.runtime.sendMessage(
             trimmed,
             {
                 type: "CONFIGURE_SYNC",
                 backendUrl: getApiBaseUrl(),
-                userId: user.userId
+                userId: user.userId,
+                authToken: extensionToken
             },
             (response) => {
                 if (!mountedRef.current) return;
@@ -323,25 +347,38 @@ export function BrowserExtensionSection({ user, onSynced }) {
 
             {extState === "not_detected" && (
                 <div className="space-y-4">
-                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
-                        <p className="text-xs font-medium text-slate-800">
-                            Quick setup for this development build
-                        </p>
-                        <ol className="list-decimal list-inside space-y-1.5 text-xs leading-relaxed text-slate-600">
-                            <li>
-                                Open{" "}
-                                <code className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-slate-800">
-                                    chrome://extensions
-                                </code>{" "}
-                                in Google Chrome and turn on Developer mode.
-                            </li>
-                            <li>
-                                Choose <strong>Load unpacked</strong> and select your ScrollShift
-                                project folder (or reload the extension if already installed).
-                            </li>
-                            <li>Return here and click Check again to connect automatically.</li>
-                        </ol>
-                    </div>
+                    {import.meta.env.DEV ? (
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                            <p className="text-xs font-medium text-slate-800">
+                                Quick setup for this development build
+                            </p>
+                            <ol className="list-decimal list-inside space-y-1.5 text-xs leading-relaxed text-slate-600">
+                                <li>
+                                    Open{" "}
+                                    <code className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-slate-800">
+                                        chrome://extensions
+                                    </code>{" "}
+                                    in Google Chrome and turn on Developer mode.
+                                </li>
+                                <li>
+                                    Choose <strong>Load unpacked</strong> and select your ScrollShift
+                                    project folder (or reload the extension if already installed).
+                                </li>
+                                <li>Return here and click Check again to connect automatically.</li>
+                            </ol>
+                        </div>
+                    ) : (
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2">
+                            <p className="text-xs font-medium text-slate-800">
+                                Install the ScrollShift browser extension
+                            </p>
+                            <p className="text-xs leading-relaxed text-slate-600">
+                                Install and enable the ScrollShift extension in Google Chrome, then
+                                return here and click <strong>Check again</strong> to link your
+                                account automatically.
+                            </p>
+                        </div>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-3">
                         <button

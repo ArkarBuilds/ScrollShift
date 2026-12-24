@@ -11,9 +11,10 @@ import { createTaskGenerationService } from "./services/task-generation.service.
 import { createAnswerEvaluationService } from "./services/answer-evaluation.service.js";
 import { createAnalyticsService } from "./services/analytics.service.js";
 import { createCompanionPairingService } from "./services/companion-pairing.service.js";
+import { createAuthTokenService } from "./services/auth-token.service.js";
 import { AppError } from "./utils/app-error.js";
 
-function buildCorsOptions(corsOrigins = []) {
+function buildCorsOptions(corsOrigins = [], { nodeEnv = "development" } = {}) {
     const normalizedOrigins = Array.from(
         new Set(
             corsOrigins
@@ -21,7 +22,7 @@ function buildCorsOptions(corsOrigins = []) {
                 .filter(Boolean)
         )
     );
-    const allowAll = normalizedOrigins.includes("*");
+    const allowAll = nodeEnv !== "production" && normalizedOrigins.includes("*");
 
     return {
         origin(origin, callback) {
@@ -40,7 +41,7 @@ function buildCorsOptions(corsOrigins = []) {
             );
         },
         methods: ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-        allowedHeaders: ["Content-Type", "X-User-Id", "Authorization", "Accept"],
+        allowedHeaders: ["Content-Type", "Authorization", "Accept"],
         credentials: true,
         optionsSuccessStatus: 204
     };
@@ -143,10 +144,31 @@ export function createApp({
             nowFn
         });
 
+    const authTokenService =
+        services.authTokenService ||
+        createAuthTokenService({
+            env,
+            nowFn
+        });
+
     const app = express();
-    const corsMiddleware = cors(buildCorsOptions(resolvedCorsOrigins));
+    app.locals.authTokenService = authTokenService;
+    if (resolvedNodeEnv === "production") {
+        app.set("trust proxy", 1);
+    }
+
+    const corsMiddleware = cors(buildCorsOptions(resolvedCorsOrigins, { nodeEnv: resolvedNodeEnv }));
 
     app.disable("x-powered-by");
+    app.use((req, res, next) => {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("X-Frame-Options", "DENY");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        if (resolvedNodeEnv === "production") {
+            res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+        }
+        next();
+    });
     app.use(corsMiddleware);
     app.options("*", corsMiddleware);
     app.use(express.json({ limit: "1mb" }));
@@ -162,6 +184,8 @@ export function createApp({
             answerEvaluationService,
             analyticsService,
             companionPairingService,
+            authTokenService,
+            nodeEnv: resolvedNodeEnv,
             nowFn
         })
     );

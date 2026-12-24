@@ -4,6 +4,8 @@ export default defineConfig({
     test: {
         environment: "node",
         include: ["tests/**/*.test.js"],
-        testTimeout: 15000
+        testTimeout: 15000,
+        // Hooks start PGlite and run every migration, which can exceed the 10s default under load.
+        hookTimeout: 30000
     }
 });

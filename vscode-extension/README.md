@@ -1,10 +1,32 @@
-# ScrollShift T3 Companion (VS Code Extension)
+# ScrollShift T3 Companion
 
-Tracks active VS Code coding time (`t3_workspace_min`) only when VS Code is focused and you are actively interacting (2-minute idle timeout), then syncs sessions to `POST /api/telemetry/sessions`.
+Tracks active, focused, idle-free VS Code coding time (`T3`) and syncs completed sessions to your ScrollShift account.
 
-## Local Usage
-1. Open the `vscode-extension` folder in VS Code and press `F5` (Run Extension) — or symlink/copy it into `~/.vscode/extensions/scrollshift-companion`.
-2. Run **ScrollShift: Connect Account** from the Command Palette (`Ctrl+Shift+P`) and choose either:
-   - **Connect with pairing code** (generate a single-use 5-minute code in the ScrollShift dashboard **Profile** page — works for both Google Sign-In and email/password accounts, or click **Open in VS Code**), or
-   - **Sign in with email & password** (authenticates via `POST /api/users/login`).
-3. Code normally; active focused time flushes automatically every minute (or via **ScrollShift: Sync T3 Session Now**), updating **Practice time** and **Focus Stamina Index (FSI)** on the dashboard.
+## Installing from VSIX (Beta Testers)
+
+1. Download the `scrollshift-companion-0.1.0.vsix` file.
+2. In VS Code, open the **Extensions** view (`Ctrl+Shift+X` / `Cmd+Shift+X`).
+3. Click the `...` menu in the top-right of the Extensions panel and choose **Install from VSIX...**.
+4. Select `scrollshift-companion-0.1.0.vsix`.
+5. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run **ScrollShift: Connect Account**, then enter your pairing code from the ScrollShift Dashboard or sign in.
+
+## Commands
+
+- **ScrollShift: Connect Account** (`scrollshift.connectAccount`) — Pair VS Code with your ScrollShift account.
+- **ScrollShift: Sync T3 Session Now** (`scrollshift.flushNow`) — Immediately flush active/queued T3 telemetry.
+- **ScrollShift: Disconnect Account** (`scrollshift.disconnectAccount`) — Revoke the local token and clear credentials.
+
+## Settings
+
+- `scrollshift.backendUrl` — ScrollShift backend API base URL (HTTPS required for remote servers).
+
+## Local Development
+
+1. Open this repository in VS Code.
+2. Press `F5` (or symlink `vscode-extension` into `%USERPROFILE%\.vscode\extensions\scrollshift-companion-0.1.0` and reload VS Code).
+3. In local development, `config.json` defaults to `http://localhost:4000` with `requireHttps: false`.
+4. To build a production VSIX:
+   ```powershell
+   $env:SCROLLSHIFT_API_ORIGIN = "https://your-api-domain.example"
+   node scripts/build-vscode-extension.mjs --prod
+   ```

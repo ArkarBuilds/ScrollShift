@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.vsix
+*.zip
+.env
+.env.*
+!.env.example
+*.log
+
+# Keys, credential downloads and test coverage
+*.pem
+*.key
+client_secret*.json
+coverage/

@@ -9,8 +9,8 @@ import { DEFAULT_TIMEZONE, detectBrowserTimeZone } from "./utils/timezone.js";
 function createMockApi(overrides = {}) {
     const baseUser = {
         userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
-        email: "arkar@sunway.edu.my",
-        displayName: "Arkar Kyaw",
+        email: "sam@example.com",
+        displayName: "Sam Example",
         targetDomain: "JavaScript",
         skillLevel: "intermediate",
         learningObjective: "Master async patterns and closures",
@@ -37,6 +37,7 @@ function createMockApi(overrides = {}) {
             }
             return {
                 status: "created",
+                authToken: "mock-dashboard-jwt-token",
                 user: {
                     ...baseUser,
                     userId: "new-user-uuid-1234",
@@ -52,7 +53,7 @@ function createMockApi(overrides = {}) {
         }),
         loginUser: vi.fn(async ({ email, password }) => {
             if (email?.toLowerCase() === baseUser.email.toLowerCase() && password === "Password123!") {
-                return { status: "authenticated", user: baseUser };
+                return { status: "authenticated", authToken: "mock-dashboard-jwt-token", user: baseUser };
             }
             const err = new Error("Invalid email or password.");
             err.status = 401;
@@ -61,6 +62,7 @@ function createMockApi(overrides = {}) {
         }),
         onboardUser: vi.fn(async (payload) => ({
             status: "created",
+            authToken: "mock-dashboard-jwt-token",
             user: { ...baseUser, ...payload, onboardingCompleted: true }
         })),
         getGoogleSignInUrl: vi.fn(async () => ({
@@ -68,11 +70,13 @@ function createMockApi(overrides = {}) {
         })),
         exchangeGoogleAuthCode: vi.fn(async () => ({
             status: "authenticated",
+            authToken: "mock-dashboard-jwt-token",
             googleConnected: true,
             user: baseUser
         })),
         confirmGoogleAccountLink: vi.fn(async () => ({
             status: "linked",
+            authToken: "mock-dashboard-jwt-token",
             googleConnected: true,
             user: { ...baseUser, googleLinked: true }
         })),
@@ -81,6 +85,11 @@ function createMockApi(overrides = {}) {
             expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
             vscodeUri: "vscode://scrollshift.scrollshift-companion/connect?code=ABCD-EFGH"
         })),
+        createExtensionToken: vi.fn(async () => ({
+            authToken: "mock-extension-jwt-token",
+            authTokenScope: "extension"
+        })),
+        logout: vi.fn(async () => ({ status: "revoked" })),
         getMyProfile: vi.fn(async () => ({ user: baseUser })),
         updateMyProfile: vi.fn(async (userId, payload) => ({
             status: "updated",
@@ -108,7 +117,7 @@ function createMockApi(overrides = {}) {
             selectedCalendarIds: ["primary"],
             count: 3,
             calendars: [
-                { id: "arkar@gmail.com", summary: "Arkar Kyaw", primary: true, selected: true, accessRole: "owner" },
+                { id: "sam.calendar@example.com", summary: "Sam Example", primary: true, selected: true, accessRole: "owner" },
                 { id: "classes@group.calendar.google.com", summary: "Classes", primary: false, selected: false, accessRole: "owner" },
                 { id: "holidays@group.v.calendar.google.com", summary: "Holidays in Malaysia", primary: false, selected: false, accessRole: "reader" }
             ]
@@ -233,6 +242,7 @@ describe("ScrollShift React Dashboard", () => {
     });
 
     afterEach(() => {
+        vi.useRealTimers();
         vi.restoreAllMocks();
     });
 
@@ -270,7 +280,7 @@ describe("ScrollShift React Dashboard", () => {
 
         await user.clear(screen.getByLabelText(/Email Address/i));
         await user.clear(screen.getByLabelText(/^Password$/i));
-        await user.type(screen.getByLabelText(/Email Address/i), "arkar@sunway.edu.my");
+        await user.type(screen.getByLabelText(/Email Address/i), "sam@example.com");
         await user.type(screen.getByLabelText(/^Password$/i), "StrongPass123!");
         await user.click(screen.getByRole("button", { name: /^Continue$/i }));
         expect(
@@ -338,7 +348,7 @@ describe("ScrollShift React Dashboard", () => {
         expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
         expect(screen.queryByText(/Welcome, New Student/i)).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: /Switch Account/i })).not.toBeInTheDocument();
-        expect(localStorage.getItem("scrollshift_user_id")).toBeTruthy();
+        expect(localStorage.getItem("scrollshift_auth_token")).toBeTruthy();
     });
 
     it("supports returning-user email/password login via the Log in link and blocks invalid credentials", async () => {
@@ -356,7 +366,7 @@ describe("ScrollShift React Dashboard", () => {
         expect(screen.getByText(/Enter the email address for your profile\./i)).toBeInTheDocument();
         expect(screen.getByText(/Enter your password\./i)).toBeInTheDocument();
 
-        await user.type(screen.getByLabelText(/Email Address/i), "arkar@sunway.edu.my");
+        await user.type(screen.getByLabelText(/Email Address/i), "sam@example.com");
         await user.type(screen.getByLabelText(/^Password$/i), "WrongPassword!");
         await user.click(screen.getByRole("button", { name: /^Log in$/i }));
         expect(await screen.findByText(/Invalid email or password\./i)).toBeInTheDocument();
@@ -367,7 +377,7 @@ describe("ScrollShift React Dashboard", () => {
 
         await waitFor(() =>
             expect(api.loginUser).toHaveBeenLastCalledWith({
-                email: "arkar@sunway.edu.my",
+                email: "sam@example.com",
                 password: "Password123!"
             })
         );
@@ -409,7 +419,7 @@ describe("ScrollShift React Dashboard", () => {
         const apiLink = createMockApi({
             exchangeGoogleAuthCode: vi.fn(async () => ({
                 status: "link_required",
-                email: "arkar@sunway.edu.my",
+                email: "sam@example.com",
                 linkToken: "link-token-123"
             }))
         });
@@ -444,7 +454,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("renders Overview with genuine zero-data and missing-data states and directs disconnected users to Schedule", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
         const api = createMockApi({
             getGoogleStatus: vi.fn(async () => ({ connected: false })),
             getSchedule: vi.fn(async () => ({ blocks: [] }))
@@ -480,7 +490,11 @@ describe("ScrollShift React Dashboard", () => {
     });
 
     it("renders populated Overview metrics, weekly chart, upcoming learning window, and recent practice activity", async () => {
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        // The weekly chart is built around today's date, so pin it to the fixtures' week.
+        // Only Date is faked: timers stay real so findBy* queries still poll.
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-12-23T04:00:00.000Z"));
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
         const api = createMockApi({
             getAnalytics: vi.fn(async () => ({
                 userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
@@ -537,7 +551,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("opens Profile from the avatar menu, edits learning goals without exposing shaping-week controls, and logs out cleanly", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
         const api = createMockApi();
 
         render(<App api={api} />);
@@ -545,7 +559,7 @@ describe("ScrollShift React Dashboard", () => {
 
         // Open top-right circular avatar dropdown
         const avatarBtn = screen.getByRole("button", { name: /Open profile menu/i });
-        expect(avatarBtn).toHaveTextContent("AK");
+        expect(avatarBtn).toHaveTextContent("SE");
         await user.click(avatarBtn);
 
         const menu = screen.getByRole("menu", { name: /Profile options/i });
@@ -556,8 +570,11 @@ describe("ScrollShift React Dashboard", () => {
         // Navigate to Profile page
         await user.click(within(menu).getByRole("menuitem", { name: "Profile" }));
         expect(await screen.findByRole("heading", { name: /^Profile$/i })).toBeInTheDocument();
-        expect(screen.getByLabelText(/Email address/i)).toHaveValue("arkar@sunway.edu.my");
-        expect(screen.getByText(/Week 2 of 4 · Engagement/i)).toBeInTheDocument();
+        expect(screen.getByLabelText(/Email address/i)).toHaveValue("sam@example.com");
+        expect(
+            screen.getByRole("progressbar", { name: /Week 2 of 4, Engagement/i })
+        ).toBeInTheDocument();
+        expect(screen.getByText(/Week 2 · Current/i)).toBeInTheDocument();
 
         // System-managed progression: no shaping week select & no raw timezone exposure
         expect(screen.queryByLabelText(/Shaping Week/i)).not.toBeInTheDocument();
@@ -575,13 +592,13 @@ describe("ScrollShift React Dashboard", () => {
         // Log out clears session storage and returns to signup/onboarding
         await user.click(screen.getByRole("button", { name: /Open profile menu/i }));
         await user.click(screen.getByRole("menuitem", { name: "Log out" }));
-        expect(localStorage.getItem("scrollshift_user_id")).toBeNull();
+        expect(localStorage.getItem("scrollshift_auth_token")).toBeNull();
         expect(await screen.findByRole("heading", { name: /Create your account/i })).toBeInTheDocument();
     });
 
     it("keeps Schedule, Practice, and Progress pages accessible and functional via the new navigation", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
         const api = createMockApi();
 
         render(<App api={api} />);
@@ -593,7 +610,7 @@ describe("ScrollShift React Dashboard", () => {
         await user.click(within(desktopNav).getByRole("button", { name: "Schedule" }));
         expect(await screen.findByRole("heading", { name: /Google Calendar/i })).toBeInTheDocument();
 
-        const primaryCheckbox = screen.getByLabelText(/Arkar Kyaw/i);
+        const primaryCheckbox = screen.getByLabelText(/Sam Example/i);
         const classesCheckbox = screen.getByLabelText(/Classes/i);
         expect(primaryCheckbox).toBeChecked();
         expect(classesCheckbox).not.toBeChecked();
@@ -603,7 +620,7 @@ describe("ScrollShift React Dashboard", () => {
         await waitFor(() =>
             expect(api.saveCalendarSelection).toHaveBeenCalledWith(
                 "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
-                ["arkar@gmail.com", "classes@group.calendar.google.com"]
+                ["sam.calendar@example.com", "classes@group.calendar.google.com"]
             )
         );
         // Save Selection automatically re-syncs the 7-day availability matrix
@@ -631,7 +648,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("renders the redesigned Schedule planner, skips past learning windows for next opportunity, annotates real telemetry, and hides raw timezone strings", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
 
         const pastStart = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
         const pastEnd = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
@@ -643,10 +660,10 @@ describe("ScrollShift React Dashboard", () => {
             listCalendars: vi.fn(async () => ({
                 userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
                 hasCustomSelection: true,
-                selectedCalendarIds: ["arkar@gmail.com"],
+                selectedCalendarIds: ["sam.calendar@example.com"],
                 count: 2,
                 calendars: [
-                    { id: "arkar@gmail.com", summary: "Arkar Kyaw", primary: true, selected: true, accessRole: "owner", timeZone: "Asia/Kuala_Lumpur" },
+                    { id: "sam.calendar@example.com", summary: "Sam Example", primary: true, selected: true, accessRole: "owner", timeZone: "Asia/Kuala_Lumpur" },
                     { id: "classes@group.calendar.google.com", summary: "Classes", primary: false, selected: false, accessRole: "owner", timeZone: "Asia/Kuala_Lumpur" }
                 ]
             })),
@@ -724,7 +741,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("renders all 7 exercise types, supports completing an exercise with reflection, and connects the browser extension automatically without raw IDs", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
 
         const allSevenTasks = [
             {
@@ -979,7 +996,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("renders the redesigned Progress page with honest day-1 zero and unavailable states", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
         const api = createMockApi();
 
         render(<App api={api} />);
@@ -1043,7 +1060,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("supports time range switching and renders populated Progress trends, denominators, and practice breakdowns", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
 
         const buildPopulatedAnalytics = (range = "7d") => ({
             userId: "cf2399a8-dc31-4a89-acc9-fe2091d8df47",
@@ -1184,7 +1201,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("distinguishes 4 dashboard practice completions from 1 extension intervention on Progress", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
 
         const api = createMockApi({
             getAnalytics: vi.fn(async () => ({
@@ -1248,7 +1265,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("surfaces extension VS Code handoff attempts in Overview and Progress without fabricating session time", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
 
         const api = createMockApi({
             getAnalytics: vi.fn(async () => ({
@@ -1357,14 +1374,14 @@ describe("ScrollShift React Dashboard", () => {
     it("displays the backend progression stage week and matching description on the Practice page and syncs it to Profile", async () => {
         const user = userEvent.setup();
         const userId = "cf2399a8-dc31-4a89-acc9-fe2091d8df47";
-        localStorage.setItem("scrollshift_user_id", userId);
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
 
         const api = createMockApi({
             getMyProfile: vi.fn(async () => ({
                 user: {
                     userId,
-                    email: "arkar@sunway.edu.my",
-                    displayName: "Arkar Kyaw",
+                    email: "sam@example.com",
+                    displayName: "Sam Example",
                     targetDomain: "JavaScript",
                     skillLevel: "intermediate",
                     learningObjective: "Master async patterns and closures",
@@ -1441,7 +1458,7 @@ describe("ScrollShift React Dashboard", () => {
 
     it("displays consistent distinct focus session counts between Overall FSI and Behavioural Improvement cards", async () => {
         const user = userEvent.setup();
-        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+        localStorage.setItem("scrollshift_auth_token", "mock-dashboard-jwt-token");
 
         const api = createMockApi({
             getAnalytics: vi.fn(async () => ({

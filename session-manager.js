@@ -15,7 +15,7 @@
 
 const SESSION_CONFIG = Object.freeze({
     // A new session starts if the user has been away from ALL targeted feeds longer than this.
-    INACTIVITY_LIMIT_MS: 1 * 60 * 1000,
+    INACTIVITY_LIMIT_MS: 10 * 60 * 1000,
     // A new session starts on the next feed entry once the session is this old (measured from startedAt).
     MAX_SESSION_DURATION_MS: 60 * 60 * 1000,
     // How often a visible feed tab reports that it is still active.
@@ -141,7 +141,10 @@ function advanceDistractionTime(state, now, config = SESSION_CONFIG) {
     telemetry.lastT1TickAt = now;
 }
 
-function drainPendingT1Telemetry(prevState, { minDurationMs = 1000, now = Date.now() } = {}) {
+function drainPendingT1Telemetry(
+    prevState,
+    { minDurationMs = 1000, now = Date.now(), clientSessionId = null } = {}
+) {
     const state = cloneState(prevState);
     const telemetry = state.telemetry;
     if (!telemetry || !Number.isFinite(telemetry.t1PendingMs) || telemetry.t1PendingMs < minDurationMs) {
@@ -152,7 +155,11 @@ function drainPendingT1Telemetry(prevState, { minDurationMs = 1000, now = Date.n
     const startMs = Number.isFinite(telemetry.t1SegmentStartAt)
         ? telemetry.t1SegmentStartAt
         : Math.max(0, now - durationMs);
-    const endMs = Math.max(startMs, now);
+    // Prefer the last recorded tick timestamp so stale tabs / OS sleep never inflate endTimestamp.
+    const rawEndMs = Number.isFinite(telemetry.lastT1TickAt)
+        ? telemetry.lastT1TickAt
+        : Math.min(now, startMs + durationMs);
+    const endMs = Math.max(startMs, rawEndMs);
     const t1DistractionMin = Number((durationMs / 60_000).toFixed(2));
 
     telemetry.t1PendingMs = 0;
@@ -162,11 +169,19 @@ function drainPendingT1Telemetry(prevState, { minDurationMs = 1000, now = Date.n
         return { state, sessionPayload: null };
     }
 
+    const startTimestamp = new Date(startMs).toISOString();
+    const endTimestamp = new Date(endMs).toISOString();
+    const resolvedClientSessionId =
+        typeof clientSessionId === "string" && clientSessionId.trim()
+            ? clientSessionId.trim()
+            : `t1:${startMs}:${endMs}:${t1DistractionMin}`;
+
     return {
         state,
         sessionPayload: {
-            startTimestamp: new Date(startMs).toISOString(),
-            endTimestamp: new Date(endMs).toISOString(),
+            clientSessionId: resolvedClientSessionId,
+            startTimestamp,
+            endTimestamp,
             t1DistractionMin,
             t2EducationalMin: 0,
             t3WorkspaceMin: 0,

@@ -402,6 +402,8 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
             },
             services: { geminiService: mockGeminiService, taskGenerationService }
         });
+        const bearerFor = (uid) =>
+            `Bearer ${app.locals.authTokenService.issueAccessToken({ userId: uid, scope: "dashboard" }).token}`;
 
         // 1. Onboard User A
         const onboardA = await request(app).post("/api/users/onboard").send({
@@ -453,7 +455,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         const userBId = onboardB.body.user.userId;
 
         // 2. Empty behavioural analytics state before any usage
-        const emptyAnalytics = await request(app).get("/api/telemetry/analytics").set("x-user-id", userAId);
+        const emptyAnalytics = await request(app).get("/api/telemetry/analytics").set("Authorization", bearerFor(userAId));
         expect(emptyAnalytics.status).toBe(200);
         expect(emptyAnalytics.body.hasData).toBe(false);
         expect(emptyAnalytics.body.focusStaminaIndex).toBeNull();
@@ -461,7 +463,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         // 3. Generate tasks for User A
         const gen1 = await request(app)
             .post("/api/tasks/generate")
-            .set("x-user-id", userAId)
+            .set("Authorization", bearerFor(userAId))
             .send({ count: 2, force: true });
         expect(gen1.status).toBe(200);
         expect(gen1.body.generatedCount).toBe(2);
@@ -471,7 +473,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         // 4. Update learning goals (Week 2, intermediate) without repeating onboarding
         const updatedProfile = await request(app)
             .put("/api/users/me")
-            .set("x-user-id", userAId)
+            .set("Authorization", bearerFor(userAId))
             .send({ skillLevel: "intermediate", currentShapingWeek: 2 });
         expect(updatedProfile.status).toBe(200);
         expect(updatedProfile.body.user.currentShapingWeek).toBe(2);
@@ -479,26 +481,26 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         // 5. Generate again -> skips duplicate prompt and saves only the unique new task
         const gen2 = await request(app)
             .post("/api/tasks/generate")
-            .set("x-user-id", userAId)
+            .set("Authorization", bearerFor(userAId))
             .send({ count: 2, force: true });
         expect(gen2.status).toBe(200);
         expect(gen2.body.generatedCount).toBe(1);
         expect(gen2.body.skippedDuplicates).toBe(1);
 
         // 6. User isolation: User B sees 0 tasks and cannot modify User A's task
-        const bobAvailable = await request(app).get("/api/tasks/available").set("x-user-id", userBId);
+        const bobAvailable = await request(app).get("/api/tasks/available").set("Authorization", bearerFor(userBId));
         expect(bobAvailable.body.count).toBe(0);
 
         const bobPatchAlice = await request(app)
             .patch(`/api/tasks/${firstTaskId}/status`)
-            .set("x-user-id", userBId)
+            .set("Authorization", bearerFor(userBId))
             .send({ status: "completed" });
         expect(bobPatchAlice.status).toBe(404);
 
         // 7. Extension sync returns extension-ready payloads and marks synced_at
         const syncRes = await request(app)
             .post("/api/tasks/sync")
-            .set("x-user-id", userAId)
+            .set("Authorization", bearerFor(userAId))
             .send({ limit: 10 });
         expect(syncRes.status).toBe(200);
         expect(syncRes.body.syncedCount).toBe(3);
@@ -512,7 +514,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         // 8. Complete task + record telemetry event & session -> analytics populated accurately
         const completeRes = await request(app)
             .patch(`/api/tasks/${firstTaskId}/status`)
-            .set("x-user-id", userAId)
+            .set("Authorization", bearerFor(userAId))
             .send({ status: "completed" });
         expect(completeRes.status).toBe(200);
         expect(completeRes.body.task.status).toBe("completed");
@@ -520,7 +522,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         // Subsequent extension sync excludes the completed task and includes it in resolvedTasks
         const syncAfterComplete = await request(app)
             .post("/api/tasks/sync")
-            .set("x-user-id", userAId)
+            .set("Authorization", bearerFor(userAId))
             .send({ limit: 10 });
         expect(syncAfterComplete.status).toBe(200);
         expect(syncAfterComplete.body.tasks.some((t) => t.task_id === firstTaskId)).toBe(false);
@@ -529,14 +531,14 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
             status: "completed"
         });
 
-        await request(app).post("/api/telemetry/events").set("x-user-id", userAId).send({
+        await request(app).post("/api/telemetry/events").set("Authorization", bearerFor(userAId)).send({
             taskId: firstTaskId,
             targetUrl: "YOUTUBE_SHORTS",
             interactionStatus: "completed",
             responseLatencyMs: 3200
         });
 
-        await request(app).post("/api/telemetry/sessions").set("x-user-id", userAId).send({
+        await request(app).post("/api/telemetry/sessions").set("Authorization", bearerFor(userAId)).send({
             startTimestamp: "2026-12-22T10:00:00Z",
             endTimestamp: "2026-12-22T10:30:00Z",
             t1DistractionMin: 10,
@@ -545,13 +547,13 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
             wlrFlag: true
         });
 
-        const statusRes = await request(app).get("/api/tasks/status").set("x-user-id", userAId);
+        const statusRes = await request(app).get("/api/tasks/status").set("Authorization", bearerFor(userAId));
         expect(statusRes.status).toBe(200);
         expect(statusRes.body.generationActive).toBe(true);
         expect(statusRes.body.counts.completed).toBe(1);
         expect(statusRes.body.counts.available).toBe(2);
 
-        const analytics = await request(app).get("/api/telemetry/analytics").set("x-user-id", userAId);
+        const analytics = await request(app).get("/api/telemetry/analytics").set("Authorization", bearerFor(userAId));
         expect(analytics.status).toBe(200);
         expect(analytics.body.hasData).toBe(true);
         // FSI = ((10 + 2.5*10) / (10 + 10 + 2.5*10)) * 100 = 77.8
@@ -570,17 +572,17 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
             [userAId]
         );
 
-        const disconnectRes = await request(app).delete("/api/auth/google").set("x-user-id", userAId);
+        const disconnectRes = await request(app).delete("/api/auth/google").set("Authorization", bearerFor(userAId));
         expect(disconnectRes.status).toBe(200);
         expect(disconnectRes.body.status).toBe("disconnected");
         expect(disconnectRes.body.clearedBlocks).toBe(1);
 
-        const scheduleAfterDisconnect = await request(app).get("/api/schedule").set("x-user-id", userAId);
+        const scheduleAfterDisconnect = await request(app).get("/api/schedule").set("Authorization", bearerFor(userAId));
         expect(scheduleAfterDisconnect.status).toBe(200);
         expect(scheduleAfterDisconnect.body.count).toBe(0);
         expect(scheduleAfterDisconnect.body.blocks).toEqual([]);
 
-        const profileAfterDisconnect = await request(app).get("/api/users/me").set("x-user-id", userAId);
+        const profileAfterDisconnect = await request(app).get("/api/users/me").set("Authorization", bearerFor(userAId));
         expect(profileAfterDisconnect.body.user.selectedCalendarIds).toBeNull();
     });
 });
@@ -702,7 +704,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
             count: 3
         });
 
-        let avail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        let avail = await request(app).get("/api/tasks/available").set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`);
         expect(avail.body.count).toBe(3);
 
         // 2. Inventory already sufficient: replenishment skips calling Gemini
@@ -717,7 +719,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         const firstTaskId = avail.body.tasks[0].task_id;
         const completeRes = await request(app)
             .patch(`/api/tasks/${firstTaskId}/status`)
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`)
             .send({ status: "completed" });
         expect(completeRes.status).toBe(200);
 
@@ -725,7 +727,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         expect(geminiRequests).toHaveLength(2);
         expect(geminiRequests[1].count).toBe(1);
 
-        avail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        avail = await request(app).get("/api/tasks/available").set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`);
         expect(avail.body.count).toBe(3);
         expect(avail.body.tasks.some((t) => t.task_id === firstTaskId)).toBe(false);
 
@@ -733,7 +735,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         const secondTaskId = avail.body.tasks[0].task_id;
         const dismissRes = await request(app)
             .patch(`/api/tasks/${secondTaskId}/status`)
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`)
             .send({ status: "dismissed" });
         expect(dismissRes.status).toBe(200);
 
@@ -764,12 +766,12 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
 
         // 6. Gemini failure does NOT break task completion or extension sync, applies cooldown, then recovers
         shouldFailGemini = true;
-        const currentAvail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        const currentAvail = await request(app).get("/api/tasks/available").set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`);
         const thirdTaskId = currentAvail.body.tasks[0].task_id;
 
         const completeDuringOutage = await request(app)
             .patch(`/api/tasks/${thirdTaskId}/status`)
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`)
             .send({ status: "completed" });
         expect(completeDuringOutage.status).toBe(200);
         await taskGenerationService.waitForInFlightReplenishment(userId);
@@ -778,7 +780,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         // Extension sync during cooldown still succeeds and returns resolvedTasks without hammering Gemini
         const syncDuringCooldown = await request(app)
             .post("/api/tasks/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`)
             .send({ limit: 10 });
         expect(syncDuringCooldown.status).toBe(200);
         expect(syncDuringCooldown.body.tasks.some((t) => t.task_id === firstTaskId)).toBe(false);
@@ -800,7 +802,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         currentNowMs += 65_000;
         const syncAfterCooldown = await request(app)
             .post("/api/tasks/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`)
             .send({ limit: 10 });
         expect(syncAfterCooldown.status).toBe(200);
         await taskGenerationService.waitForInFlightReplenishment(userId);
@@ -816,7 +818,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         );
         const schedSyncRes = await request(app)
             .post("/api/schedule/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`)
             .send({ timezone: "Asia/Kuala_Lumpur" });
         expect(schedSyncRes.status).toBe(200);
         await taskGenerationService.waitForInFlightReplenishment(userId);
@@ -826,7 +828,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         // 8. Profile domain change preserves completed JavaScript history, replaces stale available tasks, and generates Python tasks
         const profileUpdate = await request(app)
             .put("/api/users/me")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`)
             .send({
                 targetDomain: "Python Programming",
                 skillLevel: "intermediate",
@@ -843,7 +845,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
             count: 3
         });
 
-        const pythonAvail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        const pythonAvail = await request(app).get("/api/tasks/available").set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`);
         expect(pythonAvail.body.count).toBe(3);
         expect(pythonAvail.body.tasks.every((t) => t.target_domain === "Python Programming")).toBe(true);
 
@@ -851,7 +853,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
         const completedHistory = await request(app)
             .get("/api/tasks/history")
             .query({ status: "completed" })
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`);
         expect(completedHistory.body.count).toBe(2);
         expect(completedHistory.body.tasks.every((t) => t.target_domain === "JavaScript")).toBe(true);
     });
@@ -930,7 +932,7 @@ describe("Centralized Automatic Gemini Task Replenishment", () => {
             count: 6
         });
 
-        const avail = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        const avail = await request(app).get("/api/tasks/available").set("Authorization", `Bearer ${app.locals.authTokenService.issueAccessToken({ userId, scope: "dashboard" }).token}`);
         expect(avail.body.count).toBe(6);
         expect(avail.body.tasks.every((t) => t.target_domain === "Backend Development")).toBe(true);
         expect(avail.body.tasks.some((t) => String(t.task_id).startsWith("fallback_"))).toBe(false);

@@ -39,29 +39,70 @@ describe("Environment configuration", () => {
             "chrome-extension://mplfmdpbegcgpeijajhjjceadicmiafk"
         ]);
 
-        const prodDefaultEnv = loadEnv(
-            {
-                NODE_ENV: "production",
-                DATABASE_URL: "postgresql://postgres:secret@localhost:5432/test_db",
-                CORS_ORIGIN: "https://app.scrollshift.example"
-            },
-            { skipDotenv: true }
-        );
-        expect(prodDefaultEnv.EXTENSION_CORS_ORIGINS).toEqual([]);
-
         const prodConfiguredEnv = loadEnv(
             {
                 NODE_ENV: "production",
-                DATABASE_URL: "postgresql://postgres:secret@localhost:5432/test_db",
+                DATABASE_URL: "postgresql://postgres:secret@db.example.com:5432/prod_db?sslmode=require",
                 CORS_ORIGIN: "https://app.scrollshift.example",
-                EXTENSION_ORIGINS: "prodextensionid123, chrome-extension://anotherid456"
+                DASHBOARD_URL: "https://app.scrollshift.example",
+                EXTENSION_ORIGINS: "prodextensionid123, chrome-extension://anotherid456",
+                GOOGLE_CLIENT_ID: "prod-client.apps.googleusercontent.com",
+                GOOGLE_CLIENT_SECRET: "prod-google-secret",
+                GOOGLE_REDIRECT_URI: "https://api.scrollshift.example/api/auth/google/callback",
+                TOKEN_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                AUTH_TOKEN_SECRET: "prod-auth-token-secret-at-least-32-chars",
+                GEMINI_API_KEY: "prod-gemini-key"
             },
             { skipDotenv: true }
         );
+        expect(prodConfiguredEnv.PG_SSL).toBe(true);
         expect(prodConfiguredEnv.EXTENSION_CORS_ORIGINS).toEqual([
             "chrome-extension://prodextensionid123",
             "chrome-extension://anotherid456"
         ]);
+    });
+
+    it("rejects production configuration with missing secrets, HTTP URLs, or localhost origins", () => {
+        const baseProd = {
+            NODE_ENV: "production",
+            DATABASE_URL: "postgresql://postgres:secret@db.example.com:5432/prod_db",
+            CORS_ORIGIN: "https://app.scrollshift.example",
+            DASHBOARD_URL: "https://app.scrollshift.example",
+            EXTENSION_ORIGINS: "chrome-extension://prodextensionid123",
+            GOOGLE_CLIENT_ID: "prod-client.apps.googleusercontent.com",
+            GOOGLE_CLIENT_SECRET: "prod-google-secret",
+            GOOGLE_REDIRECT_URI: "https://api.scrollshift.example/api/auth/google/callback",
+            TOKEN_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            AUTH_TOKEN_SECRET: "prod-auth-token-secret-at-least-32-chars",
+            GEMINI_API_KEY: "prod-gemini-key"
+        };
+
+        // Missing AUTH_TOKEN_SECRET & EXTENSION_ORIGINS
+        expect(() =>
+            loadEnv({ ...baseProd, AUTH_TOKEN_SECRET: "", EXTENSION_ORIGINS: "" }, { skipDotenv: true })
+        ).toThrow(/AUTH_TOKEN_SECRET.*EXTENSION_ORIGINS/i);
+
+        // Localhost or HTTP rejected in production
+        expect(() =>
+            loadEnv({ ...baseProd, CORS_ORIGIN: "http://localhost:5173" }, { skipDotenv: true })
+        ).toThrow(/HTTPS.*localhost/i);
+        expect(() =>
+            loadEnv({ ...baseProd, GOOGLE_REDIRECT_URI: "http://api.scrollshift.example/cb" }, { skipDotenv: true })
+        ).toThrow(/GOOGLE_REDIRECT_URI/i);
+        expect(() =>
+            loadEnv({ ...baseProd, CORS_ORIGIN: "*" }, { skipDotenv: true })
+        ).toThrow(/wildcard/i);
+
+        for (const host of ["127.0.0.1", "127.0.0.2", "127.1", "127.255.255.254", "0.0.0.0", "localhost", "localhost.", "foo.localhost", "[::1]", "[::ffff:127.0.0.1]"]) {
+            expect(() =>
+                loadEnv({ ...baseProd, DASHBOARD_URL: `https://${host}` }, { skipDotenv: true })
+            ).toThrow(/DASHBOARD_URL/);
+        }
+        for (const host of ["api.example.invalid", "127.example.invalid", "localhost.example.invalid", "mylocalhost.invalid"]) {
+            expect(() =>
+                loadEnv({ ...baseProd, DASHBOARD_URL: `https://${host}` }, { skipDotenv: true })
+            ).not.toThrow();
+        }
     });
 
     it("rejects missing or invalid DATABASE_URL", () => {
@@ -124,6 +165,29 @@ describe("Express foundation, health check, middleware, and graceful shutdown", 
         expect(Number.isNaN(Date.parse(res.body.timestamp))).toBe(false);
     });
 
+    it("sanitizes /api/health errors and sets security headers in production mode", async () => {
+        const brokenDb = {
+            async query() {
+                throw new Error("password authentication failed for user postgres on 10.0.0.12");
+            }
+        };
+
+        const app = createApp({
+            db: brokenDb,
+            corsOrigins: ["https://app.scrollshift.example"],
+            nodeEnv: "production"
+        });
+
+        const res = await request(app).get("/api/health");
+        expect(res.status).toBe(503);
+        expect(res.body.database.message).toBe("Database unavailable");
+        expect(res.body.database.message).not.toContain("10.0.0.12");
+        expect(res.headers["x-content-type-options"]).toBe("nosniff");
+        expect(res.headers["x-frame-options"]).toBe("DENY");
+        expect(res.headers["referrer-policy"]).toBe("no-referrer");
+        expect(res.headers["strict-transport-security"]).toContain("max-age=31536000");
+    });
+
     it("enforces CORS allowed origins (dashboard & extension), handles OPTIONS preflight, and rejects unknown origins", async () => {
         const env = loadEnv(
             {
@@ -152,7 +216,7 @@ describe("Express foundation, health check, middleware, and graceful shutdown", 
             .options("/api/tasks/sync")
             .set("Origin", extensionOrigin)
             .set("Access-Control-Request-Method", "POST")
-            .set("Access-Control-Request-Headers", "Content-Type, X-User-Id");
+            .set("Access-Control-Request-Headers", "Content-Type, Authorization");
         expect(preflight.status).toBe(204);
         expect(preflight.headers["access-control-allow-origin"]).toBe(extensionOrigin);
         expect(preflight.headers["access-control-allow-credentials"]).toBe("true");
@@ -163,16 +227,15 @@ describe("Express foundation, health check, middleware, and graceful shutdown", 
         expect(preflight.headers["access-control-allow-methods"]).toContain("DELETE");
         expect(preflight.headers["access-control-allow-methods"]).toContain("OPTIONS");
         expect(preflight.headers["access-control-allow-headers"]).toContain("Content-Type");
-        expect(preflight.headers["access-control-allow-headers"]).toContain("X-User-Id");
+        expect(preflight.headers["access-control-allow-headers"]).toContain("Authorization");
 
         const extensionPost = await request(app)
             .post("/api/tasks/sync")
             .set("Origin", extensionOrigin)
             .set("Content-Type", "application/json")
-            .set("X-User-Id", "00000000-0000-4000-8000-000000000000")
             .send({ cachedTaskIds: [] });
-        // Passes CORS (404 because dummy user UUID does not exist, proving user validation stays intact)
-        expect(extensionPost.status).toBe(404);
+        // Passes CORS (401 because no Bearer token was supplied, proving auth enforcement stays intact)
+        expect(extensionPost.status).toBe(401);
         expect(extensionPost.headers["access-control-allow-origin"]).toBe(extensionOrigin);
 
         const denied = await request(app)

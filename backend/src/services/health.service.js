@@ -4,7 +4,7 @@ import { pingDatabase } from "../queries/health.queries.js";
  * Evaluates API and PostgreSQL availability separately so callers can tell
  * whether the Express API itself is up even when PostgreSQL is unreachable.
  */
-export async function getHealthStatus(db) {
+export async function getHealthStatus(db, { nodeEnv = "development" } = {}) {
     const timestamp = new Date().toISOString();
 
     try {
@@ -23,6 +23,9 @@ export async function getHealthStatus(db) {
             }
         };
     } catch (error) {
+        if (nodeEnv === "production") {
+            console.error("[Health] Database ping failed:", error?.message || error);
+        }
         return {
             httpStatus: 503,
             body: {
@@ -30,7 +33,10 @@ export async function getHealthStatus(db) {
                 api: "ok",
                 database: {
                     status: "unavailable",
-                    message: error?.message || "Unable to reach PostgreSQL"
+                    message:
+                        nodeEnv === "production"
+                            ? "Database unavailable"
+                            : error?.message || "Unable to reach PostgreSQL"
                 },
                 timestamp
             }

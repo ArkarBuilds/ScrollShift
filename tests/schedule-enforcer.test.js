@@ -334,7 +334,11 @@ test("background integration: schedule sync, hard-block enforcement, bypass prev
 
     const sw = createBackgroundHarness({
         storageData: {
-            syncConfig: { backendUrl: "http://localhost:4000", userId }
+            syncConfig: {
+                backendUrl: "http://localhost:4000",
+                userId,
+                authToken: "mock-extension-jwt-token"
+            }
         },
         startTime: Date.parse("2026-12-23T01:55:00.000Z"), // 09:55 MYT (5 min before commitment)
         fetchImpl: fakeFetch

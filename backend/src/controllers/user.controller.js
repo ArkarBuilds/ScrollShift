@@ -7,6 +7,7 @@ import {
     upsertOnboardedUser
 } from "../queries/user.queries.js";
 import { getShapingWeekProfile, toClientProgressionProfile } from "../config/shaping-weeks.js";
+import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 import { AppError } from "../utils/app-error.js";
 import { hashPassword, verifyPassword } from "../utils/password.js";
 
@@ -54,9 +55,26 @@ export function createUserController({
     db,
     taskGenerationService = null,
     companionPairingService = null,
+    authTokenService = null,
     nowFn
 }) {
     const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
+
+    function buildAuthTokenPayload(userRow, scope = AUTH_TOKEN_SCOPES.DASHBOARD) {
+        if (!authTokenService || !userRow?.user_id) {
+            return {};
+        }
+        const issued = authTokenService.issueAccessToken({
+            userId: userRow.user_id,
+            scope,
+            tokenVersion: Number(userRow.token_version ?? 1)
+        });
+        return {
+            authToken: issued.token,
+            authTokenExpiresAt: issued.expiresAt,
+            authTokenScope: issued.scope
+        };
+    }
 
     return {
         async registerUser(req, res, next) {
@@ -89,7 +107,8 @@ export function createUserController({
 
                 return res.status(201).json({
                     status: "created",
-                    user: formatUserProfile(user)
+                    user: formatUserProfile(user),
+                    ...buildAuthTokenPayload(user, AUTH_TOKEN_SCOPES.DASHBOARD)
                 });
             } catch (error) {
                 if (error?.code === "23505") {
@@ -151,9 +170,15 @@ export function createUserController({
                     );
                 }
 
+                const loginScope =
+                    req.body.clientType === AUTH_TOKEN_SCOPES.COMPANION
+                        ? AUTH_TOKEN_SCOPES.COMPANION
+                        : AUTH_TOKEN_SCOPES.DASHBOARD;
+
                 return res.status(200).json({
                     status: "authenticated",
-                    user: formatUserProfile(authUser)
+                    user: formatUserProfile(authUser),
+                    ...buildAuthTokenPayload(authUser, loginScope)
                 });
             } catch (error) {
                 return next(error);
@@ -197,7 +222,8 @@ export function createUserController({
 
                 return res.status(isNewUser ? 201 : 200).json({
                     status: isNewUser ? "created" : "updated",
-                    user: formatUserProfile(user)
+                    user: formatUserProfile(user),
+                    ...buildAuthTokenPayload(user, AUTH_TOKEN_SCOPES.DASHBOARD)
                 });
             } catch (error) {
                 return next(error);
@@ -304,7 +330,33 @@ export function createUserController({
                 }
                 return res.status(200).json({
                     status: "connected",
-                    user: formatUserProfile(user)
+                    user: formatUserProfile(user),
+                    ...buildAuthTokenPayload(user, AUTH_TOKEN_SCOPES.COMPANION)
+                });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async createExtensionToken(req, res, next) {
+            try {
+                if (!authTokenService) {
+                    return next(
+                        new AppError("Authentication service is not available.", {
+                            statusCode: 503,
+                            code: "SERVICE_UNAVAILABLE"
+                        })
+                    );
+                }
+                const issued = authTokenService.issueAccessToken({
+                    userId: req.user.userId,
+                    scope: AUTH_TOKEN_SCOPES.EXTENSION,
+                    tokenVersion: req.user.tokenVersion ?? 1
+                });
+                return res.status(201).json({
+                    authToken: issued.token,
+                    authTokenExpiresAt: issued.expiresAt,
+                    authTokenScope: issued.scope
                 });
             } catch (error) {
                 return next(error);

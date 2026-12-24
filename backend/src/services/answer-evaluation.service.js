@@ -5,6 +5,7 @@ import {
 } from "../queries/task.queries.js";
 import { getUserProfileById } from "../queries/user.queries.js";
 import { recordPostTaskActionForIntervention } from "../queries/telemetry.queries.js";
+import { withTransaction } from "../config/database.js";
 import { getShapingWeekProfile, toClientProgressionProfile } from "../config/shaping-weeks.js";
 import { dbRowToExtensionTask } from "../utils/task-mapper.js";
 import { AppError } from "../utils/app-error.js";
@@ -692,30 +693,29 @@ export function createAnswerEvaluationService({
             };
         }
 
-        // Only mark completed atomically if the task is still available/consumed.
-        const updatedRow = await updateMicroTaskStatus(db, {
-            userId,
-            taskId,
-            status: "completed",
-            allowedCurrentStatuses: ["available", "consumed"]
-        });
-
-        if (!updatedRow) {
-            throw new AppError("This exercise has already been completed.", {
-                statusCode: 409,
-                code: "TASK_ALREADY_COMPLETED"
+        // Commit task completion and extension interception telemetry atomically inside a transaction
+        // with a deterministic clientEventId so retries cannot double-record or silently lose the event.
+        const updatedRow = await withTransaction(db, async (tx) => {
+            const row = await updateMicroTaskStatus(tx, {
+                userId,
+                taskId,
+                status: "completed",
+                allowedCurrentStatuses: ["available", "consumed"]
             });
-        }
 
-        if (
-            source === "extension" &&
-            analyticsService &&
-            typeof analyticsService.recordInterceptionEvent === "function"
-        ) {
-            await analyticsService
-                .recordInterceptionEvent(db, {
+            if (!row) {
+                return null;
+            }
+
+            if (
+                source === "extension" &&
+                analyticsService &&
+                typeof analyticsService.recordInterceptionEvent === "function"
+            ) {
+                await analyticsService.recordInterceptionEvent(tx, {
                     userId,
                     taskId,
+                    clientEventId: `ext_completed:${taskId}`,
                     targetUrl: targetUrl || "TARGET_FEED",
                     interactionStatus: "completed",
                     shapingWeek: weekProfile.week,
@@ -723,8 +723,17 @@ export function createAnswerEvaluationService({
                         Number.isFinite(responseLatencyMs) && responseLatencyMs >= 0
                             ? Math.round(responseLatencyMs)
                             : null
-                })
-                .catch(() => {});
+                });
+            }
+
+            return row;
+        });
+
+        if (!updatedRow) {
+            throw new AppError("This exercise has already been completed.", {
+                statusCode: 409,
+                code: "TASK_ALREADY_COMPLETED"
+            });
         }
 
         if (

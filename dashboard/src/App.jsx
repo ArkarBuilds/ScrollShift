@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { api as defaultApi, getApiBaseUrl } from "./api/client.js";
+import {
+    api as defaultApi,
+    clearStoredAuthToken,
+    getApiBaseUrl,
+    getStoredAuthToken,
+    setStoredAuthToken
+} from "./api/client.js";
 import { OnboardingView } from "./components/OnboardingView.jsx";
 import { TopNav } from "./components/TopNav.jsx";
 import { OverviewView } from "./components/OverviewView.jsx";
@@ -8,8 +14,6 @@ import { CalendarSection } from "./components/CalendarSection.jsx";
 import { TaskStatusPanel } from "./components/TaskStatusPanel.jsx";
 import { AnalyticsPanel } from "./components/AnalyticsPanel.jsx";
 import { StatusMessage } from "./components/StatusMessage.jsx";
-
-const USER_ID_STORAGE_KEY = "scrollshift_user_id";
 
 export default function App({ api = defaultApi } = {}) {
     const [user, setUser] = useState(null);
@@ -52,8 +56,8 @@ export default function App({ api = defaultApi } = {}) {
                         return;
                     }
                     if (res?.user?.userId) {
-                        if (typeof localStorage !== "undefined") {
-                            localStorage.setItem(USER_ID_STORAGE_KEY, res.user.userId);
+                        if (res.authToken) {
+                            setStoredAuthToken(res.authToken);
                         }
                         if (res.user.onboardingCompleted && res.googleConnected) {
                             setBanner(
@@ -74,29 +78,27 @@ export default function App({ api = defaultApi } = {}) {
             return;
         }
 
-        const storedUserId =
-            typeof localStorage !== "undefined" ? localStorage.getItem(USER_ID_STORAGE_KEY) : null;
+        const storedAuthToken = getStoredAuthToken();
 
-        if (!storedUserId) {
+        if (!storedAuthToken) {
+            clearStoredAuthToken();
             setLoadingProfile(false);
             return;
         }
 
-        api.getMyProfile(storedUserId)
+        api.getMyProfile()
             .then((res) => {
                 setUser(res.user);
             })
             .catch(() => {
-                if (typeof localStorage !== "undefined") {
-                    localStorage.removeItem(USER_ID_STORAGE_KEY);
-                }
+                clearStoredAuthToken();
             })
             .finally(() => setLoadingProfile(false));
     }, [api]);
 
-    const handleAuthenticated = (profile, { welcomeMessage } = {}) => {
-        if (typeof localStorage !== "undefined") {
-            localStorage.setItem(USER_ID_STORAGE_KEY, profile.userId);
+    const handleAuthenticated = (profile, { welcomeMessage, authToken } = {}) => {
+        if (authToken) {
+            setStoredAuthToken(authToken);
         }
         setPendingGoogleLink(null);
         setAuthErrorNotice("");
@@ -107,9 +109,9 @@ export default function App({ api = defaultApi } = {}) {
         setUser(profile);
     };
 
-    const handlePendingUser = (profile) => {
-        if (profile?.userId && typeof localStorage !== "undefined") {
-            localStorage.setItem(USER_ID_STORAGE_KEY, profile.userId);
+    const handlePendingUser = (profile, authToken) => {
+        if (authToken) {
+            setStoredAuthToken(authToken);
         }
         setPendingGoogleLink(null);
         setAuthErrorNotice("");
@@ -117,9 +119,10 @@ export default function App({ api = defaultApi } = {}) {
     };
 
     const handleSignOut = () => {
-        if (typeof localStorage !== "undefined") {
-            localStorage.removeItem(USER_ID_STORAGE_KEY);
+        if (typeof api.logout === "function" && getStoredAuthToken()) {
+            Promise.resolve(api.logout()).catch(() => {});
         }
+        clearStoredAuthToken();
         if (typeof window !== "undefined") {
             window.postMessage(
                 {
@@ -135,22 +138,37 @@ export default function App({ api = defaultApi } = {}) {
     };
 
     // Keep the installed Chrome extension automatically bound to the active dashboard user
-    // across login, onboarding, page reload, and account switching.
+    // with a dedicated least-privilege `extension`-scoped token across login, reload, and switch.
     useEffect(() => {
         if (typeof window === "undefined" || !user?.userId || !user?.onboardingCompleted) {
             return undefined;
         }
 
-        const syncActiveUserToExtension = () => {
-            window.postMessage(
-                {
-                    source: "scrollshift-dashboard",
-                    type: "EXTENSION_SYNC_USER",
-                    backendUrl: getApiBaseUrl(),
-                    userId: user.userId
-                },
-                window.location.origin
-            );
+        let cancelled = false;
+
+        const syncActiveUserToExtension = async () => {
+            try {
+                let extensionToken = null;
+                if (typeof api.createExtensionToken === "function") {
+                    const issued = await api.createExtensionToken();
+                    extensionToken = issued?.authToken || null;
+                }
+                if (cancelled || !extensionToken) {
+                    return;
+                }
+                window.postMessage(
+                    {
+                        source: "scrollshift-dashboard",
+                        type: "EXTENSION_SYNC_USER",
+                        backendUrl: getApiBaseUrl(),
+                        userId: user.userId,
+                        authToken: extensionToken
+                    },
+                    window.location.origin
+                );
+            } catch {
+                // Non-fatal: user can reconnect via the Practice tab if extension sync failed.
+            }
         };
 
         syncActiveUserToExtension();
@@ -168,8 +186,11 @@ export default function App({ api = defaultApi } = {}) {
         };
 
         window.addEventListener("message", handleBridgeReady);
-        return () => window.removeEventListener("message", handleBridgeReady);
-    }, [user?.userId, user?.onboardingCompleted]);
+        return () => {
+            cancelled = true;
+            window.removeEventListener("message", handleBridgeReady);
+        };
+    }, [api, user?.userId, user?.onboardingCompleted]);
 
     useEffect(() => {
         if (!banner) return undefined;

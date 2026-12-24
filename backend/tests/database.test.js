@@ -83,7 +83,9 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "006_scroll_reflection_events.sql",
             "007_workspace_launch_events.sql",
             "008_progression_started_at.sql",
-            "009_user_password_and_google_auth.sql"
+            "009_user_password_and_google_auth.sql",
+            "010_auth_token_revocation.sql",
+            "011_telemetry_reliability.sql"
         ]);
         expect(firstRun.skipped).toEqual([]);
 
@@ -98,7 +100,9 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "006_scroll_reflection_events.sql",
             "007_workspace_launch_events.sql",
             "008_progression_started_at.sql",
-            "009_user_password_and_google_auth.sql"
+            "009_user_password_and_google_auth.sql",
+            "010_auth_token_revocation.sql",
+            "011_telemetry_reliability.sql"
         ]);
 
         const tablesResult = await db.query(
@@ -115,6 +119,7 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "interception_events",
             "micro_tasks",
             "oauth_credentials",
+            "revoked_tokens",
             "schema_migrations",
             "scroll_reflection_events",
             "telemetry_sessions",

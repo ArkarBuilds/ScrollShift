@@ -447,6 +447,7 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
         });
         expect(onboard.status).toBe(201);
         const userId = onboard.body.user.userId;
+        const authHeader = `Bearer ${onboard.body.authToken}`;
 
         // Insert a legacy task (no accepted_answers, no evaluation_criteria) and a new-format task
         const inserted = await insertMicroTasks(db, userId, [
@@ -477,7 +478,7 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
         const mcqTaskId = inserted[1].task_id;
 
         // 1. Client-facing APIs MUST NOT expose expected_answer, accepted_answers, or evaluation_criteria before submission
-        const availRes = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        const availRes = await request(app).get("/api/tasks/available").set("Authorization", authHeader);
         expect(availRes.status).toBe(200);
         for (const task of availRes.body.tasks) {
             expect(task).not.toHaveProperty("expected_answer");
@@ -486,7 +487,7 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
             expect(task.explanation).toBeNull();
         }
 
-        const syncRes = await request(app).post("/api/tasks/sync").set("x-user-id", userId).send({ limit: 10 });
+        const syncRes = await request(app).post("/api/tasks/sync").set("Authorization", authHeader).send({ limit: 10 });
         expect(syncRes.status).toBe(200);
         for (const task of syncRes.body.tasks) {
             expect(task).not.toHaveProperty("expected_answer");
@@ -497,7 +498,7 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
         // 2. Incorrect submission does NOT complete the task and does NOT leak explanation
         const wrongRes = await request(app)
             .post(`/api/tasks/${legacyTaskId}/evaluate`)
-            .set("x-user-id", userId)
+            .set("Authorization", authHeader)
             .send({ submittedAnswer: "It creates a global function", source: "dashboard" });
         expect(wrongRes.status).toBe(200);
         expect(wrongRes.body).toMatchObject({
@@ -508,13 +509,13 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
             task: null
         });
 
-        const stillAvailable = await request(app).get("/api/tasks/available").set("x-user-id", userId);
+        const stillAvailable = await request(app).get("/api/tasks/available").set("Authorization", authHeader);
         expect(stillAvailable.body.tasks.some((t) => t.task_id === legacyTaskId)).toBe(true);
 
         // 3. Semantically equivalent answer marks legacy task completed, records telemetry, and returns explanation + reflection
         const rightRes = await request(app)
             .post(`/api/tasks/${legacyTaskId}/evaluate`)
-            .set("x-user-id", userId)
+            .set("Authorization", authHeader)
             .send({
                 submittedAnswer: "It declares a block-scoped variable that cannot be reassigned",
                 source: "extension",
@@ -532,14 +533,14 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
         expect(rightRes.body.task.status).toBe("completed");
 
         // Verify analytics recorded completion centrally
-        const analyticsRes = await request(app).get("/api/telemetry/analytics").set("x-user-id", userId);
+        const analyticsRes = await request(app).get("/api/telemetry/analytics").set("Authorization", authHeader);
         expect(analyticsRes.body.overall.tasksCompleted).toBe(1);
         expect(analyticsRes.body.interventions.total).toBe(1);
 
         // 4. Re-submitting an already-completed task is blocked with 409
         const resubmitCompleted = await request(app)
             .post(`/api/tasks/${legacyTaskId}/evaluate`)
-            .set("x-user-id", userId)
+            .set("Authorization", authHeader)
             .send({ submittedAnswer: "const", source: "dashboard" });
         expect(resubmitCompleted.status).toBe(409);
         expect(resubmitCompleted.body.error.code).toBe("TASK_ALREADY_COMPLETED");
@@ -547,12 +548,12 @@ describe("Flexible Micro-Task Answer Evaluation", () => {
         // 5. Dismissing a task blocks subsequent evaluation submissions with 409
         await request(app)
             .patch(`/api/tasks/${mcqTaskId}/status`)
-            .set("x-user-id", userId)
+            .set("Authorization", authHeader)
             .send({ status: "dismissed" });
 
         const submitDismissed = await request(app)
             .post(`/api/tasks/${mcqTaskId}/evaluate`)
-            .set("x-user-id", userId)
+            .set("Authorization", authHeader)
             .send({ submittedAnswer: "object", source: "dashboard" });
         expect(submitDismissed.status).toBe(409);
         expect(submitDismissed.body.error.code).toBe("TASK_NOT_AVAILABLE");

@@ -1,12 +1,25 @@
+import { withTransaction } from "../config/database.js";
+
 /**
  * Database queries for interception events and behavioural telemetry sessions.
  */
 
-export async function insertInterceptionEvent(
+const INTERCEPTION_EVENT_COLUMNS = `
+    event_id, user_id, task_id, client_event_id, target_url, trigger_timestamp, interaction_status,
+    response_latency_ms, shaping_week, post_task_action, justification_text, created_at
+`;
+
+const TELEMETRY_SESSION_COLUMNS = `
+    session_id, user_id, client_session_id, start_timestamp, end_timestamp,
+    t1_distraction_min, t2_educational_min, t3_workspace_min, wlr_flag, created_at
+`;
+
+export async function insertInterceptionEventIdempotent(
     db,
     {
         userId,
         taskId = null,
+        clientEventId = null,
         targetUrl,
         triggerTimestamp = null,
         interactionStatus,
@@ -16,16 +29,42 @@ export async function insertInterceptionEvent(
         justificationText = null
     }
 ) {
-    const result = await db.query(
+    const normalizedClientEventId =
+        typeof clientEventId === "string" && clientEventId.trim() ? clientEventId.trim() : null;
+
+    if (!normalizedClientEventId) {
+        const result = await db.query(
+            `INSERT INTO interception_events (
+                user_id, task_id, client_event_id, target_url, trigger_timestamp, interaction_status,
+                response_latency_ms, shaping_week, post_task_action, justification_text
+            ) VALUES ($1, $2, NULL, $3, COALESCE($4::timestamptz, NOW()), $5, $6, $7, $8, $9)
+            RETURNING ${INTERCEPTION_EVENT_COLUMNS}`,
+            [
+                userId,
+                taskId,
+                targetUrl,
+                triggerTimestamp,
+                interactionStatus,
+                responseLatencyMs,
+                shapingWeek,
+                postTaskAction,
+                justificationText
+            ]
+        );
+        return { event: result.rows[0], duplicate: false };
+    }
+
+    const inserted = await db.query(
         `INSERT INTO interception_events (
-            user_id, task_id, target_url, trigger_timestamp, interaction_status,
+            user_id, task_id, client_event_id, target_url, trigger_timestamp, interaction_status,
             response_latency_ms, shaping_week, post_task_action, justification_text
-        ) VALUES ($1, $2, $3, COALESCE($4::timestamptz, NOW()), $5, $6, $7, $8, $9)
-        RETURNING event_id, user_id, task_id, target_url, trigger_timestamp, interaction_status,
-                  response_latency_ms, shaping_week, post_task_action, justification_text, created_at`,
+        ) VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, NOW()), $6, $7, $8, $9, $10)
+        ON CONFLICT (user_id, client_event_id) WHERE client_event_id IS NOT NULL DO NOTHING
+        RETURNING ${INTERCEPTION_EVENT_COLUMNS}`,
         [
             userId,
             taskId,
+            normalizedClientEventId,
             targetUrl,
             triggerTimestamp,
             interactionStatus,
@@ -36,51 +75,73 @@ export async function insertInterceptionEvent(
         ]
     );
 
-    return result.rows[0];
+    if (inserted.rows[0]) {
+        return { event: inserted.rows[0], duplicate: false };
+    }
+
+    const existing = await db.query(
+        `SELECT ${INTERCEPTION_EVENT_COLUMNS}
+         FROM interception_events
+         WHERE user_id = $1 AND client_event_id = $2
+         LIMIT 1`,
+        [userId, normalizedClientEventId]
+    );
+    return { event: existing.rows[0] || null, duplicate: true };
+}
+
+export async function insertInterceptionEvent(db, payload) {
+    const { event } = await insertInterceptionEventIdempotent(db, payload);
+    return event;
 }
 
 export async function recordPostTaskActionForIntervention(
     db,
     { userId, taskId, shapingWeek = null, postTaskAction, justificationText = null }
 ) {
-    const updated = await db.query(
-        `UPDATE interception_events
-         SET post_task_action = $3,
-             justification_text = COALESCE($4, justification_text),
-             shaping_week = COALESCE($5, shaping_week)
-         WHERE event_id = (
-             SELECT event_id
-             FROM interception_events
-             WHERE user_id = $1
-               AND task_id = $2
-               AND interaction_status = 'completed'
-             ORDER BY trigger_timestamp DESC, created_at DESC
-             LIMIT 1
-         )
-         RETURNING event_id, user_id, task_id, target_url, trigger_timestamp, interaction_status,
-                   response_latency_ms, shaping_week, post_task_action, justification_text, created_at`,
-        [userId, taskId, postTaskAction, justificationText, shapingWeek]
-    );
+    return withTransaction(db, async (tx) => {
+        // Serialize concurrent post-task updates per user so duplicate synthetic rows cannot form.
+        await tx.query(`SELECT user_id FROM users WHERE user_id = $1 FOR UPDATE`, [userId]);
 
-    if (updated.rows[0]) {
-        return updated.rows[0];
-    }
+        const updated = await tx.query(
+            `UPDATE interception_events
+             SET post_task_action = $3,
+                 justification_text = COALESCE($4, justification_text),
+                 shaping_week = COALESCE($5, shaping_week)
+             WHERE event_id = (
+                 SELECT event_id
+                 FROM interception_events
+                 WHERE user_id = $1
+                   AND task_id = $2
+                   AND interaction_status = 'completed'
+                 ORDER BY trigger_timestamp DESC, created_at DESC
+                 LIMIT 1
+             )
+             RETURNING ${INTERCEPTION_EVENT_COLUMNS}`,
+            [userId, taskId, postTaskAction, justificationText, shapingWeek]
+        );
 
-    return insertInterceptionEvent(db, {
-        userId,
-        taskId,
-        targetUrl: "TARGET_FEED",
-        interactionStatus: "completed",
-        shapingWeek,
-        postTaskAction,
-        justificationText
+        if (updated.rows[0]) {
+            return updated.rows[0];
+        }
+
+        return insertInterceptionEvent(tx, {
+            userId,
+            taskId,
+            clientEventId: `post_task:${taskId}`,
+            targetUrl: "TARGET_FEED",
+            interactionStatus: "completed",
+            shapingWeek,
+            postTaskAction,
+            justificationText
+        });
     });
 }
 
-export async function insertTelemetrySession(
+export async function insertTelemetrySessionIdempotent(
     db,
     {
         userId,
+        clientSessionId = null,
         startTimestamp,
         endTimestamp = null,
         t1DistractionMin = 0,
@@ -89,17 +150,59 @@ export async function insertTelemetrySession(
         wlrFlag = false
     }
 ) {
-    const result = await db.query(
+    const normalizedClientSessionId =
+        typeof clientSessionId === "string" && clientSessionId.trim()
+            ? clientSessionId.trim()
+            : null;
+
+    if (!normalizedClientSessionId) {
+        const result = await db.query(
+            `INSERT INTO telemetry_sessions (
+                user_id, client_session_id, start_timestamp, end_timestamp,
+                t1_distraction_min, t2_educational_min, t3_workspace_min, wlr_flag
+            ) VALUES ($1, NULL, $2, $3, $4, $5, $6, $7)
+            RETURNING ${TELEMETRY_SESSION_COLUMNS}`,
+            [userId, startTimestamp, endTimestamp, t1DistractionMin, t2EducationalMin, t3WorkspaceMin, wlrFlag]
+        );
+        return { session: result.rows[0], duplicate: false };
+    }
+
+    const inserted = await db.query(
         `INSERT INTO telemetry_sessions (
-            user_id, start_timestamp, end_timestamp,
+            user_id, client_session_id, start_timestamp, end_timestamp,
             t1_distraction_min, t2_educational_min, t3_workspace_min, wlr_flag
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-        RETURNING session_id, user_id, start_timestamp, end_timestamp,
-                  t1_distraction_min, t2_educational_min, t3_workspace_min, wlr_flag, created_at`,
-        [userId, startTimestamp, endTimestamp, t1DistractionMin, t2EducationalMin, t3WorkspaceMin, wlrFlag]
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ON CONFLICT (user_id, client_session_id) WHERE client_session_id IS NOT NULL DO NOTHING
+        RETURNING ${TELEMETRY_SESSION_COLUMNS}`,
+        [
+            userId,
+            normalizedClientSessionId,
+            startTimestamp,
+            endTimestamp,
+            t1DistractionMin,
+            t2EducationalMin,
+            t3WorkspaceMin,
+            wlrFlag
+        ]
     );
 
-    return result.rows[0];
+    if (inserted.rows[0]) {
+        return { session: inserted.rows[0], duplicate: false };
+    }
+
+    const existing = await db.query(
+        `SELECT ${TELEMETRY_SESSION_COLUMNS}
+         FROM telemetry_sessions
+         WHERE user_id = $1 AND client_session_id = $2
+         LIMIT 1`,
+        [userId, normalizedClientSessionId]
+    );
+    return { session: existing.rows[0] || null, duplicate: true };
+}
+
+export async function insertTelemetrySession(db, payload) {
+    const { session } = await insertTelemetrySessionIdempotent(db, payload);
+    return session;
 }
 
 export async function getInterceptionSummaryForUser(db, userId) {
@@ -225,8 +328,8 @@ export async function upsertScrollReflectionEvent(
         ON CONFLICT (user_id, reflection_id)
         DO UPDATE SET
             continuous_duration_ms = GREATEST(scroll_reflection_events.continuous_duration_ms, EXCLUDED.continuous_duration_ms),
-            response_choice = COALESCE(EXCLUDED.response_choice, scroll_reflection_events.response_choice),
-            responded_at = COALESCE(EXCLUDED.responded_at, scroll_reflection_events.responded_at),
+            response_choice = COALESCE(scroll_reflection_events.response_choice, EXCLUDED.response_choice),
+            responded_at = COALESCE(scroll_reflection_events.responded_at, EXCLUDED.responded_at),
             updated_at = NOW()
         RETURNING event_id, user_id, reflection_id, shaping_week, target_feed, continuous_duration_ms,
                   require_task_pivot, response_choice, triggered_at, responded_at, created_at, updated_at`,
@@ -291,8 +394,23 @@ export async function upsertWorkspaceLaunchEvent(
         ON CONFLICT (user_id, launch_id)
         DO UPDATE SET
             launch_outcome = CASE
-                WHEN workspace_launch_events.launch_outcome = 'returned_to_browser'
-                     AND EXCLUDED.launch_outcome = 'initiated'
+                WHEN (
+                    CASE workspace_launch_events.launch_outcome
+                        WHEN 'returned_to_browser' THEN 4
+                        WHEN 'apparently_opened' THEN 3
+                        WHEN 'outcome_unknown' THEN 2
+                        WHEN 'failed' THEN 2
+                        ELSE 1
+                    END
+                ) > (
+                    CASE EXCLUDED.launch_outcome
+                        WHEN 'returned_to_browser' THEN 4
+                        WHEN 'apparently_opened' THEN 3
+                        WHEN 'outcome_unknown' THEN 2
+                        WHEN 'failed' THEN 2
+                        ELSE 1
+                    END
+                )
                     THEN workspace_launch_events.launch_outcome
                 ELSE EXCLUDED.launch_outcome
             END,

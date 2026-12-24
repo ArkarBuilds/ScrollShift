@@ -3,9 +3,9 @@ import { z } from "zod";
 import { createAuthController } from "../controllers/auth.controller.js";
 import { createUserContextMiddleware } from "../middleware/user-context.middleware.js";
 import { validateRequest } from "../middleware/validation.middleware.js";
+import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 
 const initiateQuerySchema = z.object({
-    userId: z.string().uuid().optional(),
     redirect: z.enum(["true", "false"]).optional(),
     returnTo: z.string().url().optional()
 });
@@ -30,11 +30,37 @@ const linkAccountBodySchema = z.object({
     password: z.string().min(1, "Password is required").max(128)
 });
 
-export function createAuthRoutes({ db, googleOAuthService, tokenService, nowFn }) {
+export function createAuthRoutes({
+    db,
+    googleOAuthService,
+    tokenService,
+    authTokenService = null,
+    nowFn
+}) {
     const router = Router();
-    const controller = createAuthController({ db, googleOAuthService, tokenService, nowFn });
-    const requireUserForInitiate = createUserContextMiddleware({ db, allowQuery: true, nowFn });
-    const requireUserForStatus = createUserContextMiddleware({ db, allowQuery: true, nowFn });
+    const controller = createAuthController({
+        db,
+        googleOAuthService,
+        tokenService,
+        authTokenService,
+        nowFn
+    });
+    const requireDashboardUser = createUserContextMiddleware({
+        db,
+        authTokenService,
+        allowedScopes: [AUTH_TOKEN_SCOPES.DASHBOARD],
+        nowFn
+    });
+    const requireAnyAuthenticatedUser = createUserContextMiddleware({
+        db,
+        authTokenService,
+        allowedScopes: [
+            AUTH_TOKEN_SCOPES.DASHBOARD,
+            AUTH_TOKEN_SCOPES.EXTENSION,
+            AUTH_TOKEN_SCOPES.COMPANION
+        ],
+        nowFn
+    });
 
     // Unauthenticated Google Sign-In / Sign-Up entry + handoff + ownership-verified linking
     router.get(
@@ -55,11 +81,11 @@ export function createAuthRoutes({ db, googleOAuthService, tokenService, nowFn }
         controller.confirmGoogleAccountLink
     );
 
-    // Authenticated Google Calendar connect / status / disconnect
+    // Authenticated Google Calendar connect / status / disconnect (dashboard scope only)
     router.get(
         "/google",
+        requireDashboardUser,
         validateRequest({ query: initiateQuerySchema }),
-        requireUserForInitiate,
         controller.initiateGoogleOAuth
     );
 
@@ -71,15 +97,19 @@ export function createAuthRoutes({ db, googleOAuthService, tokenService, nowFn }
 
     router.get(
         "/google/status",
-        requireUserForStatus,
+        requireDashboardUser,
         controller.getGoogleConnectionStatus
     );
 
     router.delete(
         "/google",
-        requireUserForStatus,
+        requireDashboardUser,
         controller.disconnectGoogleCalendar
     );
+
+    // Session token revocation
+    router.post("/logout", requireAnyAuthenticatedUser, controller.logout);
+    router.post("/revoke-all", requireDashboardUser, controller.revokeAllSessions);
 
     return router;
 }

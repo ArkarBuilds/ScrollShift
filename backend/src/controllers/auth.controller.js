@@ -8,11 +8,34 @@ import {
     linkGoogleAccountToUser
 } from "../queries/user.queries.js";
 import { formatUserProfile } from "./user.controller.js";
+import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 import { AppError } from "../utils/app-error.js";
 import { verifyPassword } from "../utils/password.js";
 
-export function createAuthController({ db, googleOAuthService, tokenService, nowFn }) {
+export function createAuthController({
+    db,
+    googleOAuthService,
+    tokenService,
+    authTokenService = null,
+    nowFn
+}) {
     const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
+
+    function buildDashboardTokenPayload(userRow) {
+        if (!authTokenService || !userRow?.user_id) {
+            return {};
+        }
+        const issued = authTokenService.issueAccessToken({
+            userId: userRow.user_id,
+            scope: AUTH_TOKEN_SCOPES.DASHBOARD,
+            tokenVersion: Number(userRow.token_version ?? 1)
+        });
+        return {
+            authToken: issued.token,
+            authTokenExpiresAt: issued.expiresAt,
+            authTokenScope: issued.scope
+        };
+    }
 
     return {
         async initiateGoogleOAuth(req, res, next) {
@@ -206,6 +229,7 @@ export function createAuthController({ db, googleOAuthService, tokenService, now
                         status: "authenticated",
                         authCode,
                         user: formatUserProfile(user),
+                        ...buildDashboardTokenPayload(user),
                         googleConnected: true,
                         isNewUser: Boolean(handoffPayload.isNewUser),
                         linkedExistingAccount: Boolean(handoffPayload.linkedExistingAccount)
@@ -280,6 +304,7 @@ export function createAuthController({ db, googleOAuthService, tokenService, now
                 return res.status(200).json({
                     status: "authenticated",
                     user: formatUserProfile(user),
+                    ...buildDashboardTokenPayload(user),
                     googleConnected: Boolean(payload.googleConnected),
                     isNewUser: Boolean(payload.isNewUser),
                     linkedExistingAccount: Boolean(payload.linkedExistingAccount)
@@ -342,6 +367,7 @@ export function createAuthController({ db, googleOAuthService, tokenService, now
                 return res.status(200).json({
                     status: "linked",
                     user: formatUserProfile(linkedUser),
+                    ...buildDashboardTokenPayload(linkedUser),
                     googleConnected: true
                 });
             } catch (error) {
@@ -367,6 +393,37 @@ export function createAuthController({ db, googleOAuthService, tokenService, now
                 return res.status(200).json({
                     status: "disconnected",
                     ...result
+                });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async logout(req, res, next) {
+            try {
+                if (authTokenService && req.auth?.jti) {
+                    await authTokenService.revokeToken(db, {
+                        jti: req.auth.jti,
+                        userId: req.user.userId,
+                        exp: req.auth.exp
+                    });
+                }
+                return res.status(200).json({
+                    status: "revoked"
+                });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async revokeAllSessions(req, res, next) {
+            try {
+                const updated = authTokenService
+                    ? await authTokenService.revokeAllUserTokens(db, req.user.userId)
+                    : null;
+                return res.status(200).json({
+                    status: "revoked_all",
+                    tokenVersion: updated?.token_version ?? null
                 });
             } catch (error) {
                 return next(error);

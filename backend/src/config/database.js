@@ -6,11 +6,17 @@ const { Pool } = pg;
  * Creates a configured PostgreSQL connection pool with centralized idle-client error handling.
  */
 export function createDatabasePool(env) {
+    const useSsl = Boolean(env?.PG_SSL);
+    const sslConfig = useSsl
+        ? { rejectUnauthorized: env?.PG_SSL_REJECT_UNAUTHORIZED !== false }
+        : undefined;
+
     const pool = new Pool({
         connectionString: env.DATABASE_URL,
         max: env.PG_POOL_MAX,
         idleTimeoutMillis: env.PG_IDLE_TIMEOUT_MS,
-        connectionTimeoutMillis: env.PG_CONNECTION_TIMEOUT_MS
+        connectionTimeoutMillis: env.PG_CONNECTION_TIMEOUT_MS,
+        ...(sslConfig ? { ssl: sslConfig } : {})
     });
 
     pool.on("error", (error) => {

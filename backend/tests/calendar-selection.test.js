@@ -74,8 +74,8 @@ describe("Google CalendarList discovery, pagination, and API error handling", ()
                 makeJsonResponse({
                     items: [
                         {
-                            id: "arkar@gmail.com",
-                            summary: "Arkar Kyaw",
+                            id: "sam.calendar@example.com",
+                            summary: "Sam Example",
                             primary: true,
                             selected: true,
                             accessRole: "owner",
@@ -125,7 +125,7 @@ describe("Google CalendarList discovery, pagination, and API error handling", ()
 
         expect(list).toHaveLength(4);
         expect(list.map((c) => c.summary)).toEqual([
-            "Arkar Kyaw",
+            "Sam Example",
             "Classes",
             "Coding and studying",
             "Holidays in Malaysia"
@@ -183,8 +183,8 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
 
         let googleCalendars = [
             {
-                id: "arkar@gmail.com",
-                summary: "Arkar Kyaw",
+                id: "sam.calendar@example.com",
+                summary: "Sam Example",
                 primary: true,
                 selected: true,
                 accessRole: "owner",
@@ -220,7 +220,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
                     { start: "2026-12-23T12:40:00+08:00", end: "2026-12-23T13:10:00+08:00" }
                 ]
             },
-            "arkar@gmail.com": {
+            "sam.calendar@example.com": {
                 busy: [
                     { start: "2026-12-23T12:40:00+08:00", end: "2026-12-23T13:10:00+08:00" }
                 ]
@@ -287,11 +287,15 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
             nowFn: () => now,
             services: { googleOAuthService: oauthService, tokenService }
         });
+        const authToken = app.locals.authTokenService.issueAccessToken({
+            userId,
+            scope: "dashboard"
+        }).token;
 
         // 1. Discover calendars before saving preferences -> only primary is selected (holidays NOT selected)
         const listBefore = await request(app)
             .get("/api/schedule/calendars")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${authToken}`);
 
         expect(listBefore.status).toBe(200);
         expect(listBefore.body.hasCustomSelection).toBe(false);
@@ -304,7 +308,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         // 2. Sync without calendarIds and no saved preference -> falls back to ["primary"]
         const syncDefault = await request(app)
             .post("/api/schedule/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({ timezone: "Asia/Kuala_Lumpur", referenceDate: "2026-12-22T09:00:00+08:00" });
 
         expect(syncDefault.status).toBe(200);
@@ -315,7 +319,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         // 3. Reject empty calendar selection
         const badSave = await request(app)
             .put("/api/schedule/calendars")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({ calendarIds: [] });
         expect(badSave.status).toBe(400);
         expect(badSave.body.error.code).toBe("VALIDATION_ERROR");
@@ -323,10 +327,10 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         // 4. Save multiple calendars (Primary + Classes + Coding), deliberately excluding Holidays
         const saveRes = await request(app)
             .put("/api/schedule/calendars")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({
                 calendarIds: [
-                    "arkar@gmail.com",
+                    "sam.calendar@example.com",
                     "classes@group.calendar.google.com",
                     "coding@group.calendar.google.com",
                     "classes@group.calendar.google.com" // duplicate should be deduplicated
@@ -336,7 +340,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         expect(saveRes.status).toBe(200);
         expect(saveRes.body.status).toBe("saved");
         expect(saveRes.body.selectedCalendarIds).toEqual([
-            "arkar@gmail.com",
+            "sam.calendar@example.com",
             "classes@group.calendar.google.com",
             "coding@group.calendar.google.com"
         ]);
@@ -345,13 +349,13 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         // 5. Subsequent sync without calendarIds uses saved preferences & merges duplicates/overlaps across calendars
         const syncSaved = await request(app)
             .post("/api/schedule/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({ timezone: "Asia/Kuala_Lumpur", referenceDate: "2026-12-22T09:00:00+08:00" });
 
         expect(syncSaved.status).toBe(200);
         expect(syncSaved.body.calendarSelectionSource).toBe("saved_preferences");
         expect(syncSaved.body.calendarIds).toEqual([
-            "arkar@gmail.com",
+            "sam.calendar@example.com",
             "classes@group.calendar.google.com",
             "coding@group.calendar.google.com"
         ]);
@@ -361,7 +365,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         // Verify Dec 24 & Dec 25 still have full learning windows (Holidays calendar was NOT included)
         const dec24Blocks = await request(app)
             .get("/api/schedule")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .query({
                 from: "2026-12-24T00:00:00+08:00",
                 to: "2026-12-25T00:00:00+08:00",
@@ -373,7 +377,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         // 6. Explicit calendarIds in POST /api/schedule/sync overrides saved preferences (testing all-day holiday calendar)
         const syncExplicit = await request(app)
             .post("/api/schedule/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({
                 timezone: "Asia/Kuala_Lumpur",
                 referenceDate: "2026-12-22T09:00:00+08:00",
@@ -387,7 +391,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
         // Dec 24 now has 0 unallocated learning windows because user explicitly included the all-day holiday calendar
         const dec24Blocked = await request(app)
             .get("/api/schedule")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .query({
                 from: "2026-12-24T00:00:00+08:00",
                 to: "2026-12-25T00:00:00+08:00",
@@ -397,7 +401,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
 
         // Saved preferences remain unchanged after an explicit override sync
         expect(await getSelectedCalendarIds(db, userId)).toEqual([
-            "arkar@gmail.com",
+            "sam.calendar@example.com",
             "classes@group.calendar.google.com",
             "coding@group.calendar.google.com"
         ]);
@@ -416,7 +420,7 @@ describe("Calendar selection API, sync precedence, newly created calendars, over
 
         const listAfterNewCal = await request(app)
             .get("/api/schedule/calendars")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${authToken}`);
 
         expect(listAfterNewCal.status).toBe(200);
         expect(listAfterNewCal.body.count).toBe(5);

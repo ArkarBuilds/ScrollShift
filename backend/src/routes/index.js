@@ -26,33 +26,56 @@ export function createApiRouter({
     answerEvaluationService,
     analyticsService,
     companionPairingService,
+    authTokenService,
+    nodeEnv = "development",
     nowFn
 }) {
     const router = Router();
 
-    router.use("/health", createHealthRoutes({ db }));
+    router.use("/health", createHealthRoutes({ db, nodeEnv }));
     router.use(
         "/users",
-        createUserRoutes({ db, taskGenerationService, companionPairingService, nowFn })
+        createUserRoutes({
+            db,
+            taskGenerationService,
+            companionPairingService,
+            authTokenService,
+            nowFn
+        })
     );
 
     if (googleOAuthService && tokenService) {
-        router.use("/auth", createAuthRoutes({ db, googleOAuthService, tokenService, nowFn }));
+        router.use(
+            "/auth",
+            createAuthRoutes({ db, googleOAuthService, tokenService, authTokenService, nowFn })
+        );
     }
 
     if (scheduleSyncService) {
-        router.use("/schedule", createScheduleRoutes({ db, scheduleSyncService, nowFn }));
+        router.use(
+            "/schedule",
+            createScheduleRoutes({ db, scheduleSyncService, authTokenService, nowFn })
+        );
     }
 
     if (taskGenerationService) {
         router.use(
             "/tasks",
-            createTaskRoutes({ db, taskGenerationService, answerEvaluationService, nowFn })
+            createTaskRoutes({
+                db,
+                taskGenerationService,
+                answerEvaluationService,
+                authTokenService,
+                nowFn
+            })
         );
     }
 
     if (analyticsService) {
-        router.use("/telemetry", createTelemetryRoutes({ db, analyticsService, nowFn }));
+        router.use(
+            "/telemetry",
+            createTelemetryRoutes({ db, analyticsService, authTokenService, nowFn })
+        );
     }
 
     return router;

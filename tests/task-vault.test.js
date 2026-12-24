@@ -848,7 +848,12 @@ test("background integration: WP2 backend sync caches Gemini tasks, prefers them
     const geminiTaskId = "11111111-1111-4111-8111-111111111111";
     const fetchCalls = [];
     const fakeFetch = async (url, options = {}) => {
-        fetchCalls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+        fetchCalls.push({
+            url,
+            method: options.method || "GET",
+            headers: options.headers || {},
+            body: options.body ? JSON.parse(options.body) : null
+        });
 
         if (url === "http://localhost:4000/api/tasks/sync") {
             return {
@@ -883,7 +888,8 @@ test("background integration: WP2 backend sync caches Gemini tasks, prefers them
         storageData: {
             syncConfig: {
                 backendUrl: "http://localhost:4000",
-                userId: "22222222-2222-4222-8222-222222222222"
+                userId: "22222222-2222-4222-8222-222222222222",
+                authToken: "mock-extension-jwt-token"
             }
         }
     });
@@ -905,6 +911,8 @@ test("background integration: WP2 backend sync caches Gemini tasks, prefers them
 
     assert.ok(fetchCalls.some((c) => c.url.endsWith(`/api/tasks/${geminiTaskId}/status`) && c.method === "PATCH"));
     assert.ok(fetchCalls.some((c) => c.url.endsWith("/api/telemetry/events") && c.body.interactionStatus === "completed"));
+    assert.ok(fetchCalls.every((c) => c.headers.Authorization === "Bearer mock-extension-jwt-token"));
+    assert.ok(fetchCalls.every((c) => !("x-user-id" in c.headers)));
 });
 
 test("background integration: tasks completed on the dashboard are reconciled in IndexedDB and never re-presented", async () => {
@@ -951,7 +959,8 @@ test("background integration: tasks completed on the dashboard are reconciled in
         storageData: {
             syncConfig: {
                 backendUrl: "http://localhost:4000",
-                userId: "22222222-2222-4222-8222-222222222222"
+                userId: "22222222-2222-4222-8222-222222222222",
+                authToken: "mock-extension-jwt-token"
             }
         }
     });
@@ -1060,7 +1069,8 @@ test("background integration: SUBMIT_TASK_ANSWER evaluates via centralised backe
         storageData: {
             syncConfig: {
                 backendUrl: "http://localhost:4000",
-                userId: "22222222-2222-4222-8222-222222222222"
+                userId: "22222222-2222-4222-8222-222222222222",
+                authToken: "mock-extension-jwt-token"
             }
         }
     });

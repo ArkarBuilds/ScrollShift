@@ -189,7 +189,7 @@ export function OnboardingView({
             });
             setRegisteredUser(res.user);
             if (typeof onPendingUser === "function") {
-                onPendingUser(res.user);
+                onPendingUser(res.user, res.authToken);
             }
             setStep(2);
         } catch (err) {
@@ -249,13 +249,14 @@ export function OnboardingView({
             setLinkPassword("");
             if (res?.user?.onboardingCompleted) {
                 onAuthenticated(res.user, {
+                    authToken: res.authToken,
                     welcomeMessage:
                         "Account ownership verified. Your Google account and Calendar are now linked."
                 });
             } else if (res?.user) {
                 setRegisteredUser(res.user);
                 if (typeof onPendingUser === "function") {
-                    onPendingUser(res.user);
+                    onPendingUser(res.user, res.authToken);
                 }
                 setView("signup");
                 setStep(2);
@@ -317,6 +318,7 @@ export function OnboardingView({
 
         try {
             let completedUser;
+            let completedAuthToken;
             if (registeredUser?.userId) {
                 const res = await api.updateMyProfile(registeredUser.userId, {
                     displayName: displayName.trim() || undefined,
@@ -341,9 +343,11 @@ export function OnboardingView({
                     timezone: detectedTimeZone
                 });
                 completedUser = res.user;
+                completedAuthToken = res.authToken;
             }
 
             onAuthenticated(completedUser, {
+                authToken: completedAuthToken,
                 welcomeMessage: completedUser?.googleLinked
                     ? "Setup complete. Your learning profile and Google Calendar are ready."
                     : "Setup complete. Your learning profile is saved — connect Google Calendar below to calculate your learning windows."
@@ -384,11 +388,11 @@ export function OnboardingView({
                 password
             });
             if (res?.user?.onboardingCompleted) {
-                onAuthenticated(res.user);
+                onAuthenticated(res.user, { authToken: res.authToken });
             } else if (res?.user) {
                 setRegisteredUser(res.user);
                 if (typeof onPendingUser === "function") {
-                    onPendingUser(res.user);
+                    onPendingUser(res.user, res.authToken);
                 }
                 setView("signup");
                 setStep(2);

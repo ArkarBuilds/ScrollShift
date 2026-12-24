@@ -49,6 +49,7 @@ export async function startServer({ env, db, port, registerSignals = true } = {}
                     resolve();
                 }
             });
+            server.closeIdleConnections?.();
         });
 
         await closeDatabasePool(resolvedDb);
@@ -89,6 +90,9 @@ export async function startServer({ env, db, port, registerSignals = true } = {}
 const isDirectExecution = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 
 if (isDirectExecution) {
+    process.on("unhandledRejection", (reason) => {
+        console.error("[Server] Unhandled promise rejection:", reason);
+    });
     startServer()
         .then(({ server }) => {
             const address = server.address();

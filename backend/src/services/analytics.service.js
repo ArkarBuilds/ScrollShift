@@ -7,7 +7,9 @@ import {
     getTelemetrySessionsForAnalytics,
     getWorkspaceLaunchEventsForUser,
     insertInterceptionEvent,
+    insertInterceptionEventIdempotent,
     insertTelemetrySession,
+    insertTelemetrySessionIdempotent,
     upsertScrollReflectionEvent,
     upsertWorkspaceLaunchEvent
 } from "../queries/telemetry.queries.js";
@@ -274,8 +276,16 @@ export function createAnalyticsService({
         return insertInterceptionEvent(db, payload);
     }
 
+    async function recordInterceptionEventWithStatus(db, payload) {
+        return insertInterceptionEventIdempotent(db, payload);
+    }
+
     async function recordTelemetrySession(db, payload) {
         return insertTelemetrySession(db, payload);
+    }
+
+    async function recordTelemetrySessionWithStatus(db, payload) {
+        return insertTelemetrySessionIdempotent(db, payload);
     }
 
     async function recordReflectionEvent(db, payload) {
@@ -766,7 +776,9 @@ export function createAnalyticsService({
 
     return {
         recordInterceptionEvent,
+        recordInterceptionEventWithStatus,
         recordTelemetrySession,
+        recordTelemetrySessionWithStatus,
         recordReflectionEvent,
         getReflectionEvents,
         recordWorkspaceLaunchEvent,

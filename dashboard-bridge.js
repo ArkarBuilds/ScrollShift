@@ -101,7 +101,8 @@
                 {
                     type: "CONFIGURE_SYNC",
                     backendUrl: msg.backendUrl,
-                    userId: msg.userId
+                    userId: msg.userId,
+                    authToken: msg.authToken
                 },
                 { ok: false, error: "No response from extension." }
             );

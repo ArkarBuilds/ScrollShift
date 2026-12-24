@@ -52,12 +52,16 @@ describe("Phase 4 Behavioural Analytics API", () => {
         return res.body.user.userId;
     }
 
+    function bearerFor(uid) {
+        return `Bearer ${app.locals.authTokenService.issueAccessToken({ userId: uid, scope: "dashboard" }).token}`;
+    }
+
     it("returns genuine empty/zero analytics with complete 7-day baseline and canonical breakdowns for a new user", async () => {
         const userId = await onboardUser("fresh@sunway.edu.my");
 
         const res = await request(app)
             .get("/api/telemetry/analytics")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
 
         expect(res.status).toBe(200);
         expect(res.body.hasData).toBe(false);
@@ -176,21 +180,21 @@ describe("Phase 4 Behavioural Analytics API", () => {
         );
 
         // Post DUPLICATE completed interception events for Task 1 + 1 dismissed event for Task 3
-        await request(app).post("/api/telemetry/events").set("x-user-id", userA).send({
+        await request(app).post("/api/telemetry/events").set("Authorization", bearerFor(userA)).send({
             taskId: insertedA[0].task_id,
             targetUrl: "YOUTUBE_SHORTS",
             triggerTimestamp: "2026-12-23T02:00:00.000Z",
             interactionStatus: "completed",
             responseLatencyMs: 2000
         });
-        await request(app).post("/api/telemetry/events").set("x-user-id", userA).send({
+        await request(app).post("/api/telemetry/events").set("Authorization", bearerFor(userA)).send({
             taskId: insertedA[0].task_id,
             targetUrl: "YOUTUBE_SHORTS",
             triggerTimestamp: "2026-12-23T02:00:05.000Z",
             interactionStatus: "completed",
             responseLatencyMs: 2200
         });
-        await request(app).post("/api/telemetry/events").set("x-user-id", userA).send({
+        await request(app).post("/api/telemetry/events").set("Authorization", bearerFor(userA)).send({
             taskId: insertedA[2].task_id,
             targetUrl: "INSTAGRAM_REELS",
             triggerTimestamp: "2026-12-22T03:00:00.000Z",
@@ -199,7 +203,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         });
 
         // Two telemetry sessions on different days for User A
-        await request(app).post("/api/telemetry/sessions").set("x-user-id", userA).send({
+        await request(app).post("/api/telemetry/sessions").set("Authorization", bearerFor(userA)).send({
             startTimestamp: "2026-12-21T02:00:00.000Z",
             endTimestamp: "2026-12-21T02:30:00.000Z",
             t1DistractionMin: 20,
@@ -207,7 +211,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
             t3WorkspaceMin: 0,
             wlrFlag: false
         });
-        await request(app).post("/api/telemetry/sessions").set("x-user-id", userA).send({
+        await request(app).post("/api/telemetry/sessions").set("Authorization", bearerFor(userA)).send({
             startTimestamp: "2026-12-23T02:00:00.000Z",
             endTimestamp: "2026-12-23T02:30:00.000Z",
             t1DistractionMin: 10,
@@ -231,7 +235,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
             `UPDATE micro_tasks SET status = 'completed', updated_at = '2026-12-23T01:00:00Z' WHERE task_id = $1`,
             [insertedB[0].task_id]
         );
-        await request(app).post("/api/telemetry/sessions").set("x-user-id", userB).send({
+        await request(app).post("/api/telemetry/sessions").set("Authorization", bearerFor(userB)).send({
             startTimestamp: "2026-12-23T01:00:00.000Z",
             t1DistractionMin: 0,
             t2EducationalMin: 0,
@@ -242,7 +246,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         const resA = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "7d" })
-            .set("x-user-id", userA);
+            .set("Authorization", bearerFor(userA));
 
         expect(resA.status).toBe(200);
         expect(resA.body.hasData).toBe(true);
@@ -340,7 +344,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         const res7dKualaLumpur = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "7d" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(res7dKualaLumpur.status).toBe(200);
         expect(res7dKualaLumpur.body.period.tasksCompleted).toBe(1);
         expect(res7dKualaLumpur.body.overall.tasksCompleted).toBe(3);
@@ -353,7 +357,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         const res7dUtc = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "7d", timezone: "UTC" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(res7dUtc.status).toBe(200);
         const dec23Utc = res7dUtc.body.activitySeries.find((b) => b.startDate === "2026-12-23");
         const dec22Utc = res7dUtc.body.activitySeries.find((b) => b.startDate === "2026-12-22");
@@ -364,7 +368,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         const res30d = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "30d" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(res30d.status).toBe(200);
         expect(res30d.body.activitySeries).toHaveLength(30);
         expect(res30d.body.period.granularity).toBe("day");
@@ -374,7 +378,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         const resAll = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "all" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(resAll.status).toBe(200);
         expect(resAll.body.period.granularity).toBe("week");
         expect(resAll.body.period.tasksCompleted).toBe(3);
@@ -383,13 +387,13 @@ describe("Phase 4 Behavioural Analytics API", () => {
         const badRange = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "999d" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(badRange.status).toBe(400);
 
         const badTz = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "7d", timezone: "Mars/Olympus" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(badTz.status).toBe(400);
     });
 
@@ -445,7 +449,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         for (let i = 0; i < 4; i += 1) {
             const evalRes = await request(app)
                 .post(`/api/tasks/${tasks[i].task_id}/evaluate`)
-                .set("x-user-id", userId)
+                .set("Authorization", bearerFor(userId))
                 .send({ submittedAnswer: dashboardAnswers[i], source: "dashboard" });
             expect(evalRes.status).toBe(200);
             expect(evalRes.body.isCorrect).toBe(true);
@@ -454,7 +458,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         // 1 task completed through a Chrome extension intervention on YouTube Shorts
         const extEvalRes = await request(app)
             .post(`/api/tasks/${tasks[4].task_id}/evaluate`)
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({
                 submittedAnswer: "42",
                 source: "extension",
@@ -479,10 +483,19 @@ describe("Phase 4 Behavioural Analytics API", () => {
             [userId, tasks[0].task_id]
         );
 
+        // The database stamps these rows with the real clock, while analytics uses fixedNowMs.
+        // Move them inside the 7-day window so the result does not depend on today's date.
+        const activityAt = new Date(fixedNowMs - 60 * 60 * 1000).toISOString();
+        await db.query(`UPDATE micro_tasks SET updated_at = $2 WHERE user_id = $1`, [userId, activityAt]);
+        await db.query(`UPDATE interception_events SET trigger_timestamp = $2 WHERE user_id = $1`, [
+            userId,
+            activityAt
+        ]);
+
         const analyticsRes = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "7d" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
 
         expect(analyticsRes.status).toBe(200);
         expect(analyticsRes.body.overall.tasksCompleted).toBe(5);
@@ -504,7 +517,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
 
         await request(app)
             .post("/api/telemetry/workspace-launches")
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({
                 launchId: "launch-a1",
                 shapingWeek: 1,
@@ -514,7 +527,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
 
         await request(app)
             .post("/api/telemetry/workspace-launches")
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({
                 launchId: "launch-a2",
                 shapingWeek: 1,
@@ -524,7 +537,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
 
         const res = await request(app)
             .get("/api/telemetry/analytics")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
 
         expect(res.status).toBe(200);
         expect(res.body.hasData).toBe(true);
@@ -590,14 +603,14 @@ describe("Phase 4 Behavioural Analytics API", () => {
         for (const seg of segments) {
             await request(app)
                 .post("/api/telemetry/sessions")
-                .set("x-user-id", userId)
+                .set("Authorization", bearerFor(userId))
                 .send(seg);
         }
 
         const firstRes = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "7d" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
 
         expect(firstRes.status).toBe(200);
         // All 5 contiguous segments belong to 1 distinct focus session
@@ -614,7 +627,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         expect(firstRes.body.overall.focusStaminaIndex).toBe(81);
 
         // A later session separated by >10 minutes on the same day counts as a 2nd distinct focus session
-        await request(app).post("/api/telemetry/sessions").set("x-user-id", userId).send({
+        await request(app).post("/api/telemetry/sessions").set("Authorization", bearerFor(userId)).send({
             startTimestamp: "2026-12-23T02:00:00.000Z",
             endTimestamp: "2026-12-23T02:05:00.000Z",
             t1DistractionMin: 3,
@@ -626,7 +639,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         const secondRes = await request(app)
             .get("/api/telemetry/analytics")
             .query({ range: "7d" })
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
 
         expect(secondRes.body.overall.sessionCount).toBe(2);
         expect(secondRes.body.engagement.sessionCount).toBe(2);

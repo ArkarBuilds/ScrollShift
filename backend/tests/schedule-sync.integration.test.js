@@ -34,7 +34,7 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
         await db.close();
     });
 
-    it("enforces user identification and rejects unknown application users", async () => {
+    it("enforces Bearer authentication and rejects raw x-user-id or unknown application users", async () => {
         const app = createApp({
             db,
             env: {
@@ -48,13 +48,25 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
 
         const missing = await request(app).get("/api/auth/google");
         expect(missing.status).toBe(401);
-        expect(missing.body.error.code).toBe("USER_IDENTIFICATION_REQUIRED");
+        expect(missing.body.error.code).toBe("AUTHENTICATION_REQUIRED");
 
+        // Raw x-user-id header alone is rejected
+        const rawHeader = await request(app)
+            .get("/api/auth/google")
+            .set("x-user-id", userId);
+        expect(rawHeader.status).toBe(401);
+        expect(rawHeader.body.error.code).toBe("AUTHENTICATION_REQUIRED");
+
+        // Signed token for non-existent user is rejected with 401
+        const ghostToken = app.locals.authTokenService.issueAccessToken({
+            userId: "00000000-0000-4000-8000-000000000099",
+            scope: "dashboard"
+        }).token;
         const unknown = await request(app)
             .get("/api/auth/google")
-            .set("x-user-id", "00000000-0000-4000-8000-000000000099");
-        expect(unknown.status).toBe(404);
-        expect(unknown.body.error.code).toBe("USER_NOT_FOUND");
+            .set("Authorization", `Bearer ${ghostToken}`);
+        expect(unknown.status).toBe(401);
+        expect(unknown.body.error.code).toBe("INVALID_AUTH_TOKEN");
     });
 
     it("runs full OAuth connect -> 7-day schedule sync -> persisted schedule query -> automatic token refresh", async () => {
@@ -104,17 +116,22 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
             nowFn: () => now
         });
 
+        const authToken = app.locals.authTokenService.issueAccessToken({
+            userId,
+            scope: "dashboard"
+        }).token;
+
         // Step 1: Status before connecting
         const statusBefore = await request(app)
             .get("/api/auth/google/status")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${authToken}`);
         expect(statusBefore.status).toBe(200);
         expect(statusBefore.body.connected).toBe(false);
 
         // Step 2: Initiate OAuth and extract CSRF state
         const initRes = await request(app)
             .get("/api/auth/google")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${authToken}`);
         expect(initRes.status).toBe(200);
         const authUrl = new URL(initRes.body.authorizationUrl);
         const state = authUrl.searchParams.get("state");
@@ -137,14 +154,14 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
         // Step 4: Status now connected
         const statusAfter = await request(app)
             .get("/api/auth/google/status")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${authToken}`);
         expect(statusAfter.status).toBe(200);
         expect(statusAfter.body.connected).toBe(true);
 
         // Step 5: Sync 7-day schedule (C -> D -> PostgreSQL)
         const syncRes = await request(app)
             .post("/api/schedule/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({
                 timezone: "Asia/Kuala_Lumpur",
                 referenceDate: "2026-12-22T09:00:00+08:00",
@@ -163,7 +180,7 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
         // Step 6: Query persisted unallocated learning windows via GET /api/schedule
         const scheduleRes = await request(app)
             .get("/api/schedule")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .query({ slotType: "Unallocated" });
 
         expect(scheduleRes.status).toBe(200);
@@ -173,7 +190,7 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
         now += 2 * 60 * 60 * 1000;
         const resyncRes = await request(app)
             .post("/api/schedule/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({
                 timezone: "Asia/Kuala_Lumpur",
                 referenceDate: "2026-12-22T09:00:00+08:00",
@@ -185,7 +202,7 @@ describe("WP2 C + D end-to-end API integration (OAuth -> FreeBusy -> Buffer Engi
 
         const allStoredRes = await request(app)
             .get("/api/schedule")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${authToken}`);
         expect(allStoredRes.body.count).toBe(25); // Zero duplicate rows after resync
     });
 });

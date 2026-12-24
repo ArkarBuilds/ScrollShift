@@ -112,6 +112,19 @@ export function createGoogleOAuthService({
             });
         }
 
+        if (env?.NODE_ENV === "production" && parsed.protocol !== "https:") {
+            throw new AppError("returnTo URL must use HTTPS in production", {
+                statusCode: 400,
+                code: "INVALID_RETURN_URL"
+            });
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            throw new AppError("Invalid returnTo redirect URL protocol", {
+                statusCode: 400,
+                code: "INVALID_RETURN_URL"
+            });
+        }
+
         const allowedOrigins = new Set();
         if (env?.DASHBOARD_URL) {
             try {
@@ -126,7 +139,7 @@ export function createGoogleOAuthService({
             }
         }
 
-        if (allowedOrigins.size > 0 && !allowedOrigins.has(parsed.origin)) {
+        if (allowedOrigins.size === 0 || !allowedOrigins.has(parsed.origin)) {
             throw new AppError("returnTo URL origin is not allowed", {
                 statusCode: 400,
                 code: "INVALID_RETURN_URL"

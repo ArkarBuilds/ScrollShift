@@ -450,7 +450,7 @@ export function TaskStatusPanel({ api, user, refreshSignal, onUserProgressionSyn
             </section>
 
             {/* Browser Extension Setup & Status */}
-            <BrowserExtensionSection user={user} />
+            <BrowserExtensionSection api={api} user={user} />
         </div>
     );
 }

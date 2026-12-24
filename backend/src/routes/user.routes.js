@@ -4,6 +4,7 @@ import { SUPPORTED_SKILL_LEVELS, SUPPORTED_TASK_TYPES } from "../config/shaping-
 import { createUserController } from "../controllers/user.controller.js";
 import { createUserContextMiddleware } from "../middleware/user-context.middleware.js";
 import { validateRequest } from "../middleware/validation.middleware.js";
+import { AUTH_TOKEN_SCOPES } from "../services/auth-token.service.js";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "../utils/password.js";
 
 const timeOfDaySchema = z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Expected HH:MM format");
@@ -22,7 +23,8 @@ const registerBodySchema = z.object({
 
 const loginBodySchema = z.object({
     email: z.string().trim().email("A valid email address is required"),
-    password: z.string().min(1, "Password is required").max(MAX_PASSWORD_LENGTH)
+    password: z.string().min(1, "Password is required").max(MAX_PASSWORD_LENGTH),
+    clientType: z.enum(["dashboard", "companion"]).optional()
 });
 
 const onboardBodySchema = z.object({
@@ -42,7 +44,6 @@ const onboardBodySchema = z.object({
 });
 
 const updateProfileBodySchema = z.object({
-    userId: z.string().uuid().optional(),
     displayName: z.string().trim().min(1).max(120).optional(),
     targetDomain: z.string().trim().min(1).max(100).optional(),
     skillLevel: z.enum(SUPPORTED_SKILL_LEVELS).optional(),
@@ -65,6 +66,7 @@ export function createUserRoutes({
     db,
     taskGenerationService = null,
     companionPairingService = null,
+    authTokenService = null,
     nowFn
 }) {
     const router = Router();
@@ -72,22 +74,28 @@ export function createUserRoutes({
         db,
         taskGenerationService,
         companionPairingService,
+        authTokenService,
         nowFn
     });
-    const requireUserForGet = createUserContextMiddleware({ db, allowQuery: true, nowFn });
-    const requireUserForUpdate = createUserContextMiddleware({ db, allowBody: true, nowFn });
+    const requireDashboardUser = createUserContextMiddleware({
+        db,
+        authTokenService,
+        allowedScopes: [AUTH_TOKEN_SCOPES.DASHBOARD],
+        nowFn
+    });
 
     router.post("/register", validateRequest({ body: registerBodySchema }), controller.registerUser);
     router.post("/login", validateRequest({ body: loginBodySchema }), controller.loginUser);
     router.post("/onboard", validateRequest({ body: onboardBodySchema }), controller.onboardUser);
-    router.get("/me", requireUserForGet, controller.getMyProfile);
+    router.get("/me", requireDashboardUser, controller.getMyProfile);
     router.put(
         "/me",
+        requireDashboardUser,
         validateRequest({ body: updateProfileBodySchema }),
-        requireUserForUpdate,
         controller.updateMyProfile
     );
-    router.post("/companion-code", requireUserForUpdate, controller.createCompanionPairingCode);
+    router.post("/companion-code", requireDashboardUser, controller.createCompanionPairingCode);
+    router.post("/extension-token", requireDashboardUser, controller.createExtensionToken);
     router.post(
         "/companion-exchange",
         validateRequest({ body: companionExchangeBodySchema }),

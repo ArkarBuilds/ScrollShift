@@ -6,7 +6,8 @@ import { syncUserShapingWeek } from "./user.queries.js";
 
 export async function findUserById(db, userId, options = {}) {
     const result = await db.query(
-        `SELECT user_id, email, stamina_baseline_sec, current_shaping_week, progression_started_at, created_at
+        `SELECT user_id, email, stamina_baseline_sec, current_shaping_week,
+                progression_started_at, token_version, created_at
          FROM users
          WHERE user_id = $1`,
         [userId]

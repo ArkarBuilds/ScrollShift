@@ -3,61 +3,113 @@ import { findUserById } from "../queries/oauth.queries.js";
 import { AppError } from "../utils/app-error.js";
 
 const uuidSchema = z.string().uuid();
+const BEARER_PREFIX_REGEX = /^Bearer\s+(.+)$/i;
 
 /**
- * Development-compatible application user identification middleware.
+ * Extracts a Bearer token from the Authorization header.
+ * Never accepts raw x-user-id headers, query parameters, or request body userId fields.
+ */
+function extractBearerToken(req) {
+    const authHeader = req.header("authorization");
+    if (!authHeader) {
+        return null;
+    }
+    const match = BEARER_PREFIX_REGEX.exec(String(authHeader).trim());
+    return match ? match[1].trim() : null;
+}
+
+/**
+ * Strict signed-token authentication & scope-enforcement middleware.
  *
- * Full user authentication (JWT/session cookies) is not yet part of WP2 Batch 2.
- * Compatibility design:
- * - If upstream auth middleware has already set `req.user.userId`, it is used directly.
- * - Otherwise, reads `userId` from `x-user-id` header (or `req.query.userId` / `req.body.userId`
- *   where allowed for browser redirect flows) and verifies the UUID exists in `users`.
- * - Never treats a Google account as a replacement for an application `user_id`.
+ * Verifies on every protected request:
+ * 1. Presence of a valid `Authorization: Bearer <token>` header.
+ * 2. HS256 JWT signature, issuer, audience, and expiration.
+ * 3. Token scope matches `allowedScopes` (if specified).
+ * 4. Subject UUID exists in `users`.
+ * 5. Token version (`tv`) matches `users.token_version` (global revocation check).
+ * 6. Token `jti` is not present in `revoked_tokens` (single-token revocation check).
  */
 export function createUserContextMiddleware({
     db,
-    allowQuery = false,
-    allowBody = false,
+    authTokenService,
+    allowedScopes = null,
     nowFn
 }) {
     const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
+    const scopeSet =
+        Array.isArray(allowedScopes) && allowedScopes.length > 0 ? new Set(allowedScopes) : null;
 
     return async (req, res, next) => {
         try {
-            const candidateUserId =
-                req.user?.userId ||
-                req.header("x-user-id") ||
-                (allowQuery ? req.query?.userId : undefined) ||
-                (allowBody ? req.body?.userId : undefined);
+            if (!authTokenService) {
+                return next(
+                    new AppError("Authentication service is not configured", {
+                        statusCode: 500,
+                        code: "AUTH_CONFIG_ERROR"
+                    })
+                );
+            }
 
-            if (!candidateUserId) {
+            const token = extractBearerToken(req);
+            if (!token) {
+                return next(
+                    new AppError("Authentication required. Provide a valid Bearer token.", {
+                        statusCode: 401,
+                        code: "AUTHENTICATION_REQUIRED"
+                    })
+                );
+            }
+
+            const claims = authTokenService.verifyAccessToken(token);
+
+            if (scopeSet && !scopeSet.has(claims.scope)) {
                 return next(
                     new AppError(
-                        "Application user identification required (provide x-user-id header or userId)",
+                        "Your authentication token does not have permission to access this endpoint.",
                         {
-                            statusCode: 401,
-                            code: "USER_IDENTIFICATION_REQUIRED"
+                            statusCode: 403,
+                            code: "INSUFFICIENT_TOKEN_SCOPE"
                         }
                     )
                 );
             }
 
-            const parsed = uuidSchema.safeParse(String(candidateUserId).trim());
-            if (!parsed.success) {
+            const parsedUserId = uuidSchema.safeParse(claims.userId);
+            if (!parsedUserId.success) {
                 return next(
-                    new AppError("userId must be a valid UUID", {
-                        statusCode: 400,
-                        code: "INVALID_USER_ID"
+                    new AppError("Invalid authentication token", {
+                        statusCode: 401,
+                        code: "INVALID_AUTH_TOKEN"
                     })
                 );
             }
 
-            const user = await findUserById(db, parsed.data, { now: getNow() });
+            const user = await findUserById(db, parsedUserId.data, { now: getNow() });
             if (!user) {
                 return next(
-                    new AppError("Application user not found", {
-                        statusCode: 404,
-                        code: "USER_NOT_FOUND"
+                    new AppError("Authentication token is no longer valid.", {
+                        statusCode: 401,
+                        code: "INVALID_AUTH_TOKEN"
+                    })
+                );
+            }
+
+            const currentTokenVersion = Number(user.token_version ?? 1);
+            if (claims.tokenVersion !== currentTokenVersion) {
+                return next(
+                    new AppError("Authentication session has been revoked. Please sign in again.", {
+                        statusCode: 401,
+                        code: "TOKEN_REVOKED"
+                    })
+                );
+            }
+
+            const revoked = await authTokenService.isRevoked(db, claims.jti);
+            if (revoked) {
+                return next(
+                    new AppError("Authentication token has been revoked. Please sign in again.", {
+                        statusCode: 401,
+                        code: "TOKEN_REVOKED"
                     })
                 );
             }
@@ -65,7 +117,14 @@ export function createUserContextMiddleware({
             req.user = {
                 userId: user.user_id,
                 email: user.email,
-                currentShapingWeek: user.current_shaping_week
+                currentShapingWeek: user.current_shaping_week,
+                tokenVersion: currentTokenVersion
+            };
+            req.auth = {
+                scope: claims.scope,
+                jti: claims.jti,
+                exp: claims.exp,
+                tokenVersion: claims.tokenVersion
             };
 
             return next();

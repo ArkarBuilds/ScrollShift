@@ -48,40 +48,61 @@ export function createPoolMigrationAdapter(pool) {
     };
 }
 
+const MIGRATION_ADVISORY_LOCK_ID = 84729103;
+
 /**
  * Executes pending SQL migration files in lexical order.
- * Each migration runs inside its own transaction and is recorded in schema_migrations.
+ * Acquires a PostgreSQL advisory lock when supported so concurrent replicas/deploys
+ * cannot race on schema_migrations, and runs each migration inside its own transaction.
  */
 export async function runMigrations(adapter, { migrationsDir = __dirname } = {}) {
-    await adapter.exec(CREATE_MIGRATIONS_TABLE_SQL);
-
-    const entries = await fs.readdir(migrationsDir);
-    const sqlFiles = entries.filter((name) => name.endsWith(".sql")).sort();
-
-    const appliedResult = await adapter.query("SELECT version FROM schema_migrations ORDER BY version ASC");
-    const appliedSet = new Set(appliedResult.rows.map((row) => row.version));
-
-    const applied = [];
-    const skipped = [];
-
-    for (const fileName of sqlFiles) {
-        if (appliedSet.has(fileName)) {
-            skipped.push(fileName);
-            continue;
-        }
-
-        const fullPath = path.join(migrationsDir, fileName);
-        const sql = await fs.readFile(fullPath, "utf8");
-
-        await adapter.runInTransaction(async (tx) => {
-            await tx.exec(sql);
-            await tx.query("INSERT INTO schema_migrations (version) VALUES ($1)", [fileName]);
-        });
-
-        applied.push(fileName);
+    let lockAcquired = false;
+    try {
+        await adapter.query("SELECT pg_advisory_lock($1)", [MIGRATION_ADVISORY_LOCK_ID]);
+        lockAcquired = true;
+    } catch {
+        // Test adapters without pg_advisory_lock continue safely in single-process tests.
     }
 
-    return { applied, skipped };
+    try {
+        await adapter.exec(CREATE_MIGRATIONS_TABLE_SQL);
+
+        const entries = await fs.readdir(migrationsDir);
+        const sqlFiles = entries.filter((name) => name.endsWith(".sql")).sort();
+
+        const appliedResult = await adapter.query(
+            "SELECT version FROM schema_migrations ORDER BY version ASC"
+        );
+        const appliedSet = new Set(appliedResult.rows.map((row) => row.version));
+
+        const applied = [];
+        const skipped = [];
+
+        for (const fileName of sqlFiles) {
+            if (appliedSet.has(fileName)) {
+                skipped.push(fileName);
+                continue;
+            }
+
+            const fullPath = path.join(migrationsDir, fileName);
+            const sql = await fs.readFile(fullPath, "utf8");
+
+            await adapter.runInTransaction(async (tx) => {
+                await tx.exec(sql);
+                await tx.query("INSERT INTO schema_migrations (version) VALUES ($1)", [fileName]);
+            });
+
+            applied.push(fileName);
+        }
+
+        return { applied, skipped };
+    } finally {
+        if (lockAcquired) {
+            await adapter
+                .query("SELECT pg_advisory_unlock($1)", [MIGRATION_ADVISORY_LOCK_ID])
+                .catch(() => {});
+        }
+    }
 }
 
 async function runFromCli() {

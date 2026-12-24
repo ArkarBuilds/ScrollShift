@@ -118,6 +118,8 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         expect(registerRes.body.user.hasPassword).toBe(true);
         expect(registerRes.body.user).not.toHaveProperty("password_hash");
         expect(registerRes.body.user).not.toHaveProperty("passwordHash");
+        expect(registerRes.body.authToken).toBeTruthy();
+        expect(registerRes.body.authTokenScope).toBe("dashboard");
         const userId = registerRes.body.user.userId;
 
         // Verify password stored as scrypt hash in DB, never plaintext
@@ -166,11 +168,13 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         expect(loginRes.status).toBe(200);
         expect(loginRes.body.user.userId).toBe(userId);
         expect(loginRes.body.user).not.toHaveProperty("password_hash");
+        expect(loginRes.body.authToken).toBeTruthy();
+        const authToken = loginRes.body.authToken;
 
         // Complete onboarding via PUT /api/users/me
         const completeRes = await request(app)
             .put("/api/users/me")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${authToken}`)
             .send({
                 targetDomain: "JavaScript",
                 skillLevel: "intermediate",
@@ -204,8 +208,9 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         expect(redirectUrl.origin).toBe("http://localhost:5173");
         const authCode = redirectUrl.searchParams.get("googleAuthCode");
         expect(authCode).toBeTruthy();
+        expect(redirectUrl.searchParams.get("authToken")).toBeNull();
 
-        // 3. Exchange single-use googleAuthCode for user profile
+        // 3. Exchange single-use googleAuthCode for user profile + signed authToken
         const exchangeRes = await request(app)
             .post("/api/auth/google/exchange")
             .send({ code: authCode });
@@ -218,7 +223,9 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         expect(exchangeRes.body.user.hasPassword).toBe(false);
         expect(exchangeRes.body.user.googleLinked).toBe(true);
         expect(exchangeRes.body.user).not.toHaveProperty("password_hash");
+        expect(exchangeRes.body.authToken).toBeTruthy();
         const googleUserId = exchangeRes.body.user.userId;
+        const googleAuthToken = exchangeRes.body.authToken;
 
         // Replaying consumed googleAuthCode fails
         const replayRes = await request(app)
@@ -236,7 +243,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
 
         const calStatus = await request(app)
             .get("/api/auth/google/status")
-            .set("x-user-id", googleUserId);
+            .set("Authorization", `Bearer ${googleAuthToken}`);
         expect(calStatus.status).toBe(200);
         expect(calStatus.body.connected).toBe(true);
 
@@ -251,7 +258,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         // 4. Complete onboarding for the new Google user
         const finishOnboarding = await request(app)
             .put("/api/users/me")
-            .set("x-user-id", googleUserId)
+            .set("Authorization", `Bearer ${googleAuthToken}`)
             .send({
                 targetDomain: "Python Programming",
                 skillLevel: "beginner",
@@ -299,10 +306,11 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         });
         expect(regRes.status).toBe(201);
         const originalUserId = regRes.body.user.userId;
+        const originalAuthToken = regRes.body.authToken;
 
         await request(app)
             .put("/api/users/me")
-            .set("x-user-id", originalUserId)
+            .set("Authorization", `Bearer ${originalAuthToken}`)
             .send({
                 targetDomain: "Go Programming",
                 skillLevel: "intermediate",
@@ -334,7 +342,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         // Calendar is NOT linked yet prior to password confirmation
         const calBefore = await request(app)
             .get("/api/auth/google/status")
-            .set("x-user-id", originalUserId);
+            .set("Authorization", `Bearer ${originalAuthToken}`);
         expect(calBefore.body.connected).toBe(false);
 
         // 3. Wrong password fails and does not link
@@ -364,7 +372,7 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
 
         const calAfter = await request(app)
             .get("/api/auth/google/status")
-            .set("x-user-id", originalUserId);
+            .set("Authorization", `Bearer ${confirmRes.body.authToken}`);
         expect(calAfter.body.connected).toBe(true);
 
         // 5. Subsequent Google Sign-In logs directly into the linked account without re-prompting password
@@ -408,6 +416,8 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
             .get("/api/auth/google/callback")
             .query({ code: "mock-code-pairing", state });
         const userId = cbRes.body.user.userId;
+        const dashboardToken = cbRes.body.authToken;
+        expect(dashboardToken).toBeTruthy();
 
         // Unauthenticated pairing code generation fails
         const unauthRes = await request(app).post("/api/users/companion-code");
@@ -416,12 +426,12 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         // Authenticated user issues a single-use pairing code
         const codeRes = await request(app)
             .post("/api/users/companion-code")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${dashboardToken}`);
         expect(codeRes.status).toBe(201);
         expect(codeRes.body.code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
         expect(codeRes.body.vscodeUri).toContain("vscode://scrollshift.scrollshift-companion/connect?code=");
 
-        // VS Code exchanges pairing code for userId
+        // VS Code exchanges pairing code for userId + companion-scoped authToken
         const exchangeRes = await request(app)
             .post("/api/users/companion-exchange")
             .send({ code: codeRes.body.code });
@@ -429,6 +439,9 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         expect(exchangeRes.body.status).toBe("connected");
         expect(exchangeRes.body.user.userId).toBe(userId);
         expect(exchangeRes.body.user).not.toHaveProperty("password_hash");
+        expect(exchangeRes.body.authToken).toBeTruthy();
+        expect(exchangeRes.body.authTokenScope).toBe("companion");
+        const companionToken = exchangeRes.body.authToken;
 
         // Replaying the same code fails
         const replayRes = await request(app)
@@ -439,19 +452,19 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
         // Expired pairing code fails
         const codeRes2 = await request(app)
             .post("/api/users/companion-code")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${dashboardToken}`);
         currentNowMs += 6 * 60 * 1000;
         const expiredRes = await request(app)
             .post("/api/users/companion-exchange")
             .send({ code: codeRes2.body.code });
         expect(expiredRes.status).toBe(401);
 
-        // Linked VS Code user posts a T3 telemetry session and dashboard analytics reflects it
+        // Linked VS Code user posts a T3 telemetry session with companion token and dashboard analytics reflects it
         const sessionStart = new Date(currentNowMs - 10 * 60 * 1000).toISOString();
         const sessionEnd = new Date(currentNowMs).toISOString();
         const telemetryRes = await request(app)
             .post("/api/telemetry/sessions")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${companionToken}`)
             .send({
                 startTimestamp: sessionStart,
                 endTimestamp: sessionEnd,
@@ -462,8 +475,166 @@ describe("Email/Password Authentication, Google Sign-In/Linking, and VS Code Pai
 
         const analyticsRes = await request(app)
             .get("/api/telemetry/analytics")
-            .set("x-user-id", userId);
+            .set("Authorization", `Bearer ${dashboardToken}`);
         expect(analyticsRes.status).toBe(200);
         expect(Number(analyticsRes.body.engagement.t3WorkspaceMin)).toBe(10);
+    });
+
+    it("enforces signed Bearer auth, strict token scopes, cross-user isolation, and single/global token revocation (CRIT-01)", async () => {
+        const regA = await request(app).post("/api/users/register").send({
+            email: "alice@sunway.edu.my",
+            password: "AlicePassword123!"
+        });
+        const regB = await request(app).post("/api/users/register").send({
+            email: "bob@sunway.edu.my",
+            password: "BobPassword123!"
+        });
+        expect(regA.status).toBe(201);
+        expect(regB.status).toBe(201);
+        const userA = regA.body.user.userId;
+        const tokenA = regA.body.authToken;
+        const userB = regB.body.user.userId;
+
+        // 1. Raw x-user-id / query.userId / body.userId without Bearer token are rejected
+        expect((await request(app).get("/api/users/me").set("x-user-id", userA)).status).toBe(401);
+        expect((await request(app).get(`/api/users/me?userId=${userA}`)).status).toBe(401);
+        expect(
+            (await request(app).put("/api/users/me").send({ userId: userA, displayName: "Hacked" }))
+                .status
+        ).toBe(401);
+
+        // 2. Tampered token is rejected
+        const tampered = `${tokenA.slice(0, -4)}AAAA`;
+        expect(
+            (await request(app).get("/api/users/me").set("Authorization", `Bearer ${tampered}`))
+                .status
+        ).toBe(401);
+
+        // 3. User A cannot access or mutate User B by passing x-user-id / query / body userId
+        const spoofedGet = await request(app)
+            .get(`/api/users/me?userId=${userB}`)
+            .set("Authorization", `Bearer ${tokenA}`)
+            .set("x-user-id", userB);
+        expect(spoofedGet.status).toBe(200);
+        expect(spoofedGet.body.user.userId).toBe(userA);
+        expect(spoofedGet.body.user.email).toBe("alice@sunway.edu.my");
+
+        // 4. Scope enforcement: companion token can ONLY post /api/telemetry/sessions (and logout)
+        const companionLogin = await request(app).post("/api/users/login").send({
+            email: "alice@sunway.edu.my",
+            password: "AlicePassword123!",
+            clientType: "companion"
+        });
+        expect(companionLogin.status).toBe(200);
+        expect(companionLogin.body.authTokenScope).toBe("companion");
+        const companionToken = companionLogin.body.authToken;
+
+        const compMe = await request(app)
+            .get("/api/users/me")
+            .set("Authorization", `Bearer ${companionToken}`);
+        expect(compMe.status).toBe(403);
+        expect(compMe.body.error.code).toBe("INSUFFICIENT_TOKEN_SCOPE");
+
+        const compTasks = await request(app)
+            .post("/api/tasks/sync")
+            .set("Authorization", `Bearer ${companionToken}`)
+            .send({});
+        expect(compTasks.status).toBe(403);
+
+        const compAnalytics = await request(app)
+            .get("/api/telemetry/analytics")
+            .set("Authorization", `Bearer ${companionToken}`);
+        expect(compAnalytics.status).toBe(403);
+
+        const compSession = await request(app)
+            .post("/api/telemetry/sessions")
+            .set("Authorization", `Bearer ${companionToken}`)
+            .send({
+                startTimestamp: new Date(currentNowMs - 60_000).toISOString(),
+                endTimestamp: new Date(currentNowMs).toISOString(),
+                t3WorkspaceMin: 1,
+                wlrFlag: true
+            });
+        expect(compSession.status).toBe(201);
+
+        // 5. Scope enforcement: extension token minted by dashboard can access sync/events/sessions, NOT /users/me or /auth/google
+        const extMint = await request(app)
+            .post("/api/users/extension-token")
+            .set("Authorization", `Bearer ${tokenA}`);
+        expect(extMint.status).toBe(201);
+        expect(extMint.body.authTokenScope).toBe("extension");
+        const extToken = extMint.body.authToken;
+
+        const extMe = await request(app)
+            .get("/api/users/me")
+            .set("Authorization", `Bearer ${extToken}`);
+        expect(extMe.status).toBe(403);
+        expect(extMe.body.error.code).toBe("INSUFFICIENT_TOKEN_SCOPE");
+
+        const extGoogle = await request(app)
+            .get("/api/auth/google/status")
+            .set("Authorization", `Bearer ${extToken}`);
+        expect(extGoogle.status).toBe(403);
+
+        const extSchedule = await request(app)
+            .get("/api/schedule")
+            .set("Authorization", `Bearer ${extToken}`);
+        expect(extSchedule.status).toBe(200);
+
+        // 6. Single-token revocation (/api/auth/logout) revokes only that token
+        const logoutExt = await request(app)
+            .post("/api/auth/logout")
+            .set("Authorization", `Bearer ${extToken}`);
+        expect(logoutExt.status).toBe(200);
+
+        const extAfterLogout = await request(app)
+            .get("/api/schedule")
+            .set("Authorization", `Bearer ${extToken}`);
+        expect(extAfterLogout.status).toBe(401);
+        expect(extAfterLogout.body.error.code).toBe("TOKEN_REVOKED");
+
+        // Dashboard token is still valid after revoking only the extension token
+        expect(
+            (await request(app).get("/api/users/me").set("Authorization", `Bearer ${tokenA}`))
+                .status
+        ).toBe(200);
+
+        // 7. Global revocation (/api/auth/revoke-all) invalidates ALL tokens via token_version
+        const revokeAllRes = await request(app)
+            .post("/api/auth/revoke-all")
+            .set("Authorization", `Bearer ${tokenA}`);
+        expect(revokeAllRes.status).toBe(200);
+        expect(revokeAllRes.body.tokenVersion).toBe(2);
+
+        const dashAfterRevokeAll = await request(app)
+            .get("/api/users/me")
+            .set("Authorization", `Bearer ${tokenA}`);
+        expect(dashAfterRevokeAll.status).toBe(401);
+        expect(dashAfterRevokeAll.body.error.code).toBe("TOKEN_REVOKED");
+
+        const compAfterRevokeAll = await request(app)
+            .post("/api/telemetry/sessions")
+            .set("Authorization", `Bearer ${companionToken}`)
+            .send({
+                startTimestamp: new Date(currentNowMs - 60_000).toISOString(),
+                endTimestamp: new Date(currentNowMs).toISOString(),
+                t3WorkspaceMin: 1,
+                wlrFlag: true
+            });
+        expect(compAfterRevokeAll.status).toBe(401);
+        expect(compAfterRevokeAll.body.error.code).toBe("TOKEN_REVOKED");
+
+        // 8. Expired token is rejected
+        const freshLogin = await request(app).post("/api/users/login").send({
+            email: "alice@sunway.edu.my",
+            password: "AlicePassword123!"
+        });
+        expect(freshLogin.status).toBe(200);
+        currentNowMs += 25 * 60 * 60 * 1000; // > 24h dashboard TTL
+        const expiredDash = await request(app)
+            .get("/api/users/me")
+            .set("Authorization", `Bearer ${freshLogin.body.authToken}`);
+        expect(expiredDash.status).toBe(401);
+        expect(expiredDash.body.error.code).toBe("TOKEN_EXPIRED");
     });
 });

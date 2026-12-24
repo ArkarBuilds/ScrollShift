@@ -10,7 +10,7 @@ const USER_PROFILE_COLUMNS = `
     stamina_baseline_sec, current_shaping_week, progression_started_at, selected_calendar_ids,
     preferred_workspace_uri, onboarding_completed, last_task_generation_at,
     last_task_generation_error, google_sub, (password_hash IS NOT NULL) AS has_password,
-    created_at, updated_at
+    token_version, created_at, updated_at
 `;
 
 const USER_AUTH_COLUMNS = `

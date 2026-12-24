@@ -3,6 +3,7 @@ export function createTelemetryController({ db, analyticsService }) {
         async recordEvent(req, res, next) {
             try {
                 const {
+                    clientEventId,
                     taskId,
                     targetUrl,
                     triggerTimestamp,
@@ -12,8 +13,9 @@ export function createTelemetryController({ db, analyticsService }) {
                     postTaskAction,
                     justificationText
                 } = req.body;
-                const event = await analyticsService.recordInterceptionEvent(db, {
+                const payload = {
                     userId: req.user.userId,
+                    clientEventId: clientEventId ?? null,
                     taskId: taskId ?? null,
                     targetUrl,
                     triggerTimestamp: triggerTimestamp ?? null,
@@ -22,8 +24,18 @@ export function createTelemetryController({ db, analyticsService }) {
                     shapingWeek: shapingWeek ?? null,
                     postTaskAction: postTaskAction ?? null,
                     justificationText: justificationText ?? null
-                });
-                return res.status(201).json({ status: "recorded", event });
+                };
+                if (typeof analyticsService.recordInterceptionEventWithStatus === "function") {
+                    const { event, duplicate } =
+                        await analyticsService.recordInterceptionEventWithStatus(db, payload);
+                    return res.status(duplicate ? 200 : 201).json({
+                        status: duplicate ? "duplicate" : "recorded",
+                        duplicate,
+                        event
+                    });
+                }
+                const event = await analyticsService.recordInterceptionEvent(db, payload);
+                return res.status(201).json({ status: "recorded", duplicate: false, event });
             } catch (error) {
                 return next(error);
             }
@@ -32,6 +44,7 @@ export function createTelemetryController({ db, analyticsService }) {
         async recordSession(req, res, next) {
             try {
                 const {
+                    clientSessionId,
                     startTimestamp,
                     endTimestamp,
                     t1DistractionMin,
@@ -39,16 +52,27 @@ export function createTelemetryController({ db, analyticsService }) {
                     t3WorkspaceMin,
                     wlrFlag
                 } = req.body;
-                const session = await analyticsService.recordTelemetrySession(db, {
+                const payload = {
                     userId: req.user.userId,
+                    clientSessionId: clientSessionId ?? null,
                     startTimestamp,
                     endTimestamp: endTimestamp ?? null,
                     t1DistractionMin,
                     t2EducationalMin,
                     t3WorkspaceMin,
                     wlrFlag
-                });
-                return res.status(201).json({ status: "recorded", session });
+                };
+                if (typeof analyticsService.recordTelemetrySessionWithStatus === "function") {
+                    const { session, duplicate } =
+                        await analyticsService.recordTelemetrySessionWithStatus(db, payload);
+                    return res.status(duplicate ? 200 : 201).json({
+                        status: duplicate ? "duplicate" : "recorded",
+                        duplicate,
+                        session
+                    });
+                }
+                const session = await analyticsService.recordTelemetrySession(db, payload);
+                return res.status(201).json({ status: "recorded", duplicate: false, session });
             } catch (error) {
                 return next(error);
             }

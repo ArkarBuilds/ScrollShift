@@ -401,15 +401,23 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         return res.body.user.userId;
     }
 
+    function bearerFor(uid, scope = "dashboard") {
+        return `Bearer ${app.locals.authTokenService.issueAccessToken({ userId: uid, scope }).token}`;
+    }
+
+    function extTokenFor(uid) {
+        return app.locals.authTokenService.issueAccessToken({ userId: uid, scope: "extension" }).token;
+    }
+
     it("Tests A, B, C, D & Account Switching: central PostgreSQL inventory, extension completion & dismissal, dashboard sync, and zero demo-task leakage", async () => {
-        const userA = await onboard("arkar-a@sunway.edu.my", "Go Programming");
+        const userA = await onboard("sam-a@example.com", "Go Programming");
         const userB = await onboard("student-b@sunway.edu.my", "Python Programming");
 
         // Disable automatic background replenishment inside this test after initial explicit generation
         // so task counts stay completely deterministic.
         const genA = await request(app)
             .post("/api/tasks/generate")
-            .set("x-user-id", userA)
+            .set("Authorization", bearerFor(userA))
             .send({ count: 2, force: true });
         expect(genA.status).toBe(200);
         expect(genA.body.generatedCount).toBe(2);
@@ -444,7 +452,8 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         const connectRes = await sw.sendDashboardMessage({
             type: "CONFIGURE_SYNC",
             backendUrl,
-            userId: userA
+            userId: userA,
+            authToken: extTokenFor(userA)
         });
         expect(connectRes.ok).toBe(true);
         expect(connectRes.syncResult.status).toBe("synced");
@@ -473,12 +482,12 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         expect((await sw.getVaultTask(completedInExtId)).cache_status).toBe("completed");
 
         // Verify PostgreSQL & Dashboard APIs reflect completion immediately
-        const availAfterComplete = await request(app).get("/api/tasks/available").set("x-user-id", userA);
+        const availAfterComplete = await request(app).get("/api/tasks/available").set("Authorization", bearerFor(userA));
         expect(availAfterComplete.body.tasks.some((t) => t.task_id === completedInExtId)).toBe(false);
         const histCompleted = await request(app)
             .get("/api/tasks/history")
             .query({ status: "completed" })
-            .set("x-user-id", userA);
+            .set("Authorization", bearerFor(userA));
         expect(histCompleted.body.tasks.some((t) => t.task_id === completedInExtId)).toBe(true);
 
         // --- TEST C: Extension dismissal -> PostgreSQL + IndexedDB + Dashboard ---
@@ -501,7 +510,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         const histDismissed = await request(app)
             .get("/api/tasks/history")
             .query({ status: "dismissed" })
-            .set("x-user-id", userA);
+            .set("Authorization", bearerFor(userA));
         expect(histDismissed.body.tasks.some((t) => t.task_id === dismissedInExtId)).toBe(true);
 
         // --- TEST D: Dashboard completion -> reconciled in extension so never presented ---
@@ -510,7 +519,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         );
         const dashEval = await request(app)
             .post(`/api/tasks/${dashboardCompletedId}/evaluate`)
-            .set("x-user-id", userA)
+            .set("Authorization", bearerFor(userA))
             .send({ submittedAnswer: taskById.get(dashboardCompletedId).answer, source: "dashboard" });
         expect(dashEval.status).toBe(200);
         expect(dashEval.body.isCorrect).toBe(true);
@@ -524,7 +533,8 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         const switchRes = await sw.sendDashboardMessage({
             type: "CONFIGURE_SYNC",
             backendUrl,
-            userId: userB
+            userId: userB,
+            authToken: extTokenFor(userB)
         });
         expect(switchRes.ok).toBe(true);
         expect(switchRes.accountChanged).toBe(true);
@@ -630,7 +640,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         });
 
         // Connect extension -> syncs both tasks and schedule
-        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId, authToken: extTokenFor(userId) });
 
         // --- TEST E: Hard-block during Allocated commitment (12:50 PM MYT) ---
         const hbDecision = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "INSTAGRAM_REELS" }, 1);
@@ -662,7 +672,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         for (const row of allSeven) {
             const res = await request(app)
                 .post(`/api/tasks/${row.task_id}/evaluate`)
-                .set("x-user-id", userId)
+                .set("Authorization", bearerFor(userId))
                 .send({ submittedAnswer: answersByType[row.task_type], source: "extension" });
             expect(res.status).toBe(200);
             expect(res.body.isCorrect).toBe(true);
@@ -789,7 +799,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         const sw = createRealExtensionHarness({
             startTime: Date.parse("2026-12-23T01:00:00.000Z")
         });
-        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId, authToken: extTokenFor(userId) });
 
         // 1. Incorrect answer retry + attempt_count tracking without completion
         const d1 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
@@ -964,7 +974,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         // 5. Analytics consistency: 3 completed, 1 bypassed, 4 interventions, 3 completed after intervention
         const analytics = await request(app)
             .get("/api/telemetry/analytics")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(analytics.status).toBe(200);
         expect(analytics.body.overall.tasksCompleted).toBe(3);
         expect(analytics.body.overall.interventions).toBe(4);
@@ -976,7 +986,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         const userId = await onboard("progression-batch2@sunway.edu.my", "JavaScript");
 
         // Verify Week 1 -> multiple_choice, 15s, reflection disabled
-        const statusW1 = await request(app).get("/api/tasks/status").set("x-user-id", userId);
+        const statusW1 = await request(app).get("/api/tasks/status").set("Authorization", bearerFor(userId));
         expect(statusW1.status).toBe(200);
         expect(statusW1.body.shapingWeek).toBe(1);
         expect(statusW1.body.shapingWeekProfile.reflection).toEqual({
@@ -989,7 +999,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         await request(app)
             .post("/api/tasks/generate")
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({ force: true });
         expect(mockGeminiService.generateMicroTasks).toHaveBeenLastCalledWith(
             expect.objectContaining({
@@ -1011,7 +1021,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
             startTime: Date.parse("2026-12-23T01:00:00.000Z")
         });
 
-        const connectRes = await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+        const connectRes = await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId, authToken: extTokenFor(userId) });
         expect(connectRes.ok).toBe(true);
         expect(connectRes.shapingWeek).toBe(1);
         expect(connectRes.progression.reflection.enabled).toBe(false);
@@ -1024,16 +1034,16 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         await request(app)
             .post(`/api/tasks/${d1.task.task_id}/evaluate`)
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({ submittedAnswer: "len()", source: "extension" });
         await sw.sendTabMessage({ type: "FEED_EXITED" }, 1);
         sw.advance(15 * 60 * 1000);
-        const userAfterCompletion = await request(app).get("/api/users/me").set("x-user-id", userId);
+        const userAfterCompletion = await request(app).get("/api/users/me").set("Authorization", bearerFor(userId));
         expect(userAfterCompletion.body.user.currentShapingWeek).toBe(1);
 
         // Advance user explicitly to Week 2 -> 30s code_reading & 15 min reflection
         await db.query(`UPDATE users SET current_shaping_week = 2 WHERE user_id = $1`, [userId]);
-        await request(app).post("/api/tasks/generate").set("x-user-id", userId).send({ force: true });
+        await request(app).post("/api/tasks/generate").set("Authorization", bearerFor(userId)).send({ force: true });
         expect(mockGeminiService.generateMicroTasks).toHaveBeenLastCalledWith(
             expect.objectContaining({
                 shapingWeek: 2,
@@ -1049,7 +1059,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         // Advance user explicitly to Week 3 -> 45s fill_in_blank, 10 min reflection, written justification
         await db.query(`UPDATE users SET current_shaping_week = 3 WHERE user_id = $1`, [userId]);
-        await request(app).post("/api/tasks/generate").set("x-user-id", userId).send({ force: true });
+        await request(app).post("/api/tasks/generate").set("Authorization", bearerFor(userId)).send({ force: true });
         expect(mockGeminiService.generateMicroTasks).toHaveBeenLastCalledWith(
             expect.objectContaining({
                 shapingWeek: 3,
@@ -1067,7 +1077,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         // Advance user explicitly to Week 4 -> 60s bug_fix, 10 min reflection + task pivot, workspace handoff
         await db.query(`UPDATE users SET current_shaping_week = 4 WHERE user_id = $1`, [userId]);
-        await request(app).post("/api/tasks/generate").set("x-user-id", userId).send({ force: true });
+        await request(app).post("/api/tasks/generate").set("Authorization", bearerFor(userId)).send({ force: true });
         expect(mockGeminiService.generateMicroTasks).toHaveBeenLastCalledWith(
             expect.objectContaining({
                 shapingWeek: 4,
@@ -1130,7 +1140,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         // Start in Week 2 -> 15 min threshold, intentional browsing allowed
         await db.query(`UPDATE users SET current_shaping_week = 2 WHERE user_id = $1`, [userId]);
-        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId, authToken: extTokenFor(userId) });
 
         const d1 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
         const eval1 = await sw.sendTabMessage({
@@ -1174,7 +1184,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         await sw.sendDashboardMessage({ type: "SYNC_TASKS_NOW" });
         const refEventsAfterW2 = await request(app)
             .get("/api/telemetry/reflections")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(refEventsAfterW2.status).toBe(200);
         expect(refEventsAfterW2.body.events).toHaveLength(1);
         expect(refEventsAfterW2.body.events[0]).toMatchObject({
@@ -1238,7 +1248,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         // Analytics must NOT count reflection events as completed micro-tasks or interventions
         const analytics = await request(app)
             .get("/api/telemetry/analytics")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(analytics.status).toBe(200);
         expect(analytics.body.overall.tasksCompleted).toBe(2);
         expect(analytics.body.overall.interventions).toBe(2);
@@ -1251,7 +1261,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         // Configure user workspace folder via Profile API
         const profileUpdate = await request(app)
             .put("/api/users/me")
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({ preferredWorkspaceUri: "D:\\Projects\\go-practice" });
         expect(profileUpdate.status).toBe(200);
         expect(profileUpdate.body.user.preferredWorkspaceUri).toBe("D:\\Projects\\go-practice");
@@ -1273,7 +1283,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
             isOfflineRef: offlineRef
         });
         await db.query(`UPDATE users SET current_shaping_week = 4 WHERE user_id = $1`, [userId]);
-        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId, authToken: extTokenFor(userId) });
 
         const entry = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
         expect(entry.preferredWorkspaceUri).toBe("D:\\Projects\\go-practice");
@@ -1352,7 +1362,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         const wsEventsRes = await request(app)
             .get("/api/telemetry/workspace-launches")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(wsEventsRes.status).toBe(200);
         expect(wsEventsRes.body.events).toHaveLength(3);
 
@@ -1400,7 +1410,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
             startTime: Date.parse("2026-12-23T02:00:00.000Z"),
             isOfflineRef: offlineRef
         });
-        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId, authToken: extTokenFor(userId) });
 
         // 1. Present first task and skip it while offline
         const d1 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
@@ -1433,7 +1443,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         );
         expect(events.rows.map((r) => r.interaction_status)).toEqual(["bypassed"]);
 
-        const analytics = await request(app).get("/api/telemetry/analytics").set("x-user-id", userId);
+        const analytics = await request(app).get("/api/telemetry/analytics").set("Authorization", bearerFor(userId));
         expect(analytics.status).toBe(200);
         expect(analytics.body.overall.tasksCompleted).toBe(0);
         expect(analytics.body.interventions.bypassed).toBe(1);
@@ -1491,7 +1501,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
             startTime: Date.parse("2026-12-23T04:00:00.000Z"),
             isOfflineRef: offlineRef
         });
-        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId });
+        await sw.sendDashboardMessage({ type: "CONFIGURE_SYNC", backendUrl, userId, authToken: extTokenFor(userId) });
 
         // 1. T2 real attempt duration (45s elapsed even though est_duration_sec=60s) -> 0.75 min T2
         const d1 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
@@ -1547,7 +1557,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         const t3Res = await request(app)
             .post("/api/telemetry/sessions")
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send(t3Payload);
         expect(t3Res.status).toBe(201);
 
@@ -1564,7 +1574,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
 
         const analytics = await request(app)
             .get("/api/telemetry/analytics")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(analytics.status).toBe(200);
         expect(analytics.body.engagement.t1DistractionMin).toBe(2);
         expect(analytics.body.engagement.t2EducationalMin).toBe(0.75);
@@ -1580,7 +1590,7 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         await sw.sendDashboardMessage({ type: "SYNC_TASKS_NOW" });
         const analyticsAfterResync = await request(app)
             .get("/api/telemetry/analytics")
-            .set("x-user-id", userId);
+            .set("Authorization", bearerFor(userId));
         expect(analyticsAfterResync.body.overall.practiceTimeMin).toBe(2);
         expect(analyticsAfterResync.body.overall.tasksCompleted).toBe(1);
         expect(task2.task_id).toBeTruthy();

@@ -4,6 +4,9 @@
   "description": "Express.js middleware and PostgreSQL persistence layer for the Unified Two-Layer Digital Self-Control System.",
   "type": "module",
   "main": "src/server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",

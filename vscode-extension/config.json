@@ -1,0 +1,4 @@
+{
+  "defaultBackendUrl": "http://localhost:4000",
+  "requireHttps": false
+}

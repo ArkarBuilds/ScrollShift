@@ -1,5 +1,6 @@
 
-// [Session Mgmt] Load the pure session rules (SESSION_CONFIG, evaluateFeedEntry, ...).
+// [Session Mgmt] Load runtime origin config and pure session rules.
+importScripts("extension-config.js");
 importScripts("session-manager.js");
 // [Task Vault] Load IndexedDB caching helpers for micro-tasks (initTaskVault, getAvailableTask, ...).
 importScripts("task-vault.js");
@@ -24,7 +25,11 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
-    console.log("[Background] Received message:", message);
+    const logSafeMessage =
+        message && typeof message === "object" && "authToken" in message
+            ? { ...message, authToken: "[REDACTED]" }
+            : message;
+    console.log("[Background] Received message:", logSafeMessage);
 
     if (message.type === "TARGET_FEED_DETECTED") {
 
@@ -60,22 +65,77 @@ const EVENT_LOG_KEY = "eventLog";
 const SYNC_CONFIG_KEY = "syncConfig";
 const SCHEDULE_CACHE_KEY = "scheduleCache";
 const PENDING_ACTIONS_KEY = "pendingSyncActions";
+const PENDING_ACTIONS_BY_USER_KEY = "pendingSyncActionsByUser";
+const QUARANTINED_ACTIONS_KEY = "quarantinedSyncActions";
+const REPORTED_HARD_BLOCK_KEY = "reportedHardBlockKeys";
 const TASK_PREFETCH_ALARM = "scrollshift_task_prefetch";
 const MAX_EVENT_LOG_ENTRIES = 500;
+// A pass stops after this many transient failures in a row, so a down server is not hammered.
+const MAX_CONSECUTIVE_SYNC_FAILURES = 3;
 const BASE_RETRY_BACKOFF_MS = 5_000;
 const MAX_RETRY_BACKOFF_MS = 5 * 60 * 1000;
+const SYNC_FETCH_TIMEOUT_MS = 8_000;
+const HARD_BLOCK_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Deduplicates hard_blocked telemetry per (commitment eventId + feedType) while active.
+// Persisted in chrome.storage.local so MV3 service worker restarts do not duplicate events.
 const reportedHardBlockKeys = new Set();
 
 let sessionQueue = Promise.resolve();
+let syncQueueLock = Promise.resolve();
+let inFlightFlushPromise = null;
 
 function withSessionLock(work) {
     const run = sessionQueue.then(work);
     // Keep the queue alive even if one operation fails.
     sessionQueue = run.catch(() => {});
     return run;
+}
+
+function withSyncQueueLock(work) {
+    const run = syncQueueLock.then(work);
+    syncQueueLock = run.catch(() => {});
+    return run;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = SYNC_FETCH_TIMEOUT_MS) {
+    if (typeof AbortController === "undefined") {
+        return fetch(url, options);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function loadReportedHardBlockMap(now = Date.now()) {
+    const stored = await chrome.storage.local.get(REPORTED_HARD_BLOCK_KEY);
+    const raw = stored[REPORTED_HARD_BLOCK_KEY];
+    const clean = {};
+    if (raw && typeof raw === "object") {
+        for (const [key, expiresAt] of Object.entries(raw)) {
+            if (Number.isFinite(expiresAt) && expiresAt > now) {
+                clean[key] = expiresAt;
+                reportedHardBlockKeys.add(key);
+            }
+        }
+    }
+    return clean;
+}
+
+async function markHardBlockReported(dedupeKey, now = Date.now(), expiresAt = null) {
+    reportedHardBlockKeys.add(dedupeKey);
+    const map = await loadReportedHardBlockMap(now);
+    const targetExpiry =
+        Number.isFinite(expiresAt) && expiresAt > now
+            ? expiresAt
+            : now + HARD_BLOCK_DEDUPE_TTL_MS;
+    map[dedupeKey] = targetExpiry;
+    await chrome.storage.local.set({ [REPORTED_HARD_BLOCK_KEY]: map });
 }
 
 async function loadSessionState() {
@@ -108,7 +168,7 @@ async function appendEvents(events) {
 }
 
 // ---------------------------------------------------------------------------
-// [Durable Sync Queue] Persistent idempotent pending actions across SW restarts
+// [Durable Sync Queue] Account-isolated, mutex-serialized idempotent pending actions
 // ---------------------------------------------------------------------------
 
 async function loadPendingActions() {
@@ -121,216 +181,484 @@ async function savePendingActions(actions) {
     return actions;
 }
 
-async function enqueuePendingAction(action) {
-    const queue = await loadPendingActions();
-    if (queue.some((item) => item.actionId === action.actionId)) {
-        return queue;
-    }
-    queue.push({
-        attempts: 0,
-        nextRetryAt: 0,
-        status: "pending_sync",
-        ...action
+async function loadPendingActionsByUser() {
+    const stored = await chrome.storage.local.get(PENDING_ACTIONS_BY_USER_KEY);
+    const raw = stored[PENDING_ACTIONS_BY_USER_KEY];
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
+}
+
+async function savePendingActionsByUser(byUser) {
+    await chrome.storage.local.set({ [PENDING_ACTIONS_BY_USER_KEY]: byUser });
+    return byUser;
+}
+
+async function quarantineAction(item, reason, errorMessage = null, now = Date.now()) {
+    const stored = await chrome.storage.local.get(QUARANTINED_ACTIONS_KEY);
+    const list = Array.isArray(stored[QUARANTINED_ACTIONS_KEY])
+        ? stored[QUARANTINED_ACTIONS_KEY]
+        : [];
+    list.push({
+        actionId: item.actionId || null,
+        userId: item.userId || null,
+        type: item.type || "UNKNOWN",
+        reason,
+        error: errorMessage ? String(errorMessage).slice(0, 300) : null,
+        quarantinedAt: now,
+        attempts: Number(item.attempts) || 0,
+        payload: item
     });
-    return savePendingActions(queue);
+    await chrome.storage.local.set({
+        // Never trimmed: telemetry is not silently deleted.
+        [QUARANTINED_ACTIONS_KEY]: list
+    });
+}
+
+function mergeActionsById(targetList, incomingList) {
+    const seen = new Set(targetList.map((a) => a.actionId).filter(Boolean));
+    const merged = [...targetList];
+    for (const item of incomingList) {
+        if (item?.actionId && seen.has(item.actionId)) {
+            continue;
+        }
+        if (item?.actionId) {
+            seen.add(item.actionId);
+        }
+        merged.push(item);
+    }
+    return merged;
+}
+
+async function stashPendingActionsForUser(userId) {
+    return withSyncQueueLock(async () => {
+        const currentQueue = await loadPendingActions();
+        if (currentQueue.length === 0) {
+            return;
+        }
+        const byUser = await loadPendingActionsByUser();
+        for (const item of currentQueue) {
+            const ownerId = item?.userId || userId || "__unassigned__";
+            const existing = Array.isArray(byUser[ownerId]) ? byUser[ownerId] : [];
+            byUser[ownerId] = mergeActionsById(existing, [item]);
+        }
+        await savePendingActionsByUser(byUser);
+        await savePendingActions([]);
+    });
+}
+
+async function restorePendingActionsForUser(userId) {
+    if (!userId) {
+        return;
+    }
+    return withSyncQueueLock(async () => {
+        const byUser = await loadPendingActionsByUser();
+        const stashed = Array.isArray(byUser[userId]) ? byUser[userId] : [];
+        if (stashed.length === 0) {
+            return;
+        }
+        const currentQueue = await loadPendingActions();
+        const revived = stashed.map((item) => ({
+            ...item,
+            status: "pending_sync",
+            nextRetryAt: 0
+        }));
+        const merged = mergeActionsById(currentQueue, revived);
+        delete byUser[userId];
+        await savePendingActionsByUser(byUser);
+        await savePendingActions(merged);
+    });
+}
+
+async function enqueuePendingAction(action) {
+    return withSyncQueueLock(async () => {
+        const queue = await loadPendingActions();
+        if (action.actionId && queue.some((item) => item.actionId === action.actionId)) {
+            return queue;
+        }
+        queue.push({
+            attempts: 0,
+            nextRetryAt: 0,
+            status: "pending_sync",
+            ...action
+        });
+        return savePendingActions(queue);
+    });
+}
+
+function classifyHttpStatus(status) {
+    if (status >= 200 && status < 300) {
+        return "ok";
+    }
+    if (status === 401 || status === 403) {
+        return "auth_required";
+    }
+    if (status === 400 || status === 422) {
+        return "permanent_invalid";
+    }
+    return "retryable";
+}
+
+// Only the backend saying the task does not exist is permanent. A bare 404 can come from a
+// proxy or a half-deployed host, so those are retried.
+async function isMissingTaskResponse(response) {
+    if (response.status !== 404 || typeof response.json !== "function") {
+        return false;
+    }
+    const data = await response.json().catch(() => null);
+    return data?.error?.code === "TASK_NOT_FOUND";
+}
+
+async function processSinglePendingAction(item, syncConfig, headers, now) {
+    if (item.type === "TASK_DISMISSED") {
+        const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+        if (isBackendUuid) {
+            const statusRes = await fetchWithTimeout(
+                `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(item.taskId)}/status`,
+                {
+                    method: "PATCH",
+                    headers,
+                    body: JSON.stringify({ status: "dismissed" })
+                }
+            );
+            const cls = classifyHttpStatus(statusRes.status);
+            if (cls === "auth_required") {
+                return { outcome: "auth_required", error: `Status HTTP ${statusRes.status}` };
+            }
+            if (cls === "retryable" && statusRes.status !== 404 && statusRes.status !== 409) {
+                return { outcome: "retry", error: `Status HTTP ${statusRes.status}` };
+            }
+        }
+
+        const telRes = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/events`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                clientEventId: item.clientEventId || item.actionId,
+                taskId: isBackendUuid ? item.taskId : null,
+                targetUrl: item.feedType || "TARGET_FEED",
+                triggerTimestamp: new Date(item.timestamp || now).toISOString(),
+                interactionStatus: "dismissed",
+                shapingWeek: item.shapingWeek || null,
+                responseLatencyMs: Number.isFinite(item.responseLatencyMs)
+                    ? Math.max(0, Math.round(item.responseLatencyMs))
+                    : null
+            })
+        });
+        const cls = classifyHttpStatus(telRes.status);
+        if (cls === "ok") {
+            return { outcome: "flushed" };
+        }
+        if (cls === "auth_required") {
+            return { outcome: "auth_required", error: `Telemetry HTTP ${telRes.status}` };
+        }
+        if (cls === "permanent_invalid" || (await isMissingTaskResponse(telRes))) {
+            return { outcome: "quarantine", error: `Telemetry HTTP ${telRes.status}` };
+        }
+        return { outcome: "retry", error: `Telemetry HTTP ${telRes.status}` };
+    }
+
+    if (item.type === "TASK_BYPASSED" || item.type === "TASK_COMPLETED") {
+        const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+        const interactionStatus = item.type === "TASK_COMPLETED" ? "completed" : "bypassed";
+        const telRes = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/events`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                clientEventId: item.clientEventId || item.actionId,
+                taskId: isBackendUuid ? item.taskId : null,
+                targetUrl: item.feedType || "TARGET_FEED",
+                triggerTimestamp: new Date(item.timestamp || now).toISOString(),
+                interactionStatus,
+                shapingWeek: item.shapingWeek || null,
+                responseLatencyMs: Number.isFinite(item.responseLatencyMs)
+                    ? Math.max(0, Math.round(item.responseLatencyMs))
+                    : null
+            })
+        });
+        const cls = classifyHttpStatus(telRes.status);
+        if (cls === "ok") {
+            return { outcome: "flushed" };
+        }
+        if (cls === "auth_required") {
+            return { outcome: "auth_required", error: `Telemetry HTTP ${telRes.status}` };
+        }
+        if (cls === "permanent_invalid" || (await isMissingTaskResponse(telRes))) {
+            return { outcome: "quarantine", error: `Telemetry HTTP ${telRes.status}` };
+        }
+        return { outcome: "retry", error: `Telemetry HTTP ${telRes.status}` };
+    }
+
+    if (item.type === "POST_TASK_ACTION") {
+        const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+        if (!isBackendUuid) {
+            return { outcome: "flushed" };
+        }
+        const postRes = await fetchWithTimeout(
+            `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(item.taskId)}/post-task`,
+            {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                    action: item.action,
+                    justificationText: item.justificationText || null
+                })
+            }
+        );
+        const cls = classifyHttpStatus(postRes.status);
+        if (cls === "ok") {
+            return { outcome: "flushed" };
+        }
+        if (cls === "auth_required") {
+            return { outcome: "auth_required", error: `Post-task HTTP ${postRes.status}` };
+        }
+        if (cls === "permanent_invalid" || (await isMissingTaskResponse(postRes))) {
+            return { outcome: "quarantine", error: `Post-task HTTP ${postRes.status}` };
+        }
+        return { outcome: "retry", error: `Post-task HTTP ${postRes.status}` };
+    }
+
+    if (item.type === "REFLECTION_EVENT") {
+        const refRes = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/reflections`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                reflectionId: item.reflectionId,
+                shapingWeek: item.shapingWeek || 1,
+                targetFeed: item.targetFeed || "TARGET_FEED",
+                continuousDurationMs: item.continuousDurationMs || 0,
+                requireTaskPivot: Boolean(item.requireTaskPivot),
+                responseChoice: item.responseChoice ?? null,
+                triggeredAt: item.triggeredAt,
+                respondedAt: item.respondedAt ?? null
+            })
+        });
+        const cls = classifyHttpStatus(refRes.status);
+        if (cls === "ok") {
+            return { outcome: "flushed" };
+        }
+        if (cls === "auth_required") {
+            return { outcome: "auth_required", error: `Reflection HTTP ${refRes.status}` };
+        }
+        if (cls === "permanent_invalid") {
+            return { outcome: "quarantine", error: `Reflection HTTP ${refRes.status}` };
+        }
+        return { outcome: "retry", error: `Reflection HTTP ${refRes.status}` };
+    }
+
+    if (item.type === "WORKSPACE_LAUNCH_EVENT") {
+        const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
+        const wsRes = await fetchWithTimeout(
+            `${syncConfig.backendUrl}/api/telemetry/workspace-launches`,
+            {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                    launchId: item.launchId,
+                    taskId: isBackendUuid ? item.taskId : null,
+                    sessionId: item.sessionId ?? null,
+                    shapingWeek: item.shapingWeek || 1,
+                    targetFeed: item.targetFeed ?? null,
+                    workspaceUri: item.workspaceUri || DEFAULT_WORKSPACE_URI,
+                    launchSource: item.launchSource || "post_task_overlay",
+                    launchOutcome: item.launchOutcome,
+                    failureReason: item.failureReason ?? null,
+                    initiatedAt: item.initiatedAt,
+                    resolvedAt: item.resolvedAt ?? null,
+                    returnedAt: item.returnedAt ?? null
+                })
+            }
+        );
+        const cls = classifyHttpStatus(wsRes.status);
+        if (cls === "ok") {
+            return { outcome: "flushed" };
+        }
+        if (cls === "auth_required") {
+            return { outcome: "auth_required", error: `Workspace launch HTTP ${wsRes.status}` };
+        }
+        if (cls === "permanent_invalid") {
+            return { outcome: "quarantine", error: `Workspace launch HTTP ${wsRes.status}` };
+        }
+        return { outcome: "retry", error: `Workspace launch HTTP ${wsRes.status}` };
+    }
+
+    if (item.type === "HARD_BLOCK_TELEMETRY") {
+        const telRes = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/events`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                clientEventId: item.clientEventId || item.actionId,
+                taskId: null,
+                targetUrl: item.feedType || "TARGET_FEED",
+                triggerTimestamp: new Date(item.timestamp || now).toISOString(),
+                interactionStatus: "hard_blocked",
+                responseLatencyMs: null
+            })
+        });
+        const cls = classifyHttpStatus(telRes.status);
+        if (cls === "ok") {
+            return { outcome: "flushed" };
+        }
+        if (cls === "auth_required") {
+            return { outcome: "auth_required", error: `Telemetry HTTP ${telRes.status}` };
+        }
+        if (cls === "permanent_invalid") {
+            return { outcome: "quarantine", error: `Telemetry HTTP ${telRes.status}` };
+        }
+        return { outcome: "retry", error: `Telemetry HTTP ${telRes.status}` };
+    }
+
+    if (item.type === "TELEMETRY_SESSION") {
+        const sesRes = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/sessions`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                clientSessionId: item.clientSessionId || item.actionId,
+                startTimestamp: item.startTimestamp,
+                endTimestamp: item.endTimestamp || null,
+                t1DistractionMin: Number(item.t1DistractionMin) || 0,
+                t2EducationalMin: Number(item.t2EducationalMin) || 0,
+                t3WorkspaceMin: Number(item.t3WorkspaceMin) || 0,
+                wlrFlag: Boolean(item.wlrFlag)
+            })
+        });
+        const cls = classifyHttpStatus(sesRes.status);
+        if (cls === "ok") {
+            return { outcome: "flushed" };
+        }
+        if (cls === "auth_required") {
+            return { outcome: "auth_required", error: `Telemetry session HTTP ${sesRes.status}` };
+        }
+        if (cls === "permanent_invalid") {
+            return { outcome: "quarantine", error: `Telemetry session HTTP ${sesRes.status}` };
+        }
+        return { outcome: "retry", error: `Telemetry session HTTP ${sesRes.status}` };
+    }
+
+    return { outcome: "quarantine", error: `Unknown pending action type: ${item.type}` };
 }
 
 async function flushPendingActions({ force = false } = {}) {
-    const syncConfig = await loadSyncConfig();
-    if (!syncConfig || typeof fetch !== "function") {
-        return { flushed: 0, remaining: 0, status: "not_configured" };
+    if (inFlightFlushPromise) {
+        return inFlightFlushPromise;
     }
 
-    const queue = await loadPendingActions();
-    if (queue.length === 0) {
-        return { flushed: 0, remaining: 0, status: "empty" };
-    }
-
-    const now = Date.now();
-    const remaining = [];
-    let flushed = 0;
-
-    for (const item of queue) {
-        // Drop actions belonging to a different account (strict user isolation).
-        if (item.userId && item.userId !== syncConfig.userId) {
-            continue;
+    const run = withSyncQueueLock(async () => {
+        const syncConfig = await loadSyncConfig();
+        if (!syncConfig || typeof fetch !== "function") {
+            return { flushed: 0, remaining: 0, quarantined: 0, status: "not_configured" };
         }
 
-        if (!force && Number.isFinite(item.nextRetryAt) && now < item.nextRetryAt) {
-            remaining.push(item);
-            continue;
+        const queue = await loadPendingActions();
+        if (queue.length === 0) {
+            return { flushed: 0, remaining: 0, quarantined: 0, status: "empty" };
         }
+
+        const now = Date.now();
+        const remaining = [];
+        const byUserAdditions = {};
+        let flushed = 0;
+        let quarantined = 0;
+        let authPaused = false;
+        let failureStreak = 0;
 
         const headers = {
             "Content-Type": "application/json",
-            "x-user-id": syncConfig.userId
+            "Authorization": `Bearer ${syncConfig.authToken}`
         };
 
-        try {
-            if (item.type === "TASK_DISMISSED") {
-                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
-                if (isBackendUuid) {
-                    const statusRes = await fetch(
-                        `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(item.taskId)}/status`,
-                        {
-                            method: "PATCH",
-                            headers,
-                            body: JSON.stringify({ status: "dismissed" })
-                        }
-                    );
-                    if (!statusRes.ok && statusRes.status !== 404 && statusRes.status !== 409) {
-                        throw new Error(`HTTP ${statusRes.status}`);
-                    }
+        const ordered = [...queue].sort((a, b) => (Number(a.attempts) || 0) - (Number(b.attempts) || 0));
+        for (const item of ordered) {
+            // Strict account isolation: NEVER upload another user's queued telemetry with the
+            // active account's token, and preserve their queue under their own bucket instead of deleting it.
+            if (item.userId && item.userId !== syncConfig.userId) {
+                if (!byUserAdditions[item.userId]) {
+                    byUserAdditions[item.userId] = [];
                 }
-
-                const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
-                    method: "POST",
-                    headers,
-                    body: JSON.stringify({
-                        taskId: isBackendUuid ? item.taskId : null,
-                        targetUrl: item.feedType || "TARGET_FEED",
-                        triggerTimestamp: new Date(item.timestamp || now).toISOString(),
-                        interactionStatus: "dismissed",
-                        responseLatencyMs: Number.isFinite(item.responseLatencyMs)
-                            ? Math.max(0, Math.round(item.responseLatencyMs))
-                            : null
-                    })
-                });
-                if (!telRes.ok && telRes.status !== 400 && telRes.status !== 404) {
-                    throw new Error(`Telemetry HTTP ${telRes.status}`);
-                }
-
-                flushed += 1;
-            } else if (item.type === "TASK_BYPASSED") {
-                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
-                const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
-                    method: "POST",
-                    headers,
-                    body: JSON.stringify({
-                        taskId: isBackendUuid ? item.taskId : null,
-                        targetUrl: item.feedType || "TARGET_FEED",
-                        triggerTimestamp: new Date(item.timestamp || now).toISOString(),
-                        interactionStatus: "bypassed",
-                        shapingWeek: item.shapingWeek || null,
-                        responseLatencyMs: Number.isFinite(item.responseLatencyMs)
-                            ? Math.max(0, Math.round(item.responseLatencyMs))
-                            : null
-                    })
-                });
-                if (!telRes.ok && telRes.status !== 400 && telRes.status !== 404) {
-                    throw new Error(`Telemetry HTTP ${telRes.status}`);
-                }
-                flushed += 1;
-            } else if (item.type === "POST_TASK_ACTION") {
-                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
-                if (isBackendUuid) {
-                    const postRes = await fetch(
-                        `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(item.taskId)}/post-task`,
-                        {
-                            method: "POST",
-                            headers,
-                            body: JSON.stringify({
-                                action: item.action,
-                                justificationText: item.justificationText || null
-                            })
-                        }
-                    );
-                    if (!postRes.ok && postRes.status !== 400 && postRes.status !== 404) {
-                        throw new Error(`Post-task HTTP ${postRes.status}`);
-                    }
-                }
-                flushed += 1;
-            } else if (item.type === "REFLECTION_EVENT") {
-                const refRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/reflections`, {
-                    method: "POST",
-                    headers,
-                    body: JSON.stringify({
-                        reflectionId: item.reflectionId,
-                        shapingWeek: item.shapingWeek || 1,
-                        targetFeed: item.targetFeed || "TARGET_FEED",
-                        continuousDurationMs: item.continuousDurationMs || 0,
-                        requireTaskPivot: Boolean(item.requireTaskPivot),
-                        responseChoice: item.responseChoice ?? null,
-                        triggeredAt: item.triggeredAt,
-                        respondedAt: item.respondedAt ?? null
-                    })
-                });
-                if (!refRes.ok && refRes.status !== 400) {
-                    throw new Error(`Reflection HTTP ${refRes.status}`);
-                }
-                flushed += 1;
-            } else if (item.type === "WORKSPACE_LAUNCH_EVENT") {
-                const isBackendUuid = typeof item.taskId === "string" && UUID_PATTERN.test(item.taskId);
-                const wsRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/workspace-launches`, {
-                    method: "POST",
-                    headers,
-                    body: JSON.stringify({
-                        launchId: item.launchId,
-                        taskId: isBackendUuid ? item.taskId : null,
-                        sessionId: item.sessionId ?? null,
-                        shapingWeek: item.shapingWeek || 1,
-                        targetFeed: item.targetFeed ?? null,
-                        workspaceUri: item.workspaceUri || DEFAULT_WORKSPACE_URI,
-                        launchSource: item.launchSource || "post_task_overlay",
-                        launchOutcome: item.launchOutcome,
-                        failureReason: item.failureReason ?? null,
-                        initiatedAt: item.initiatedAt,
-                        resolvedAt: item.resolvedAt ?? null,
-                        returnedAt: item.returnedAt ?? null
-                    })
-                });
-                if (!wsRes.ok && wsRes.status !== 400) {
-                    throw new Error(`Workspace launch HTTP ${wsRes.status}`);
-                }
-                flushed += 1;
-            } else if (item.type === "HARD_BLOCK_TELEMETRY") {
-                const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
-                    method: "POST",
-                    headers,
-                    body: JSON.stringify({
-                        taskId: null,
-                        targetUrl: item.feedType || "TARGET_FEED",
-                        triggerTimestamp: new Date(item.timestamp || now).toISOString(),
-                        interactionStatus: "hard_blocked",
-                        responseLatencyMs: null
-                    })
-                });
-                if (!telRes.ok && telRes.status !== 400) {
-                    throw new Error(`Telemetry HTTP ${telRes.status}`);
-                }
-                flushed += 1;
-            } else if (item.type === "TELEMETRY_SESSION") {
-                const sesRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/sessions`, {
-                    method: "POST",
-                    headers,
-                    body: JSON.stringify({
-                        startTimestamp: item.startTimestamp,
-                        endTimestamp: item.endTimestamp || null,
-                        t1DistractionMin: Number(item.t1DistractionMin) || 0,
-                        t2EducationalMin: Number(item.t2EducationalMin) || 0,
-                        t3WorkspaceMin: Number(item.t3WorkspaceMin) || 0,
-                        wlrFlag: Boolean(item.wlrFlag)
-                    })
-                });
-                if (!sesRes.ok && sesRes.status !== 400) {
-                    throw new Error(`Telemetry session HTTP ${sesRes.status}`);
-                }
-                flushed += 1;
+                byUserAdditions[item.userId].push(item);
+                continue;
             }
-        } catch (error) {
-            const attempts = (Number(item.attempts) || 0) + 1;
-            const backoffMs = Math.min(MAX_RETRY_BACKOFF_MS, BASE_RETRY_BACKOFF_MS * 3 ** (attempts - 1));
-            remaining.push({
-                ...item,
-                attempts,
-                nextRetryAt: now + backoffMs,
-                lastError: String(error)
-            });
-        }
-    }
+            if (!item.userId) {
+                await quarantineAction(item, "missing_user_id", "Queued action has no userId owner", now);
+                quarantined += 1;
+                continue;
+            }
 
-    await savePendingActions(remaining);
-    return { flushed, remaining: remaining.length, status: "processed" };
+            if (
+                authPaused ||
+                failureStreak >= MAX_CONSECUTIVE_SYNC_FAILURES ||
+                (item.status === "auth_required" && !force)
+            ) {
+                remaining.push(item);
+                continue;
+            }
+
+            if (!force && Number.isFinite(item.nextRetryAt) && now < item.nextRetryAt) {
+                remaining.push(item);
+                continue;
+            }
+
+            let result;
+            try {
+                result = await processSinglePendingAction(item, syncConfig, headers, now);
+            } catch (error) {
+                result = { outcome: "retry", error: String(error) };
+            }
+
+            failureStreak = result.outcome === "retry" ? failureStreak + 1 : 0;
+
+            if (result.outcome === "flushed") {
+                flushed += 1;
+            } else if (result.outcome === "auth_required") {
+                authPaused = true;
+                remaining.push({
+                    ...item,
+                    status: "auth_required",
+                    lastError: result.error
+                });
+            } else if (result.outcome === "quarantine") {
+                await quarantineAction(item, "permanent_invalid", result.error, now);
+                quarantined += 1;
+            } else {
+                // Transient failures are retried for as long as it takes.
+                const attempts = (Number(item.attempts) || 0) + 1;
+                const backoffMs = Math.min(
+                    MAX_RETRY_BACKOFF_MS,
+                    BASE_RETRY_BACKOFF_MS * 3 ** (attempts - 1)
+                );
+                remaining.push({
+                    ...item,
+                    attempts,
+                    status: "pending_sync",
+                    nextRetryAt: now + backoffMs,
+                    lastError: result.error
+                });
+            }
+        }
+
+        if (Object.keys(byUserAdditions).length > 0) {
+            const byUser = await loadPendingActionsByUser();
+            for (const [ownerId, items] of Object.entries(byUserAdditions)) {
+                const existing = Array.isArray(byUser[ownerId]) ? byUser[ownerId] : [];
+                byUser[ownerId] = mergeActionsById(existing, items);
+            }
+            await savePendingActionsByUser(byUser);
+        }
+
+        await savePendingActions(remaining);
+        return {
+            flushed,
+            remaining: remaining.length,
+            quarantined,
+            status: authPaused ? "auth_required" : "processed"
+        };
+    });
+
+    const wrapped = run.finally(() => {
+        if (inFlightFlushPromise === wrapped) {
+            inFlightFlushPromise = null;
+        }
+    });
+    inFlightFlushPromise = wrapped;
+    return wrapped;
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +757,7 @@ async function syncResolvedTaskStatus(taskId, outcome, now) {
 async function loadSyncConfig() {
     const stored = await chrome.storage.local.get(SYNC_CONFIG_KEY);
     const config = stored[SYNC_CONFIG_KEY];
-    if (!config || !config.backendUrl || !config.userId) {
+    if (!config || !config.backendUrl || !config.userId || !config.authToken) {
         return null;
     }
     const shapingWeek = normalizeExtensionShapingWeek(config.shapingWeek ?? 1);
@@ -443,6 +771,7 @@ async function loadSyncConfig() {
     return {
         backendUrl: String(config.backendUrl).replace(/\/+$/, ""),
         userId: String(config.userId).trim(),
+        authToken: String(config.authToken).trim(),
         targetDomain:
             typeof config.targetDomain === "string" && config.targetDomain.trim()
                 ? config.targetDomain.trim()
@@ -456,15 +785,28 @@ async function loadSyncConfig() {
     };
 }
 
+function sanitizeSyncConfigForDashboard(config) {
+    if (!config) {
+        return null;
+    }
+    const { authToken: _omitted, ...safeConfig } = config;
+    return safeConfig;
+}
+
 async function saveSyncConfig({
     backendUrl,
     userId,
+    authToken,
     targetDomain,
     shapingWeek,
     shapingWeekProfile = null,
     preferredWorkspaceUri
 }) {
     const existing = await loadSyncConfig();
+    const resolvedAuthToken =
+        authToken !== undefined
+            ? String(authToken || "").trim()
+            : existing?.authToken ?? "";
     const resolvedDomain =
         targetDomain !== undefined
             ? (typeof targetDomain === "string" && targetDomain.trim() ? targetDomain.trim() : null)
@@ -483,6 +825,7 @@ async function saveSyncConfig({
     const normalized = {
         backendUrl: String(backendUrl || "").trim().replace(/\/+$/, ""),
         userId: String(userId || "").trim(),
+        authToken: resolvedAuthToken,
         targetDomain: resolvedDomain,
         shapingWeek: resolvedWeek,
         shapingWeekProfile:
@@ -505,12 +848,18 @@ function getActiveProgression(syncConfig, overrideWeek = null, overrideBackendPr
     });
 }
 
-async function clearUserScopedExtensionState({ clearConfig = false } = {}) {
+async function clearUserScopedExtensionState({ clearConfig = false, preservePendingForUserId = null } = {}) {
+    if (preservePendingForUserId) {
+        await stashPendingActionsForUser(preservePendingForUserId);
+    } else {
+        const existingConfig = await loadSyncConfig();
+        await stashPendingActionsForUser(existingConfig?.userId || null);
+    }
     reportedHardBlockKeys.clear();
     const updates = {
         [SCHEDULE_CACHE_KEY]: null,
         [SESSION_STATE_KEY]: createEmptySessionState(),
-        [PENDING_ACTIONS_KEY]: []
+        [REPORTED_HARD_BLOCK_KEY]: {}
     };
     if (clearConfig) {
         updates[SYNC_CONFIG_KEY] = null;
@@ -568,8 +917,12 @@ function notifyOpenDashboardTabs(message) {
         return;
     }
     try {
+        const patterns = EXT_CONFIG.DASHBOARD_TAB_PATTERNS;
+        if (!Array.isArray(patterns) || patterns.length === 0) {
+            return;
+        }
         chrome.tabs.query(
-            { url: ["http://localhost:5173/*", "http://127.0.0.1:5173/*"] },
+            { url: patterns },
             (tabs) => {
                 if (!Array.isArray(tabs)) return;
                 for (const tab of tabs) {
@@ -605,7 +958,7 @@ async function syncScheduleFromBackend() {
                 method: "GET",
                 headers: {
                     Accept: "application/json",
-                    "x-user-id": syncConfig.userId
+                    "Authorization": `Bearer ${syncConfig.authToken}`
                 }
             }
         );
@@ -641,8 +994,13 @@ async function syncScheduleFromBackend() {
 async function recordHardBlockTelemetry({ feedType, commitment, displayed = true, now = Date.now() }) {
     const syncConfig = await loadSyncConfig();
     const dedupeKey = `${commitment?.eventId || "active"}:${feedType || "TARGET_FEED"}`;
-    const isDuplicate = reportedHardBlockKeys.has(dedupeKey);
-    reportedHardBlockKeys.add(dedupeKey);
+    const activeMap = await loadReportedHardBlockMap(now);
+    const isDuplicate =
+        reportedHardBlockKeys.has(dedupeKey) ||
+        (Number.isFinite(activeMap[dedupeKey]) && activeMap[dedupeKey] > now);
+
+    const parsedEnd = commitment?.endTime ? Date.parse(commitment.endTime) : NaN;
+    const dedupeExpiry = Number.isFinite(parsedEnd) && parsedEnd > now ? parsedEnd : null;
 
     await appendEvents([
         {
@@ -667,14 +1025,16 @@ async function recordHardBlockTelemetry({ feedType, commitment, displayed = true
         return { recorded: true, syncedToBackend: false, deduplicated: isDuplicate };
     }
 
+    const clientEventId = `hard_block:${syncConfig.userId}:${dedupeKey}`;
     try {
-        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+        const response = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/events`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "x-user-id": syncConfig.userId
+                "Authorization": `Bearer ${syncConfig.authToken}`
             },
             body: JSON.stringify({
+                clientEventId,
                 taskId: null,
                 targetUrl: feedType || "TARGET_FEED",
                 triggerTimestamp: new Date(now).toISOString(),
@@ -682,14 +1042,34 @@ async function recordHardBlockTelemetry({ feedType, commitment, displayed = true
                 responseLatencyMs: null
             })
         });
-        if (!response.ok) {
+        const cls = classifyHttpStatus(response.status);
+        if (cls !== "ok") {
+            if (cls === "permanent_invalid") {
+                await quarantineAction(
+                    {
+                        actionId: clientEventId,
+                        clientEventId,
+                        type: "HARD_BLOCK_TELEMETRY",
+                        userId: syncConfig.userId,
+                        feedType: feedType || "TARGET_FEED",
+                        timestamp: now
+                    },
+                    "permanent_invalid",
+                    `HTTP ${response.status}`,
+                    now
+                );
+                return { recorded: true, syncedToBackend: false, quarantined: true, deduplicated: false };
+            }
             throw new Error(`HTTP ${response.status}`);
         }
+        await markHardBlockReported(dedupeKey, now, dedupeExpiry);
         return { recorded: true, syncedToBackend: true, deduplicated: false };
     } catch (error) {
         console.warn("[Background][Schedule] Queuing hard_blocked telemetry for retry (offline safe):", error);
+        await markHardBlockReported(dedupeKey, now, dedupeExpiry);
         await enqueuePendingAction({
-            actionId: `hard_block:${syncConfig.userId}:${dedupeKey}`,
+            actionId: clientEventId,
+            clientEventId,
             type: "HARD_BLOCK_TELEMETRY",
             userId: syncConfig.userId,
             feedType: feedType || "TARGET_FEED",
@@ -747,7 +1127,7 @@ async function prefetchTasksFromBackend(fetchedTasks = null, { fromRetry = false
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "x-user-id": syncConfig.userId
+                "Authorization": `Bearer ${syncConfig.authToken}`
             },
             body: JSON.stringify({ limit: 15 })
         });
@@ -844,16 +1224,32 @@ async function syncTaskOutcomeToBackend({
 
     const headers = {
         "Content-Type": "application/json",
-        "x-user-id": syncConfig.userId
+        "Authorization": `Bearer ${syncConfig.authToken}`
     };
 
     const isBackendUuid = typeof taskId === "string" && UUID_PATTERN.test(taskId);
     const shouldUpdateMicroTaskRow =
         outcome === INTERVENTION_STATUS.COMPLETED || outcome === INTERVENTION_STATUS.DISMISSED;
+    const actionType =
+        outcome === INTERVENTION_STATUS.BYPASSED
+            ? "TASK_BYPASSED"
+            : outcome === INTERVENTION_STATUS.COMPLETED
+              ? "TASK_COMPLETED"
+              : "TASK_DISMISSED";
+    const actionPrefix =
+        outcome === INTERVENTION_STATUS.BYPASSED
+            ? "bypass"
+            : outcome === INTERVENTION_STATUS.COMPLETED
+              ? "ext_completed"
+              : "dismiss";
+    const clientEventId =
+        outcome === INTERVENTION_STATUS.COMPLETED && isBackendUuid
+            ? `ext_completed:${taskId}`
+            : `${actionPrefix}:${syncConfig.userId}:${taskId || timestamp}`;
 
     try {
         if (isBackendUuid && shouldUpdateMicroTaskRow) {
-            const statusRes = await fetch(
+            const statusRes = await fetchWithTimeout(
                 `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/status`,
                 {
                     method: "PATCH",
@@ -866,10 +1262,11 @@ async function syncTaskOutcomeToBackend({
             }
         }
 
-        const telRes = await fetch(`${syncConfig.backendUrl}/api/telemetry/events`, {
+        const telRes = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/events`, {
             method: "POST",
             headers,
             body: JSON.stringify({
+                clientEventId,
                 taskId: isBackendUuid ? taskId : null,
                 targetUrl: feedType || "TARGET_FEED",
                 triggerTimestamp: new Date(timestamp).toISOString(),
@@ -878,7 +1275,27 @@ async function syncTaskOutcomeToBackend({
                 responseLatencyMs: Number.isFinite(responseLatencyMs) ? Math.max(0, Math.round(responseLatencyMs)) : null
             })
         });
-        if (!telRes.ok && telRes.status !== 400 && telRes.status !== 404) {
+        const cls = classifyHttpStatus(telRes.status);
+        if (cls !== "ok") {
+            if (cls === "permanent_invalid") {
+                await quarantineAction(
+                    {
+                        actionId: clientEventId,
+                        clientEventId,
+                        type: actionType,
+                        userId: syncConfig.userId,
+                        taskId: taskId || null,
+                        feedType: feedType || "TARGET_FEED",
+                        shapingWeek: shapingWeek || syncConfig.shapingWeek || null,
+                        responseLatencyMs,
+                        timestamp
+                    },
+                    "permanent_invalid",
+                    `Telemetry HTTP ${telRes.status}`,
+                    timestamp
+                );
+                return { synced: false, configured: true, quarantined: true };
+            }
             throw new Error(`Telemetry HTTP ${telRes.status}`);
         }
 
@@ -886,14 +1303,13 @@ async function syncTaskOutcomeToBackend({
     } catch (error) {
         console.warn("[Background][TaskVault] Could not sync outcome to backend; queueing for retry:", error);
         const isQueueable =
-            outcome === INTERVENTION_STATUS.DISMISSED || outcome === INTERVENTION_STATUS.BYPASSED;
+            outcome === INTERVENTION_STATUS.DISMISSED ||
+            outcome === INTERVENTION_STATUS.BYPASSED ||
+            outcome === INTERVENTION_STATUS.COMPLETED;
         if (isQueueable) {
-            const actionType =
-                outcome === INTERVENTION_STATUS.BYPASSED ? "TASK_BYPASSED" : "TASK_DISMISSED";
-            const actionPrefix =
-                outcome === INTERVENTION_STATUS.BYPASSED ? "bypass" : "dismiss";
             await enqueuePendingAction({
-                actionId: `${actionPrefix}:${syncConfig.userId}:${taskId || timestamp}`,
+                actionId: clientEventId,
+                clientEventId,
                 type: actionType,
                 userId: syncConfig.userId,
                 taskId: taskId || null,
@@ -1108,11 +1524,11 @@ async function syncReflectionToBackendOrQueue(payload) {
     const phase = payload.responseChoice ? "responded" : "triggered";
 
     try {
-        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/reflections`, {
+        const response = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/reflections`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "x-user-id": syncConfig.userId
+                "Authorization": `Bearer ${syncConfig.authToken}`
             },
             body: JSON.stringify({
                 reflectionId: payload.reflectionId,
@@ -1126,11 +1542,32 @@ async function syncReflectionToBackendOrQueue(payload) {
             })
         });
 
-        if (!response.ok && response.status !== 400) {
+        const cls = classifyHttpStatus(response.status);
+        if (cls === "permanent_invalid") {
+            await quarantineAction(
+                {
+                    actionId: `reflection:${syncConfig.userId}:${payload.reflectionId}:${phase}`,
+                    type: "REFLECTION_EVENT",
+                    userId: syncConfig.userId,
+                    reflectionId: payload.reflectionId,
+                    shapingWeek: payload.shapingWeek,
+                    targetFeed: payload.targetFeed || "TARGET_FEED",
+                    continuousDurationMs: payload.continuousDurationMs || 0,
+                    requireTaskPivot: Boolean(payload.requireTaskPivot),
+                    responseChoice: payload.responseChoice ?? null,
+                    triggeredAt: payload.triggeredAt,
+                    respondedAt: payload.respondedAt ?? null
+                },
+                "permanent_invalid",
+                `HTTP ${response.status}`
+            );
+            return { synced: false, configured: true, quarantined: true };
+        }
+        if (cls !== "ok") {
             throw new Error(`HTTP ${response.status}`);
         }
 
-        return { synced: response.ok, configured: true };
+        return { synced: true, configured: true };
     } catch (error) {
         console.warn("[Background][Reflection] Offline or unreachable; queueing reflection telemetry:", error);
         await enqueuePendingAction({
@@ -1156,14 +1593,25 @@ async function syncTelemetrySessionToBackendOrQueue(payload) {
         return { synced: false, configured: false };
     }
 
+    const kind =
+        (Number(payload.t2EducationalMin) || 0) > 0
+            ? "t2"
+            : (Number(payload.t3WorkspaceMin) || 0) > 0
+                ? "t3"
+                : "t1";
+    const clientSessionId =
+        payload.clientSessionId ||
+        `telemetry:${syncConfig.userId}:${kind}:${payload.startTimestamp}:${payload.endTimestamp || ""}`;
+
     try {
-        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/sessions`, {
+        const response = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/sessions`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "x-user-id": syncConfig.userId
+                "Authorization": `Bearer ${syncConfig.authToken}`
             },
             body: JSON.stringify({
+                clientSessionId,
                 startTimestamp: payload.startTimestamp,
                 endTimestamp: payload.endTimestamp || null,
                 t1DistractionMin: Number(payload.t1DistractionMin) || 0,
@@ -1173,21 +1621,36 @@ async function syncTelemetrySessionToBackendOrQueue(payload) {
             })
         });
 
-        if (!response.ok && response.status !== 400) {
+        const cls = classifyHttpStatus(response.status);
+        if (cls === "permanent_invalid") {
+            await quarantineAction(
+                {
+                    actionId: clientSessionId,
+                    clientSessionId,
+                    type: "TELEMETRY_SESSION",
+                    userId: syncConfig.userId,
+                    startTimestamp: payload.startTimestamp,
+                    endTimestamp: payload.endTimestamp || null,
+                    t1DistractionMin: Number(payload.t1DistractionMin) || 0,
+                    t2EducationalMin: Number(payload.t2EducationalMin) || 0,
+                    t3WorkspaceMin: Number(payload.t3WorkspaceMin) || 0,
+                    wlrFlag: Boolean(payload.wlrFlag)
+                },
+                "permanent_invalid",
+                `HTTP ${response.status}`
+            );
+            return { synced: false, configured: true, quarantined: true };
+        }
+        if (cls !== "ok") {
             throw new Error(`HTTP ${response.status}`);
         }
 
-        return { synced: response.ok, configured: true };
+        return { synced: true, configured: true };
     } catch (error) {
         console.warn("[Background][Telemetry] Offline or unreachable; queueing telemetry session:", error);
-        const kind =
-            (Number(payload.t2EducationalMin) || 0) > 0
-                ? "t2"
-                : (Number(payload.t3WorkspaceMin) || 0) > 0
-                    ? "t3"
-                    : "t1";
         await enqueuePendingAction({
-            actionId: `telemetry:${syncConfig.userId}:${kind}:${payload.startTimestamp}:${payload.endTimestamp || ""}`,
+            actionId: clientSessionId,
+            clientSessionId,
             type: "TELEMETRY_SESSION",
             userId: syncConfig.userId,
             startTimestamp: payload.startTimestamp,
@@ -1298,11 +1761,11 @@ async function syncWorkspaceLaunchToBackendOrQueue(payload) {
     const isBackendUuid = typeof payload.taskId === "string" && UUID_PATTERN.test(payload.taskId);
 
     try {
-        const response = await fetch(`${syncConfig.backendUrl}/api/telemetry/workspace-launches`, {
+        const response = await fetchWithTimeout(`${syncConfig.backendUrl}/api/telemetry/workspace-launches`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "x-user-id": syncConfig.userId
+                "Authorization": `Bearer ${syncConfig.authToken}`
             },
             body: JSON.stringify({
                 launchId: payload.launchId,
@@ -1319,10 +1782,35 @@ async function syncWorkspaceLaunchToBackendOrQueue(payload) {
                 returnedAt: payload.returnedAt ?? null
             })
         });
-        if (!response.ok && response.status !== 400) {
+        const cls = classifyHttpStatus(response.status);
+        if (cls === "permanent_invalid") {
+            await quarantineAction(
+                {
+                    actionId: `wslaunch:${syncConfig.userId}:${payload.launchId}:${payload.launchOutcome}`,
+                    type: "WORKSPACE_LAUNCH_EVENT",
+                    userId: syncConfig.userId,
+                    launchId: payload.launchId,
+                    taskId: isBackendUuid ? payload.taskId : null,
+                    sessionId: payload.sessionId ?? null,
+                    shapingWeek: payload.shapingWeek || syncConfig.shapingWeek || 1,
+                    targetFeed: payload.targetFeed ?? null,
+                    workspaceUri: payload.workspaceUri || DEFAULT_WORKSPACE_URI,
+                    launchSource: payload.launchSource || "post_task_overlay",
+                    launchOutcome: payload.launchOutcome,
+                    failureReason: payload.failureReason ?? null,
+                    initiatedAt: payload.initiatedAt,
+                    resolvedAt: payload.resolvedAt ?? null,
+                    returnedAt: payload.returnedAt ?? null
+                },
+                "permanent_invalid",
+                `HTTP ${response.status}`
+            );
+            return { synced: false, configured: true, quarantined: true };
+        }
+        if (cls !== "ok") {
             throw new Error(`HTTP ${response.status}`);
         }
-        return { synced: response.ok, configured: true };
+        return { synced: true, configured: true };
     } catch (error) {
         console.warn("[Background][Workspace] Offline or unreachable; queueing launch telemetry:", error);
         await enqueuePendingAction({
@@ -1548,6 +2036,7 @@ async function finalizeCompletedTaskLocally({
             const t2EducationalMin = Number((practiceMs / 60_000).toFixed(2));
             if (t2EducationalMin > 0) {
                 await syncTelemetrySessionToBackendOrQueue({
+                    clientSessionId: `t2:${taskId}:${completedEvent.presentedAt}:${now}`,
                     startTimestamp: new Date(completedEvent.presentedAt).toISOString(),
                     endTimestamp: new Date(now).toISOString(),
                     t1DistractionMin: 0,
@@ -1629,7 +2118,7 @@ async function handleSubmitTaskAnswer(message, senderTabId) {
                     method: "POST",
                     headers: {
                         "Content-Type": "application/json",
-                        "x-user-id": syncConfig.userId
+                        "Authorization": `Bearer ${syncConfig.authToken}`
                     },
                     body: JSON.stringify({
                         submittedAnswer,
@@ -1949,13 +2438,13 @@ async function handlePostTaskAction(message, senderTabId) {
 
     if (syncConfig && isBackendUuid && typeof fetch === "function") {
         try {
-            const response = await fetch(
+            const response = await fetchWithTimeout(
                 `${syncConfig.backendUrl}/api/tasks/${encodeURIComponent(taskId)}/post-task`,
                 {
                     method: "POST",
                     headers: {
                         "Content-Type": "application/json",
-                        "x-user-id": syncConfig.userId
+                        "Authorization": `Bearer ${syncConfig.authToken}`
                     },
                     body: JSON.stringify({
                         action,
@@ -1963,10 +2452,28 @@ async function handlePostTaskAction(message, senderTabId) {
                     })
                 }
             );
-            if (!response.ok && response.status !== 400 && response.status !== 404) {
+            const cls = classifyHttpStatus(response.status);
+            if (cls === "permanent_invalid" || response.status === 404) {
+                await quarantineAction(
+                    {
+                        actionId: `post-task:${syncConfig.userId}:${taskId}:${action}`,
+                        type: "POST_TASK_ACTION",
+                        userId: syncConfig.userId,
+                        taskId,
+                        action,
+                        justificationText: justificationText || null,
+                        timestamp: now
+                    },
+                    "permanent_invalid",
+                    `Post-task HTTP ${response.status}`,
+                    now
+                );
+                syncedToBackend = false;
+            } else if (cls !== "ok") {
                 throw new Error(`Post-task HTTP ${response.status}`);
+            } else {
+                syncedToBackend = true;
             }
-            syncedToBackend = response.ok;
         } catch (error) {
             console.warn("[Background][PostTask] Offline or unreachable; queueing action:", error);
             await enqueuePendingAction({
@@ -2002,10 +2509,16 @@ async function handlePostTaskAction(message, senderTabId) {
     };
 }
 
-const ALLOWED_DASHBOARD_ORIGINS = new Set([
-    "http://localhost:5173",
-    "http://127.0.0.1:5173"
-]);
+// extension-config.js supplies the origins. Without it, trust nothing.
+const EXT_CONFIG = (typeof globalThis !== "undefined" && globalThis.SCROLLSHIFT_EXT_CONFIG) || {
+    ALLOWED_DASHBOARD_ORIGINS: [],
+    DASHBOARD_TAB_PATTERNS: [],
+    ALLOWED_API_ORIGINS: [],
+    REQUIRE_HTTPS_API: true
+};
+
+const ALLOWED_DASHBOARD_ORIGINS = new Set(EXT_CONFIG.ALLOWED_DASHBOARD_ORIGINS || []);
+const ALLOWED_API_ORIGINS = new Set(EXT_CONFIG.ALLOWED_API_ORIGINS || []);
 
 function isTrustedDashboardSender(sender) {
     const rawUrl = sender?.url || sender?.tab?.url || "";
@@ -2016,24 +2529,92 @@ function isTrustedDashboardSender(sender) {
     }
 }
 
+function isLocalMachineHost(hostname) {
+    const host = String(hostname || "").toLowerCase().replace(/\.+$/, "");
+    return (
+        host === "localhost" ||
+        host.endsWith(".localhost") ||
+        host === "0.0.0.0" ||
+        /^127(\.\d{1,3}){3}$/.test(host) ||
+        host === "::1" ||
+        host === "[::1]" ||
+        host === "[::]" ||
+        /^\[::ffff:(7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\]$/.test(host)
+    );
+}
+
+function validateBackendSyncUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) {
+        return { ok: false, error: "Backend URL is required" };
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return { ok: false, error: "Backend URL must be a valid URL" };
+    }
+    if (EXT_CONFIG.REQUIRE_HTTPS_API && parsed.protocol !== "https:") {
+        return { ok: false, error: "Backend URL must use HTTPS in production" };
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        return { ok: false, error: "Unsupported backend URL protocol" };
+    }
+    const lowerHost = String(parsed.hostname || "").toLowerCase();
+    const isLoopback = lowerHost === "localhost" || lowerHost === "127.0.0.1" || lowerHost === "[::1]";
+    if (EXT_CONFIG.REQUIRE_HTTPS_API && isLocalMachineHost(lowerHost)) {
+        return { ok: false, error: "Backend URL cannot point to localhost in production" };
+    }
+    if (!EXT_CONFIG.REQUIRE_HTTPS_API && isLoopback) {
+        return { ok: true, backendUrl: parsed.origin };
+    }
+    if (!ALLOWED_API_ORIGINS.has(parsed.origin)) {
+        return { ok: false, error: `Untrusted backend API origin: ${parsed.origin}` };
+    }
+    return { ok: true, backendUrl: parsed.origin };
+}
+
 function handleDashboardBridgeMessage(message, sendResponse) {
     if (message.type === "CONFIGURE_SYNC") {
         (async () => {
             const previousConfig = await loadSyncConfig();
             const incomingUserId = String(message.userId || "").trim();
+            const incomingAuthToken = String(message.authToken || "").trim();
+            const urlCheck = validateBackendSyncUrl(message.backendUrl);
+            if (!urlCheck.ok) {
+                sendResponse({
+                    ok: false,
+                    error: urlCheck.error
+                });
+                return;
+            }
+            if (!incomingUserId || !incomingAuthToken) {
+                sendResponse({
+                    ok: false,
+                    error: "Authenticated userId and authToken are required to connect."
+                });
+                return;
+            }
             const accountChanged =
                 Boolean(previousConfig?.userId) &&
                 Boolean(incomingUserId) &&
                 previousConfig.userId !== incomingUserId;
 
             if (accountChanged) {
-                await clearUserScopedExtensionState({ clearConfig: false });
+                await clearUserScopedExtensionState({
+                    clearConfig: false,
+                    preservePendingForUserId: previousConfig.userId
+                });
             }
 
             const config = await saveSyncConfig({
-                backendUrl: message.backendUrl,
-                userId: incomingUserId
+                backendUrl: urlCheck.backendUrl,
+                userId: incomingUserId,
+                authToken: incomingAuthToken
             });
+
+            // Restore any pending telemetry previously generated by this exact account.
+            await restorePendingActionsForUser(incomingUserId);
 
             const [syncResult, scheduleResult] = await Promise.all([
                 prefetchTasksFromBackend(),
@@ -2054,7 +2635,7 @@ function handleDashboardBridgeMessage(message, sendResponse) {
                 ok: true,
                 connected: true,
                 accountChanged,
-                config: latestConfig,
+                config: sanitizeSyncConfigForDashboard(latestConfig),
                 shapingWeek: progression.week,
                 progression,
                 syncResult,
@@ -2066,12 +2647,27 @@ function handleDashboardBridgeMessage(message, sendResponse) {
     }
 
     if (message.type === "DISCONNECT_SYNC") {
-        clearUserScopedExtensionState({ clearConfig: true })
-            .then(async () => {
-                await reconcileActiveFeedTabsWithSchedule();
-                sendResponse({ ok: true, connected: false });
-            })
-            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        (async () => {
+            const existingConfig = await loadSyncConfig();
+            if (existingConfig?.userId) {
+                // Attempt best-effort flush before revoking token, then preserve any remaining items.
+                await flushPendingActions({ force: true }).catch(() => {});
+            }
+            if (existingConfig?.backendUrl && existingConfig?.authToken) {
+                await fetchWithTimeout(`${existingConfig.backendUrl}/api/auth/logout`, {
+                    method: "POST",
+                    headers: {
+                        "Authorization": `Bearer ${existingConfig.authToken}`
+                    }
+                }, 4000).catch(() => {});
+            }
+            await clearUserScopedExtensionState({
+                clearConfig: true,
+                preservePendingForUserId: existingConfig?.userId || null
+            });
+            await reconcileActiveFeedTabsWithSchedule();
+            sendResponse({ ok: true, connected: false });
+        })().catch((error) => sendResponse({ ok: false, error: String(error) }));
         return true;
     }
 
@@ -2155,7 +2751,7 @@ function handleDashboardBridgeMessage(message, sendResponse) {
                 sendResponse({
                     ok: true,
                     connected: Boolean(syncConfig),
-                    syncConfig,
+                    syncConfig: sanitizeSyncConfigForDashboard(syncConfig),
                     shapingWeek: progression?.week ?? null,
                     progression,
                     availableCount,
@@ -2256,25 +2852,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 // Periodic asynchronous task, schedule & pending-action sync via chrome.alarms.
+// Runs flushPendingActions sequentially inside prefetchTasksFromBackend to prevent parallel double-flushes.
 if (chrome.alarms) {
     chrome.runtime.onInstalled.addListener(() => {
         chrome.alarms.create(TASK_PREFETCH_ALARM, { periodInMinutes: 15 });
-        Promise.all([flushPendingActions({ force: true }), prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch(() => {});
+        Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch(() => {});
     });
 
     if (chrome.runtime.onStartup) {
         chrome.runtime.onStartup.addListener(() => {
-            Promise.all([flushPendingActions({ force: true }), prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch(() => {});
+            Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch(() => {});
         });
     }
 
     chrome.alarms.onAlarm.addListener((alarm) => {
         if (alarm?.name === TASK_PREFETCH_ALARM) {
-            Promise.all([
-                flushPendingActions(),
-                prefetchTasksFromBackend(),
-                syncScheduleFromBackend()
-            ]).catch((error) => {
+            Promise.all([prefetchTasksFromBackend(), syncScheduleFromBackend()]).catch((error) => {
                 console.warn("[Background][TaskVault] Periodic sync error:", error);
             });
         }
@@ -2285,6 +2878,10 @@ if (chrome.alarms) {
 if (chrome.runtime.onMessageExternal) {
     chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
         if (!message || typeof message.type !== "string") {
+            return false;
+        }
+        if (!isTrustedDashboardSender(sender)) {
+            sendResponse({ ok: false, error: "Untrusted dashboard origin." });
             return false;
         }
 

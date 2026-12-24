@@ -132,6 +132,10 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         });
     });
 
+    function bearerFor(uid) {
+        return `Bearer ${app.locals.authTokenService.issueAccessToken({ userId: uid, scope: "dashboard" }).token}`;
+    }
+
     afterEach(async () => {
         await db.close();
     });
@@ -154,13 +158,13 @@ describe("Automatic progression stage persistence across backend APIs", () => {
 
         // Day 7 (6 days 23 hours elapsed): still Week 1
         currentNowMs = Date.parse("2026-01-08T07:00:00.000Z");
-        const day7Profile = await request(app).get("/api/users/me").set("x-user-id", userId);
+        const day7Profile = await request(app).get("/api/users/me").set("Authorization", bearerFor(userId));
         expect(day7Profile.status).toBe(200);
         expect(day7Profile.body.user.currentShapingWeek).toBe(1);
 
         // Day 8 (exactly 7 days elapsed): automatically advances to Week 2 and persists in DB
         currentNowMs = Date.parse("2026-01-08T08:00:00.000Z");
-        const day8Status = await request(app).get("/api/tasks/status").set("x-user-id", userId);
+        const day8Status = await request(app).get("/api/tasks/status").set("Authorization", bearerFor(userId));
         expect(day8Status.status).toBe(200);
         expect(day8Status.body.shapingWeek).toBe(2);
         expect(day8Status.body.shapingWeekLabel).toBe("Increased Engagement");
@@ -189,7 +193,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         // Profile update does NOT reset progression_started_at or downgrade week
         const updateRes = await request(app)
             .put("/api/users/me")
-            .set("x-user-id", userId)
+            .set("Authorization", `Bearer ${day15Login.body.authToken}`)
             .send({ learningObjective: "Master TypeScript and Node.js testing" });
         expect(updateRes.status).toBe(200);
         expect(updateRes.body.user.currentShapingWeek).toBe(3);
@@ -199,7 +203,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         currentNowMs = Date.parse("2026-01-22T08:00:00.000Z");
         const day22Sync = await request(app)
             .post("/api/tasks/sync")
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({ limit: 5 });
         expect(day22Sync.status).toBe(200);
         expect(day22Sync.body.shapingWeek).toBe(4);
@@ -214,7 +218,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
 
         // Day 60 (well beyond 4 weeks): permanently stays at Week 4 (never Week 5, never resets to Week 1)
         currentNowMs = Date.parse("2026-03-02T08:00:00.000Z");
-        const day60Status = await request(app).get("/api/tasks/status").set("x-user-id", userId);
+        const day60Status = await request(app).get("/api/tasks/status").set("Authorization", bearerFor(userId));
         expect(day60Status.status).toBe(200);
         expect(day60Status.body.shapingWeek).toBe(4);
         expect(day60Status.body.shapingWeekLabel).toBe("Productive Workspace Transition");
@@ -222,7 +226,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         // Task generation continues normally at Week 4
         const genRes = await request(app)
             .post("/api/tasks/generate")
-            .set("x-user-id", userId)
+            .set("Authorization", bearerFor(userId))
             .send({ count: 1, force: true });
         expect(genRes.status).toBe(200);
         expect(genRes.body.shapingWeek).toBe(4);
@@ -241,7 +245,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
 
         // User does not open the app for 25 days -> jumps straight from Week 1 to Week 4
         currentNowMs = Date.parse("2026-01-26T08:00:00.000Z");
-        const profileRes = await request(app).get("/api/users/me").set("x-user-id", userId);
+        const profileRes = await request(app).get("/api/users/me").set("Authorization", bearerFor(userId));
         expect(profileRes.status).toBe(200);
         expect(profileRes.body.user.currentShapingWeek).toBe(4);
         expect(profileRes.body.user.shapingWeekProfile.label).toBe("Productive Workspace Transition");
@@ -273,7 +277,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         );
         const existingUserId = inserted.rows[0].user_id;
 
-        const res = await request(app).get("/api/users/me").set("x-user-id", existingUserId);
+        const res = await request(app).get("/api/users/me").set("Authorization", bearerFor(existingUserId));
         expect(res.status).toBe(200);
         // 15 days elapsed (2025-12-17 -> 2026-01-01) -> Week 3
         expect(res.body.user.currentShapingWeek).toBe(3);
@@ -285,7 +289,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         ]);
         const afterManualAdvance = await request(app)
             .get("/api/users/me")
-            .set("x-user-id", existingUserId);
+            .set("Authorization", bearerFor(existingUserId));
         expect(afterManualAdvance.status).toBe(200);
         expect(afterManualAdvance.body.user.currentShapingWeek).toBe(4);
     });

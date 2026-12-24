@@ -12,16 +12,22 @@ function createT3ActivityTracker({
     let sessionStartedAt = null;
     let lastActivityAt = null;
     let lastTickAt = null;
+    let lastActiveEndAt = null;
     let accumulatedMs = 0;
 
     function accumulateUpTo(now) {
-        if (!isFocused || lastActivityAt === null || lastTickAt === null || now <= lastTickAt) {
+        if (!isFocused || lastActivityAt === null || lastTickAt === null) {
+            return;
+        }
+        // Guard against backward NTP/system clock jumps without double-counting already-accumulated time.
+        if (now <= lastTickAt) {
             return;
         }
         const idleDeadline = lastActivityAt + idleThresholdMs;
         const effectiveEnd = Math.min(now, idleDeadline);
         if (effectiveEnd > lastTickAt) {
             accumulatedMs += effectiveEnd - lastTickAt;
+            lastActiveEndAt = effectiveEnd;
         }
         lastTickAt = now <= idleDeadline ? now : null;
     }
@@ -35,7 +41,8 @@ function createT3ActivityTracker({
         }
         if (sessionStartedAt === null) {
             sessionStartedAt = now;
-        } 
+            lastActiveEndAt = now;
+        }
         lastActivityAt = now;
         lastTickAt = now;
         return getState();
@@ -62,7 +69,7 @@ function createT3ActivityTracker({
         return getState();
     }
 
-    function drainSession(now = Date.now(), { force = false } = {}) {
+    function drainSession(now = Date.now(), { force = false, clientSessionId = null } = {}) {
         accumulateUpTo(now);
 
         if (accumulatedMs < (force ? 1000 : minFlushMs) || sessionStartedAt === null) {
@@ -74,9 +81,22 @@ function createT3ActivityTracker({
             return null;
         }
 
+        // Use the last active tick timestamp so OS sleep / long idle never inflates endTimestamp.
+        const endMs = Math.max(
+            sessionStartedAt,
+            Number.isFinite(lastActiveEndAt) ? lastActiveEndAt : sessionStartedAt
+        );
+        const startTimestamp = new Date(sessionStartedAt).toISOString();
+        const endTimestamp = new Date(endMs).toISOString();
+        const resolvedClientSessionId =
+            typeof clientSessionId === "string" && clientSessionId.trim()
+                ? clientSessionId.trim()
+                : `t3:${sessionStartedAt}:${endMs}:${t3WorkspaceMin}`;
+
         const payload = {
-            startTimestamp: new Date(sessionStartedAt).toISOString(),
-            endTimestamp: new Date(Math.max(sessionStartedAt, now)).toISOString(),
+            clientSessionId: resolvedClientSessionId,
+            startTimestamp,
+            endTimestamp,
             t1DistractionMin: 0,
             t2EducationalMin: 0,
             t3WorkspaceMin,
@@ -85,6 +105,7 @@ function createT3ActivityTracker({
 
         accumulatedMs = 0;
         sessionStartedAt = isFocused && lastTickAt !== null ? now : null;
+        lastActiveEndAt = sessionStartedAt;
         if (sessionStartedAt !== null) {
             lastTickAt = now;
         }
@@ -92,15 +113,24 @@ function createT3ActivityTracker({
         return payload;
     }
 
+    function reset({ focused = isFocused } = {}) {
+        isFocused = Boolean(focused);
+        sessionStartedAt = null;
+        lastActivityAt = null;
+        lastTickAt = null;
+        lastActiveEndAt = null;
+        accumulatedMs = 0;
+    }
+
     function getState() {
-        const active =
-            isFocused && lastTickAt !== null && lastActivityAt !== null;
+        const active = isFocused && lastTickAt !== null && lastActivityAt !== null;
         return {
             isFocused,
             isActive: active,
             accumulatedMs,
             sessionStartedAt,
-            lastActivityAt
+            lastActivityAt,
+            lastActiveEndAt
         };
     }
 
@@ -109,6 +139,7 @@ function createT3ActivityTracker({
         onFocusChange,
         tick,
         drainSession,
+        reset,
         getState
     };
 }
