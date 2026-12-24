@@ -1438,4 +1438,83 @@ describe("ScrollShift React Dashboard", () => {
         expect(screen.getByText("Stronger Intentionality")).toBeInTheDocument();
         expect(screen.queryByText("Low-Friction Introduction")).not.toBeInTheDocument();
     });
+
+    it("displays consistent distinct focus session counts between Overall FSI and Behavioural Improvement cards", async () => {
+        const user = userEvent.setup();
+        localStorage.setItem("scrollshift_user_id", "cf2399a8-dc31-4a89-acc9-fe2091d8df47");
+
+        const api = createMockApi({
+            getAnalytics: vi.fn(async () => ({
+                hasData: true,
+                range: "7d",
+                focusStaminaIndex: 81,
+                taskCompletionRate: 100,
+                workspaceLaunchRate: 50,
+                overall: {
+                    tasksCompleted: 2,
+                    attemptedTasks: 2,
+                    taskCompletionRate: 100,
+                    practiceTimeMin: 6,
+                    workspaceLaunches: 1,
+                    focusStaminaIndex: 81,
+                    interventions: 1,
+                    interventionsCompleted: 1,
+                    dashboardPracticeCompleted: 1,
+                    workspaceLaunchRate: 50,
+                    sessionCount: 2
+                },
+                engagement: {
+                    sessionCount: 2,
+                    t1DistractionMin: 5,
+                    t2EducationalMin: 3,
+                    t3WorkspaceMin: 3,
+                    workspaceLaunchSessions: 1
+                },
+                interventions: { total: 1, completed: 1, completedExercises: 1, dismissed: 0 },
+                behaviouralTrend: [
+                    {
+                        key: "2026-12-23",
+                        label: "Wed",
+                        startDate: "2026-12-23",
+                        endDate: "2026-12-23",
+                        sessionCount: 2,
+                        focusStaminaIndex: 81,
+                        workspaceLaunchRate: 50,
+                        workspaceLaunches: 1,
+                        t1DistractionMin: 5,
+                        t2EducationalMin: 3,
+                        t3WorkspaceMin: 3
+                    }
+                ],
+                activitySeries: [
+                    {
+                        key: "2026-12-23",
+                        label: "Wed",
+                        startDate: "2026-12-23",
+                        endDate: "2026-12-23",
+                        tasksCompleted: 2,
+                        practiceTimeMin: 6,
+                        interventions: 1,
+                        interventionsCompleted: 1
+                    }
+                ],
+                taskTypeBreakdown: [],
+                weekdayBreakdown: []
+            }))
+        });
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        await user.click(within(desktopNav).getByRole("button", { name: "Progress" }));
+
+        expect(await screen.findByRole("heading", { name: /^Your progress$/i })).toBeInTheDocument();
+        expect(screen.getByText("Across 2 focus sessions")).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                /2 focus sessions recorded so far\. Historical trend will appear once sessions span multiple days\./i
+            )
+        ).toBeInTheDocument();
+    });
 });

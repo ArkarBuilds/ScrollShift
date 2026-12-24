@@ -539,4 +539,100 @@ describe("Phase 4 Behavioural Analytics API", () => {
         expect(res.body.overall.workspaceLaunches).toBe(0);
         expect(res.body.overall.workspaceLaunchRate).toBeNull();
     });
+
+    it("coalesces contiguous telemetry session segments into distinct focus sessions without altering FSI totals", async () => {
+        const userId = await onboardUser("segments@sunway.edu.my");
+
+        // 5 contiguous segments from a single continuous sitting (T1 + T2 + three 1-min VS Code T3 flushes)
+        const segments = [
+            {
+                startTimestamp: "2026-12-23T01:00:00.000Z",
+                endTimestamp: "2026-12-23T01:02:00.000Z",
+                t1DistractionMin: 2,
+                t2EducationalMin: 0,
+                t3WorkspaceMin: 0,
+                wlrFlag: false
+            },
+            {
+                startTimestamp: "2026-12-23T01:02:00.000Z",
+                endTimestamp: "2026-12-23T01:03:00.000Z",
+                t1DistractionMin: 0,
+                t2EducationalMin: 1,
+                t3WorkspaceMin: 0,
+                wlrFlag: false
+            },
+            {
+                startTimestamp: "2026-12-23T01:03:00.000Z",
+                endTimestamp: "2026-12-23T01:04:00.000Z",
+                t1DistractionMin: 0,
+                t2EducationalMin: 0,
+                t3WorkspaceMin: 1,
+                wlrFlag: true
+            },
+            {
+                startTimestamp: "2026-12-23T01:04:00.000Z",
+                endTimestamp: "2026-12-23T01:05:00.000Z",
+                t1DistractionMin: 0,
+                t2EducationalMin: 0,
+                t3WorkspaceMin: 1,
+                wlrFlag: true
+            },
+            {
+                startTimestamp: "2026-12-23T01:05:00.000Z",
+                endTimestamp: "2026-12-23T01:06:00.000Z",
+                t1DistractionMin: 0,
+                t2EducationalMin: 0,
+                t3WorkspaceMin: 1,
+                wlrFlag: true
+            }
+        ];
+
+        for (const seg of segments) {
+            await request(app)
+                .post("/api/telemetry/sessions")
+                .set("x-user-id", userId)
+                .send(seg);
+        }
+
+        const firstRes = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "7d" })
+            .set("x-user-id", userId);
+
+        expect(firstRes.status).toBe(200);
+        // All 5 contiguous segments belong to 1 distinct focus session
+        expect(firstRes.body.overall.sessionCount).toBe(1);
+        expect(firstRes.body.engagement.sessionCount).toBe(1);
+        expect(firstRes.body.overall.workspaceLaunches).toBe(1);
+        expect(firstRes.body.overall.workspaceLaunchRate).toBe(100);
+        expect(firstRes.body.behaviouralTrend).toHaveLength(1);
+        expect(firstRes.body.behaviouralTrend[0].sessionCount).toBe(1);
+        // Exact T1/T2/T3 totals and FSI formula preserved: T1=2, T2=1, T3=3 => (8.5 / 10.5)*100 = 81.0
+        expect(firstRes.body.engagement.t1DistractionMin).toBe(2);
+        expect(firstRes.body.engagement.t2EducationalMin).toBe(1);
+        expect(firstRes.body.engagement.t3WorkspaceMin).toBe(3);
+        expect(firstRes.body.overall.focusStaminaIndex).toBe(81);
+
+        // A later session separated by >10 minutes on the same day counts as a 2nd distinct focus session
+        await request(app).post("/api/telemetry/sessions").set("x-user-id", userId).send({
+            startTimestamp: "2026-12-23T02:00:00.000Z",
+            endTimestamp: "2026-12-23T02:05:00.000Z",
+            t1DistractionMin: 3,
+            t2EducationalMin: 2,
+            t3WorkspaceMin: 0,
+            wlrFlag: false
+        });
+
+        const secondRes = await request(app)
+            .get("/api/telemetry/analytics")
+            .query({ range: "7d" })
+            .set("x-user-id", userId);
+
+        expect(secondRes.body.overall.sessionCount).toBe(2);
+        expect(secondRes.body.engagement.sessionCount).toBe(2);
+        expect(secondRes.body.overall.workspaceLaunches).toBe(1);
+        expect(secondRes.body.overall.workspaceLaunchRate).toBe(50);
+        expect(secondRes.body.behaviouralTrend).toHaveLength(1);
+        expect(secondRes.body.behaviouralTrend[0].sessionCount).toBe(2);
+    });
 });

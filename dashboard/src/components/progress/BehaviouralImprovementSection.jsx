@@ -187,8 +187,10 @@ export function BehaviouralImprovementSection({
                             </>
                         ) : (
                             <p className="mt-4 pt-3 border-t border-slate-100 text-xs leading-relaxed text-slate-500">
-                                {fsiPoints.length === 1
-                                    ? "1 focus period recorded so far. Historical trend will appear after more sessions are tracked."
+                                {sessionCount > 0
+                                    ? `${sessionCount} focus ${
+                                          sessionCount === 1 ? "session" : "sessions"
+                                      } recorded so far. Historical trend will appear once sessions span multiple days.`
                                     : "Unavailable until focus session time is recorded."}
                             </p>
                         )}

@@ -20,6 +20,81 @@ import { AppError } from "../utils/app-error.js";
 
 const VALID_RANGES = new Set(["7d", "30d", "all"]);
 
+// Periodic telemetry flushes (e.g. 60s VS Code T3 drains and adjacent Chrome T1/T2 drains)
+// within 10 minutes belong to the same continuous focus session.
+export const FOCUS_SESSION_GAP_MS = 10 * 60 * 1000;
+
+export function coalesceFocusSessions(sessions = [], timeZone = "Asia/Kuala_Lumpur") {
+    const segments = sessions
+        .map((session) => {
+            const t1 = Number(session.t1_distraction_min) || 0;
+            const t2 = Number(session.t2_educational_min) || 0;
+            const t3 = Number(session.t3_workspace_min) || 0;
+            const wlr = Boolean(session.wlr_flag);
+            const startMs = Date.parse(session.start_timestamp);
+            const rawEndMs = session.end_timestamp ? Date.parse(session.end_timestamp) : NaN;
+            const durationMs = Math.max(0, (t1 + t2 + t3) * 60 * 1000);
+            const endMs =
+                Number.isFinite(rawEndMs) && rawEndMs >= startMs
+                    ? rawEndMs
+                    : Number.isFinite(startMs)
+                      ? startMs + durationMs
+                      : NaN;
+            const dayKey = getLocalDayKey(session.start_timestamp, timeZone);
+
+            return {
+                ...session,
+                t1,
+                t2,
+                t3,
+                wlr,
+                startMs,
+                endMs,
+                dayKey
+            };
+        })
+        .sort((a, b) => {
+            const aTime = Number.isFinite(a.startMs) ? a.startMs : 0;
+            const bTime = Number.isFinite(b.startMs) ? b.startMs : 0;
+            return aTime - bTime;
+        });
+
+    const distinct = [];
+
+    for (const seg of segments) {
+        const prev = distinct[distinct.length - 1];
+        const canMerge =
+            prev &&
+            Number.isFinite(prev.endMs) &&
+            Number.isFinite(seg.startMs) &&
+            seg.startMs - prev.endMs <= FOCUS_SESSION_GAP_MS;
+
+        if (canMerge) {
+            prev.endMs = Math.max(prev.endMs, seg.endMs);
+            prev.t1 += seg.t1;
+            prev.t2 += seg.t2;
+            prev.t3 += seg.t3;
+            prev.wlr = prev.wlr || seg.wlr;
+            prev.segmentCount += 1;
+        } else {
+            distinct.push({
+                start_timestamp: seg.start_timestamp,
+                end_timestamp: seg.end_timestamp,
+                startMs: seg.startMs,
+                endMs: seg.endMs,
+                dayKey: seg.dayKey,
+                t1: seg.t1,
+                t2: seg.t2,
+                t3: seg.t3,
+                wlr: seg.wlr,
+                segmentCount: 1
+            });
+        }
+    }
+
+    return distinct;
+}
+
 export const CANONICAL_TASK_TYPES = [
     "concept_recall",
     "multiple_choice",
@@ -363,30 +438,26 @@ export function createAnalyticsService({
             }
         }
 
-        // 2. Lifetime telemetry_sessions aggregation
+        // 2. Lifetime telemetry_sessions aggregation (coalesced into distinct focus sessions)
+        const distinctSessions = coalesceFocusSessions(sessions, resolvedTimezone);
+
         let t1Total = 0;
         let t2Total = 0;
         let t3Total = 0;
         let workspaceLaunchSessions = 0;
 
-        const sessionsWithDay = sessions.map((session) => {
-            const t1 = Number(session.t1_distraction_min) || 0;
-            const t2 = Number(session.t2_educational_min) || 0;
-            const t3 = Number(session.t3_workspace_min) || 0;
-            const wlr = Boolean(session.wlr_flag);
-            const dayKey = getLocalDayKey(session.start_timestamp, resolvedTimezone);
-            if (dayKey) {
-                allActivityDayKeys.push(dayKey);
+        for (const session of distinctSessions) {
+            if (session.dayKey) {
+                allActivityDayKeys.push(session.dayKey);
             }
-            t1Total += t1;
-            t2Total += t2;
-            t3Total += t3;
-            if (wlr) workspaceLaunchSessions += 1;
-            return { ...session, t1, t2, t3, wlr, dayKey };
-        });
+            t1Total += session.t1;
+            t2Total += session.t2;
+            t3Total += session.t3;
+            if (session.wlr) workspaceLaunchSessions += 1;
+        }
 
         const totalInterceptions = extensionEvents.length;
-        const sessionCount = sessionsWithDay.length;
+        const sessionCount = distinctSessions.length;
 
         let deduplicatedCompleted = 0;
         let deduplicatedAttempted = 0;
@@ -535,7 +606,7 @@ export function createAnalyticsService({
             }
         }
 
-        for (const session of sessionsWithDay) {
+        for (const session of distinctSessions) {
             const bucket = findBucket(session.dayKey);
             if (!bucket) continue;
             bucket.sessionCount += 1;
