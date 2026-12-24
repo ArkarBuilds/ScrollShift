@@ -75,6 +75,9 @@ export function ProfileView({ api, user, onUserUpdated }) {
     const [saving, setSaving] = useState(false);
     const [successMessage, setSuccessMessage] = useState("");
     const [errorMessage, setErrorMessage] = useState("");
+    const [pairingCode, setPairingCode] = useState(null);
+    const [pairingLoading, setPairingLoading] = useState(false);
+    const [pairingError, setPairingError] = useState("");
 
     useEffect(() => {
         const domainFields = resolveDomainFields(user.targetDomain);
@@ -507,6 +510,62 @@ export function ProfileView({ api, user, onUserUpdated }) {
                                 <p className="mt-1.5 text-xs text-slate-500">
                                     When set, ScrollShift opens this project folder or URI in VS Code after micro-tasks.
                                 </p>
+                            )}
+
+                            {typeof api?.createCompanionPairingCode === "function" && (
+                                <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div>
+                                            <p className="text-xs font-semibold text-slate-800">
+                                                VS Code companion pairing
+                                            </p>
+                                            <p className="text-xs text-slate-500 mt-0.5">
+                                                Generate a 5-minute single-use code to link the VS Code T3 tracker securely (works for Google and email accounts).
+                                            </p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            disabled={pairingLoading}
+                                            onClick={async () => {
+                                                setPairingLoading(true);
+                                                setPairingError("");
+                                                try {
+                                                    const issued = await api.createCompanionPairingCode(user.userId);
+                                                    setPairingCode(issued);
+                                                } catch (err) {
+                                                    setPairingError(
+                                                        err?.message || "Could not generate pairing code."
+                                                    );
+                                                } finally {
+                                                    setPairingLoading(false);
+                                                }
+                                            }}
+                                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-400 disabled:opacity-50"
+                                        >
+                                            {pairingLoading ? "Generating..." : "Generate pairing code"}
+                                        </button>
+                                    </div>
+                                    {pairingError && (
+                                        <p role="alert" className="text-xs text-red-600">
+                                            {pairingError}
+                                        </p>
+                                    )}
+                                    {pairingCode?.code && (
+                                        <div className="flex flex-wrap items-center gap-3 pt-1">
+                                            <code className="rounded-md border border-forest-200 bg-forest-50 px-3 py-1.5 text-sm font-semibold tracking-wider text-forest-800">
+                                                {pairingCode.code}
+                                            </code>
+                                            {pairingCode.vscodeUri && (
+                                                <a
+                                                    href={pairingCode.vscodeUri}
+                                                    className="text-xs font-medium text-forest-700 hover:underline underline-offset-4"
+                                                >
+                                                    Open in VS Code
+                                                </a>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
                             )}
                         </div>
 

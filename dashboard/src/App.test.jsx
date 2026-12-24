@@ -26,23 +26,70 @@ function createMockApi(overrides = {}) {
     const futureEnd = new Date(Date.now() + 3.5 * 60 * 60 * 1000).toISOString();
 
     return {
+        registerUser: vi.fn(async (payload) => {
+            if (payload.email?.toLowerCase() === baseUser.email.toLowerCase()) {
+                const err = new Error(
+                    "This email is already associated with an account. Please log in instead."
+                );
+                err.status = 409;
+                err.code = "EMAIL_ALREADY_EXISTS";
+                throw err;
+            }
+            return {
+                status: "created",
+                user: {
+                    ...baseUser,
+                    userId: "new-user-uuid-1234",
+                    email: payload.email,
+                    displayName: payload.displayName || null,
+                    timezone: payload.timezone || "Asia/Kuala_Lumpur",
+                    currentShapingWeek: 1,
+                    onboardingCompleted: false,
+                    hasPassword: true,
+                    googleLinked: false
+                }
+            };
+        }),
+        loginUser: vi.fn(async ({ email, password }) => {
+            if (email?.toLowerCase() === baseUser.email.toLowerCase() && password === "Password123!") {
+                return { status: "authenticated", user: baseUser };
+            }
+            const err = new Error("Invalid email or password.");
+            err.status = 401;
+            err.code = "INVALID_CREDENTIALS";
+            throw err;
+        }),
         onboardUser: vi.fn(async (payload) => ({
             status: "created",
             user: { ...baseUser, ...payload, onboardingCompleted: true }
         })),
-        lookupUserByEmail: vi.fn(async (email) => {
-            if (email?.toLowerCase() === baseUser.email.toLowerCase()) {
-                return { user: baseUser };
-            }
-            const err = new Error("No account found for that email address");
-            err.status = 404;
-            err.code = "USER_NOT_FOUND";
-            throw err;
-        }),
+        getGoogleSignInUrl: vi.fn(async () => ({
+            authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=mock-state"
+        })),
+        exchangeGoogleAuthCode: vi.fn(async () => ({
+            status: "authenticated",
+            googleConnected: true,
+            user: baseUser
+        })),
+        confirmGoogleAccountLink: vi.fn(async () => ({
+            status: "linked",
+            googleConnected: true,
+            user: { ...baseUser, googleLinked: true }
+        })),
+        createCompanionPairingCode: vi.fn(async () => ({
+            code: "ABCD-EFGH",
+            expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+            vscodeUri: "vscode://scrollshift.scrollshift-companion/connect?code=ABCD-EFGH"
+        })),
         getMyProfile: vi.fn(async () => ({ user: baseUser })),
         updateMyProfile: vi.fn(async (userId, payload) => ({
             status: "updated",
-            user: { ...baseUser, ...payload }
+            user: {
+                ...baseUser,
+                userId,
+                ...payload,
+                onboardingCompleted: payload.onboardingCompleted ?? baseUser.onboardingCompleted
+            }
         })),
         getGoogleStatus: vi.fn(async () => ({
             userId: baseUser.userId,
@@ -210,16 +257,21 @@ describe("ScrollShift React Dashboard", () => {
         expect(await screen.findByRole("heading", { name: /Create your account/i })).toBeInTheDocument();
         expect(screen.getByText(/Step 1 of 3/i)).toBeInTheDocument();
 
-        // Step 1 validation: empty, invalid, and already-registered email
+        // Step 1 validation: empty, invalid email, short password, and already-registered email
         await user.click(screen.getByRole("button", { name: /^Continue$/i }));
         expect(screen.getByText(/Enter your email address to continue\./i)).toBeInTheDocument();
+        expect(screen.getByText(/Create a password to secure your account\./i)).toBeInTheDocument();
 
         await user.type(screen.getByLabelText(/Email Address/i), "not-an-email");
+        await user.type(screen.getByLabelText(/^Password$/i), "short");
         await user.click(screen.getByRole("button", { name: /^Continue$/i }));
         expect(screen.getByText(/Enter a valid email address\./i)).toBeInTheDocument();
+        expect(screen.getByText(/Password must be at least 8 characters\./i)).toBeInTheDocument();
 
         await user.clear(screen.getByLabelText(/Email Address/i));
+        await user.clear(screen.getByLabelText(/^Password$/i));
         await user.type(screen.getByLabelText(/Email Address/i), "arkar@sunway.edu.my");
+        await user.type(screen.getByLabelText(/^Password$/i), "StrongPass123!");
         await user.click(screen.getByRole("button", { name: /^Continue$/i }));
         expect(
             await screen.findByText(/This email is already associated with an account\. Please log in instead\./i)
@@ -229,6 +281,14 @@ describe("ScrollShift React Dashboard", () => {
         await user.type(screen.getByLabelText(/Email Address/i), "new@sunway.edu.my");
         await user.type(screen.getByLabelText(/Display Name/i), "New Student");
         await user.click(screen.getByRole("button", { name: /^Continue$/i }));
+
+        await waitFor(() => expect(api.registerUser).toHaveBeenCalledTimes(2));
+        expect(api.registerUser).toHaveBeenLastCalledWith({
+            email: "new@sunway.edu.my",
+            password: "StrongPass123!",
+            displayName: "New Student",
+            timezone: "Asia/Singapore"
+        });
 
         // Step 2: Technical learning goals
         expect(await screen.findByRole("heading", { name: /What are your technical goals\?/i })).toBeInTheDocument();
@@ -260,17 +320,16 @@ describe("ScrollShift React Dashboard", () => {
 
         await user.click(screen.getByRole("button", { name: /Complete Setup/i }));
 
-        await waitFor(() => expect(api.onboardUser).toHaveBeenCalledTimes(1));
-        const submittedPayload = api.onboardUser.mock.calls[0][0];
+        await waitFor(() => expect(api.updateMyProfile).toHaveBeenCalledTimes(1));
+        const submittedPayload = api.updateMyProfile.mock.calls[0][1];
         expect(submittedPayload).toEqual({
-            email: "new@sunway.edu.my",
             displayName: "New Student",
             targetDomain: "Python Programming",
             skillLevel: "intermediate",
             learningObjective: "Learn async Python and clean API design",
             preferredTaskTypes: ["output_prediction", "bug_fix"],
-            currentShapingWeek: 1,
-            timezone: "Asia/Singapore"
+            timezone: "Asia/Singapore",
+            onboardingCompleted: true
         });
         expect(submittedPayload).not.toHaveProperty("preferredTaskDurationSec");
         expect(submittedPayload).not.toHaveProperty("wakeUpTime");
@@ -282,29 +341,96 @@ describe("ScrollShift React Dashboard", () => {
         expect(localStorage.getItem("scrollshift_user_id")).toBeTruthy();
     });
 
-    it("supports returning-user login via the Log in link and lands on Overview", async () => {
+    it("supports returning-user email/password login via the Log in link and blocks invalid credentials", async () => {
         const user = userEvent.setup();
         const api = createMockApi();
-        api.lookupUserByEmail.mockRejectedValueOnce(new Error("No account found for that email address"));
 
         render(<App api={api} />);
 
-        await user.click(await screen.findByRole("button", { name: /^Log in$/i }));
+        expect(await screen.findByRole("button", { name: /Continue with Google/i })).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: /^Log in$/i }));
         expect(screen.getByRole("heading", { name: /Welcome back!/i })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /Continue with Google/i })).toBeInTheDocument();
 
         await user.click(screen.getByRole("button", { name: /^Log in$/i }));
         expect(screen.getByText(/Enter the email address for your profile\./i)).toBeInTheDocument();
+        expect(screen.getByText(/Enter your password\./i)).toBeInTheDocument();
 
-        await user.type(screen.getByLabelText(/Email Address/i), "missing@sunway.edu.my");
-        await user.click(screen.getByRole("button", { name: /^Log in$/i }));
-        expect(await screen.findByText(/No account found for that email address/i)).toBeInTheDocument();
-
-        await user.clear(screen.getByLabelText(/Email Address/i));
         await user.type(screen.getByLabelText(/Email Address/i), "arkar@sunway.edu.my");
+        await user.type(screen.getByLabelText(/^Password$/i), "WrongPassword!");
+        await user.click(screen.getByRole("button", { name: /^Log in$/i }));
+        expect(await screen.findByText(/Invalid email or password\./i)).toBeInTheDocument();
+
+        await user.clear(screen.getByLabelText(/^Password$/i));
+        await user.type(screen.getByLabelText(/^Password$/i), "Password123!");
         await user.click(screen.getByRole("button", { name: /^Log in$/i }));
 
-        await waitFor(() => expect(api.lookupUserByEmail).toHaveBeenCalledWith("arkar@sunway.edu.my"));
+        await waitFor(() =>
+            expect(api.loginUser).toHaveBeenLastCalledWith({
+                email: "arkar@sunway.edu.my",
+                password: "Password123!"
+            })
+        );
         expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+    });
+
+    it("resumes Step 2 onboarding after Google Sign-Up callback and supports password-confirmed Google account linking", async () => {
+        const user = userEvent.setup();
+
+        // 1. New Google user lands back with ?googleAuthCode=new-google-code -> jumps to Step 2
+        window.history.replaceState({}, "", "/?googleAuthCode=new-google-code");
+        const apiNewGoogle = createMockApi({
+            exchangeGoogleAuthCode: vi.fn(async () => ({
+                status: "authenticated",
+                googleConnected: true,
+                isNewUser: true,
+                user: {
+                    userId: "google-new-user-1",
+                    email: "google.new@sunway.edu.my",
+                    displayName: "Google New",
+                    currentShapingWeek: 1,
+                    onboardingCompleted: false,
+                    hasPassword: false,
+                    googleLinked: true
+                }
+            }))
+        });
+
+        const { unmount } = render(<App api={apiNewGoogle} />);
+        expect(
+            await screen.findByRole("heading", { name: /What are your technical goals\?/i })
+        ).toBeInTheDocument();
+        expect(apiNewGoogle.exchangeGoogleAuthCode).toHaveBeenCalledWith("new-google-code");
+        unmount();
+
+        // 2. Existing email/password user clicking Google -> prompts password ownership confirmation
+        localStorage.clear();
+        window.history.replaceState({}, "", "/?googleAuthCode=link-needed-code");
+        const apiLink = createMockApi({
+            exchangeGoogleAuthCode: vi.fn(async () => ({
+                status: "link_required",
+                email: "arkar@sunway.edu.my",
+                linkToken: "link-token-123"
+            }))
+        });
+
+        render(<App api={apiLink} />);
+        expect(
+            await screen.findByRole("heading", { name: /Verify account ownership/i })
+        ).toBeInTheDocument();
+
+        await user.type(screen.getByLabelText(/ScrollShift Password/i), "Password123!");
+        await user.click(screen.getByRole("button", { name: /Verify & link account/i }));
+
+        await waitFor(() =>
+            expect(apiLink.confirmGoogleAccountLink).toHaveBeenCalledWith({
+                linkToken: "link-token-123",
+                password: "Password123!"
+            })
+        );
+        expect(
+            await screen.findByRole("heading", { name: /Your learning, at a glance\./i })
+        ).toBeInTheDocument();
     });
 
     it("falls back to Asia/Kuala_Lumpur when browser timezone detection fails", () => {

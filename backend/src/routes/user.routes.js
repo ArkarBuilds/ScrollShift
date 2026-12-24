@@ -4,11 +4,30 @@ import { SUPPORTED_SKILL_LEVELS, SUPPORTED_TASK_TYPES } from "../config/shaping-
 import { createUserController } from "../controllers/user.controller.js";
 import { createUserContextMiddleware } from "../middleware/user-context.middleware.js";
 import { validateRequest } from "../middleware/validation.middleware.js";
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "../utils/password.js";
 
 const timeOfDaySchema = z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Expected HH:MM format");
 
+const passwordSchema = z
+    .string()
+    .min(MIN_PASSWORD_LENGTH, `Password must be at least ${MIN_PASSWORD_LENGTH} characters`)
+    .max(MAX_PASSWORD_LENGTH, `Password must be ${MAX_PASSWORD_LENGTH} characters or fewer`);
+
+const registerBodySchema = z.object({
+    email: z.string().trim().email("A valid email address is required"),
+    password: passwordSchema,
+    displayName: z.string().trim().min(1).max(120).optional(),
+    timezone: z.string().trim().min(1).max(64).optional()
+});
+
+const loginBodySchema = z.object({
+    email: z.string().trim().email("A valid email address is required"),
+    password: z.string().min(1, "Password is required").max(MAX_PASSWORD_LENGTH)
+});
+
 const onboardBodySchema = z.object({
     email: z.string().trim().email("A valid email address is required"),
+    password: passwordSchema.optional(),
     displayName: z.string().trim().min(1).max(120).optional(),
     targetDomain: z.string().trim().min(1, "Target programming domain is required").max(100),
     skillLevel: z.enum(SUPPORTED_SKILL_LEVELS),
@@ -38,24 +57,41 @@ const updateProfileBodySchema = z.object({
     onboardingCompleted: z.boolean().optional()
 });
 
-const lookupQuerySchema = z.object({
-    email: z.string().trim().email("Valid email query parameter is required")
+const companionExchangeBodySchema = z.object({
+    code: z.string().trim().min(4, "Pairing code is required").max(32)
 });
 
-export function createUserRoutes({ db, taskGenerationService = null, nowFn }) {
+export function createUserRoutes({
+    db,
+    taskGenerationService = null,
+    companionPairingService = null,
+    nowFn
+}) {
     const router = Router();
-    const controller = createUserController({ db, taskGenerationService, nowFn });
+    const controller = createUserController({
+        db,
+        taskGenerationService,
+        companionPairingService,
+        nowFn
+    });
     const requireUserForGet = createUserContextMiddleware({ db, allowQuery: true, nowFn });
     const requireUserForUpdate = createUserContextMiddleware({ db, allowBody: true, nowFn });
 
+    router.post("/register", validateRequest({ body: registerBodySchema }), controller.registerUser);
+    router.post("/login", validateRequest({ body: loginBodySchema }), controller.loginUser);
     router.post("/onboard", validateRequest({ body: onboardBodySchema }), controller.onboardUser);
-    router.get("/lookup", validateRequest({ query: lookupQuerySchema }), controller.lookupUserByEmail);
     router.get("/me", requireUserForGet, controller.getMyProfile);
     router.put(
         "/me",
         validateRequest({ body: updateProfileBodySchema }),
         requireUserForUpdate,
         controller.updateMyProfile
+    );
+    router.post("/companion-code", requireUserForUpdate, controller.createCompanionPairingCode);
+    router.post(
+        "/companion-exchange",
+        validateRequest({ body: companionExchangeBodySchema }),
+        controller.exchangeCompanionPairingCode
     );
 
     return router;

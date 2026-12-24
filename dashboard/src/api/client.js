@@ -50,15 +50,27 @@ async function apiRequest(path, { method = "GET", userId, body, baseUrl = getApi
 export const api = {
     getHealth: () => apiRequest("/api/health"),
 
-    // Users & Onboarding (WP2 F2 & F5)
+    // Users, Auth & Onboarding (WP2 F2 & F5)
+    registerUser: (payload) => apiRequest("/api/users/register", { method: "POST", body: payload }),
+    loginUser: (payload) => apiRequest("/api/users/login", { method: "POST", body: payload }),
     onboardUser: (payload) => apiRequest("/api/users/onboard", { method: "POST", body: payload }),
-    lookupUserByEmail: (email) =>
-        apiRequest(`/api/users/lookup?email=${encodeURIComponent(email)}`),
     getMyProfile: (userId) => apiRequest("/api/users/me", { userId }),
     updateMyProfile: (userId, payload) =>
         apiRequest("/api/users/me", { method: "PUT", userId, body: payload }),
+    createCompanionPairingCode: (userId) =>
+        apiRequest("/api/users/companion-code", { method: "POST", userId }),
 
-    // Google Calendar OAuth (WP2 C & F3)
+    // Google Sign-In & Calendar OAuth (WP2 C & F3)
+    getGoogleSignInUrl: (returnTo) => {
+        const params = new URLSearchParams();
+        if (returnTo) params.set("returnTo", returnTo);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        return apiRequest(`/api/auth/google/start${qs}`);
+    },
+    exchangeGoogleAuthCode: (code) =>
+        apiRequest("/api/auth/google/exchange", { method: "POST", body: { code } }),
+    confirmGoogleAccountLink: (payload) =>
+        apiRequest("/api/auth/google/link", { method: "POST", body: payload }),
     getGoogleStatus: (userId) => apiRequest("/api/auth/google/status", { userId }),
     getGoogleAuthUrl: (userId, returnTo) => {
         const params = new URLSearchParams();

@@ -406,6 +406,7 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         // 1. Onboard User A
         const onboardA = await request(app).post("/api/users/onboard").send({
             email: "alice@sunway.edu.my",
+            password: "AlicePassword123!",
             displayName: "Alice",
             targetDomain: "JavaScript",
             skillLevel: "beginner",
@@ -418,10 +419,17 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         const userAId = onboardA.body.user.userId;
         expect(onboardA.body.user.onboardingCompleted).toBe(true);
 
-        // Returning user lookup by email works
-        const lookupA = await request(app).get("/api/users/lookup").query({ email: "alice@sunway.edu.my" });
-        expect(lookupA.status).toBe(200);
-        expect(lookupA.body.user.userId).toBe(userAId);
+        // Email-only lookup endpoint is removed; returning-user login requires verified password
+        const removedLookup = await request(app)
+            .get("/api/users/lookup")
+            .query({ email: "alice@sunway.edu.my" });
+        expect(removedLookup.status).toBe(404);
+
+        const loginA = await request(app)
+            .post("/api/users/login")
+            .send({ email: "alice@sunway.edu.my", password: "AlicePassword123!" });
+        expect(loginA.status).toBe(200);
+        expect(loginA.body.user.userId).toBe(userAId);
 
         // Duplicate signup with an existing email is blocked with 409 Conflict
         const duplicateOnboard = await request(app).post("/api/users/onboard").send({

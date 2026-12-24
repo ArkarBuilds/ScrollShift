@@ -1,4 +1,6 @@
 import {
+    createEmailPasswordUser,
+    getUserAuthRecordByEmail,
     getUserProfileByEmail,
     getUserProfileById,
     updateUserProfile,
@@ -6,6 +8,7 @@ import {
 } from "../queries/user.queries.js";
 import { getShapingWeekProfile, toClientProgressionProfile } from "../config/shaping-weeks.js";
 import { AppError } from "../utils/app-error.js";
+import { hashPassword, verifyPassword } from "../utils/password.js";
 
 export function formatUserProfile(row) {
     if (!row) {
@@ -36,6 +39,8 @@ export function formatUserProfile(row) {
             ? row.selected_calendar_ids
             : null,
         onboardingCompleted: Boolean(row.onboarding_completed),
+        hasPassword: Boolean(row.has_password),
+        googleLinked: Boolean(row.google_sub),
         lastTaskGenerationAt: row.last_task_generation_at
             ? new Date(row.last_task_generation_at).toISOString()
             : null,
@@ -45,10 +50,116 @@ export function formatUserProfile(row) {
     };
 }
 
-export function createUserController({ db, taskGenerationService = null, nowFn }) {
+export function createUserController({
+    db,
+    taskGenerationService = null,
+    companionPairingService = null,
+    nowFn
+}) {
     const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
 
     return {
+        async registerUser(req, res, next) {
+            try {
+                const now = getNow();
+                const existing = await getUserProfileByEmail(db, req.body.email, { now });
+                if (existing) {
+                    return next(
+                        new AppError(
+                            "This email is already associated with an account. Please log in instead.",
+                            {
+                                statusCode: 409,
+                                code: "EMAIL_ALREADY_EXISTS"
+                            }
+                        )
+                    );
+                }
+
+                const passwordHash = await hashPassword(req.body.password);
+                const user = await createEmailPasswordUser(
+                    db,
+                    {
+                        email: req.body.email,
+                        passwordHash,
+                        displayName: req.body.displayName ?? null,
+                        timezone: req.body.timezone ?? "Asia/Kuala_Lumpur"
+                    },
+                    { now }
+                );
+
+                return res.status(201).json({
+                    status: "created",
+                    user: formatUserProfile(user)
+                });
+            } catch (error) {
+                if (error?.code === "23505") {
+                    return next(
+                        new AppError(
+                            "This email is already associated with an account. Please log in instead.",
+                            {
+                                statusCode: 409,
+                                code: "EMAIL_ALREADY_EXISTS"
+                            }
+                        )
+                    );
+                }
+                return next(error);
+            }
+        },
+
+        async loginUser(req, res, next) {
+            try {
+                const now = getNow();
+                const authUser = await getUserAuthRecordByEmail(db, req.body.email, { now });
+
+                if (!authUser) {
+                    return next(
+                        new AppError("Invalid email or password.", {
+                            statusCode: 401,
+                            code: "INVALID_CREDENTIALS"
+                        })
+                    );
+                }
+
+                if (!authUser.password_hash) {
+                    if (authUser.google_sub) {
+                        return next(
+                            new AppError(
+                                "This account uses Google Sign-In. Please click Continue with Google.",
+                                {
+                                    statusCode: 401,
+                                    code: "GOOGLE_SIGNIN_REQUIRED"
+                                }
+                            )
+                        );
+                    }
+                    return next(
+                        new AppError("Invalid email or password.", {
+                            statusCode: 401,
+                            code: "INVALID_CREDENTIALS"
+                        })
+                    );
+                }
+
+                const isValid = await verifyPassword(req.body.password, authUser.password_hash);
+                if (!isValid) {
+                    return next(
+                        new AppError("Invalid email or password.", {
+                            statusCode: 401,
+                            code: "INVALID_CREDENTIALS"
+                        })
+                    );
+                }
+
+                return res.status(200).json({
+                    status: "authenticated",
+                    user: formatUserProfile(authUser)
+                });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
         async onboardUser(req, res, next) {
             try {
                 const now = getNow();
@@ -65,7 +176,18 @@ export function createUserController({ db, taskGenerationService = null, nowFn }
                     );
                 }
 
-                const { user, isNewUser } = await upsertOnboardedUser(db, req.body, { now });
+                const passwordHash = req.body.password
+                    ? await hashPassword(req.body.password)
+                    : null;
+
+                const { user, isNewUser } = await upsertOnboardedUser(
+                    db,
+                    {
+                        ...req.body,
+                        passwordHash
+                    },
+                    { now }
+                );
 
                 // Asynchronously prepare initial exercises after onboarding completes.
                 taskGenerationService?.triggerReplenishmentAsync(db, {
@@ -77,23 +199,6 @@ export function createUserController({ db, taskGenerationService = null, nowFn }
                     status: isNewUser ? "created" : "updated",
                     user: formatUserProfile(user)
                 });
-            } catch (error) {
-                return next(error);
-            }
-        },
-
-        async lookupUserByEmail(req, res, next) {
-            try {
-                const user = await getUserProfileByEmail(db, req.query.email, { now: getNow() });
-                if (!user) {
-                    return next(
-                        new AppError("No account found for that email address", {
-                            statusCode: 404,
-                            code: "USER_NOT_FOUND"
-                        })
-                    );
-                }
-                return res.status(200).json({ user: formatUserProfile(user) });
             } catch (error) {
                 return next(error);
             }
@@ -131,9 +236,17 @@ export function createUserController({ db, taskGenerationService = null, nowFn }
 
                 const updated = await updateUserProfile(db, req.user.userId, req.body, { now });
 
-                // Invalidate stale unattempted tasks if domain changed (preserving completed history)
-                // and asynchronously replenish exercises matching the updated learning profile.
-                if (taskGenerationService?.handleProfileUpdated) {
+                const justCompletedOnboarding =
+                    !previousProfile.onboarding_completed && Boolean(updated?.onboarding_completed);
+
+                if (justCompletedOnboarding) {
+                    taskGenerationService?.triggerReplenishmentAsync(db, {
+                        userId: updated.user_id,
+                        trigger: "onboarding"
+                    });
+                } else if (taskGenerationService?.handleProfileUpdated) {
+                    // Invalidate stale unattempted tasks if domain changed (preserving completed history)
+                    // and asynchronously replenish exercises matching the updated learning profile.
                     await taskGenerationService
                         .handleProfileUpdated(db, {
                             userId: updated.user_id,
@@ -146,6 +259,52 @@ export function createUserController({ db, taskGenerationService = null, nowFn }
                 return res.status(200).json({
                     status: "updated",
                     user: formatUserProfile(updated)
+                });
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async createCompanionPairingCode(req, res, next) {
+            try {
+                if (!companionPairingService) {
+                    return next(
+                        new AppError("Companion pairing service is not available.", {
+                            statusCode: 503,
+                            code: "SERVICE_UNAVAILABLE"
+                        })
+                    );
+                }
+                const issued = companionPairingService.issuePairingCode(req.user.userId);
+                return res.status(201).json(issued);
+            } catch (error) {
+                return next(error);
+            }
+        },
+
+        async exchangeCompanionPairingCode(req, res, next) {
+            try {
+                if (!companionPairingService) {
+                    return next(
+                        new AppError("Companion pairing service is not available.", {
+                            statusCode: 503,
+                            code: "SERVICE_UNAVAILABLE"
+                        })
+                    );
+                }
+                const { userId } = companionPairingService.consumePairingCode(req.body.code);
+                const user = await getUserProfileById(db, userId, { now: getNow() });
+                if (!user) {
+                    return next(
+                        new AppError("Application user not found", {
+                            statusCode: 404,
+                            code: "USER_NOT_FOUND"
+                        })
+                    );
+                }
+                return res.status(200).json({
+                    status: "connected",
+                    user: formatUserProfile(user)
                 });
             } catch (error) {
                 return next(error);

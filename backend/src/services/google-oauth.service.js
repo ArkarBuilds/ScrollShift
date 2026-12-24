@@ -3,12 +3,23 @@ import { AppError } from "../utils/app-error.js";
 
 const GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+const GOOGLE_USERINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v3/userinfo";
 
 export const GOOGLE_CALENDAR_SCOPES = Object.freeze([
     "https://www.googleapis.com/auth/calendar.readonly"
 ]);
 
+export const GOOGLE_AUTH_SCOPES = Object.freeze([
+    "openid",
+    "email",
+    "profile",
+    "https://www.googleapis.com/auth/calendar.readonly"
+]);
+
 const DEFAULT_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const DEFAULT_AUTH_HANDOFF_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const DEFAULT_PENDING_LINK_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_LINK_PASSWORD_ATTEMPTS = 5;
 
 function deriveStateSigningKey(env) {
     if (env?.OAUTH_STATE_SECRET) {
@@ -67,13 +78,24 @@ export function createGoogleOAuthService({
 } = {}) {
     // Active single-use nonces mapped to their expiration timestamp (ms)
     const pendingNonces = new Map();
+    // Short-lived single-use codes for safe browser redirect handoff
+    const pendingAuthCodes = new Map();
+    // Server-side pending Google-to-password account link records (tokens never leave backend)
+    const pendingLinks = new Map();
 
-    function pruneExpiredNonces(now) {
-        for (const [nonce, expiresAt] of pendingNonces.entries()) {
-            if (expiresAt <= now) {
-                pendingNonces.delete(nonce);
+    function pruneExpiredMap(map, now) {
+        for (const [key, entry] of map.entries()) {
+            const exp = typeof entry === "number" ? entry : entry.expiresAt;
+            if (exp <= now) {
+                map.delete(key);
             }
         }
+    }
+
+    function pruneExpiredNonces(now) {
+        pruneExpiredMap(pendingNonces, now);
+        pruneExpiredMap(pendingAuthCodes, now);
+        pruneExpiredMap(pendingLinks, now);
     }
 
     function validateReturnToUrl(rawReturnTo) {
@@ -114,7 +136,7 @@ export function createGoogleOAuthService({
         return parsed.toString();
     }
 
-    function createStateToken(userId, { returnTo = null } = {}) {
+    function createStateToken(userId, { returnTo = null, mode = "calendar" } = {}) {
         const key = deriveStateSigningKey(env);
         const now = nowFn();
         pruneExpiredNonces(now);
@@ -124,7 +146,10 @@ export function createGoogleOAuthService({
         const exp = now + stateTtlMs;
         pendingNonces.set(nonce, exp);
 
-        const payloadObj = { uid: userId, nonce, iat: now, exp };
+        const payloadObj = { mode, nonce, iat: now, exp };
+        if (userId) {
+            payloadObj.uid = userId;
+        }
         if (safeReturnTo) {
             payloadObj.ret = safeReturnTo;
         }
@@ -191,7 +216,10 @@ export function createGoogleOAuthService({
         const now = nowFn();
         pruneExpiredNonces(now);
 
-        if (!decoded?.uid || !decoded?.nonce || typeof decoded.exp !== "number" || decoded.exp <= now) {
+        const mode = decoded?.mode === "auth" ? "auth" : "calendar";
+        const hasValidIdentity = mode === "auth" || Boolean(decoded?.uid);
+
+        if (!hasValidIdentity || !decoded?.nonce || typeof decoded.exp !== "number" || decoded.exp <= now) {
             throw new AppError("OAuth state parameter has expired", {
                 statusCode: 400,
                 code: "EXPIRED_OAUTH_STATE"
@@ -209,7 +237,8 @@ export function createGoogleOAuthService({
         pendingNonces.delete(decoded.nonce);
 
         return {
-            userId: decoded.uid,
+            mode,
+            userId: decoded.uid || null,
             returnTo: decoded.ret || null,
             issuedAt: decoded.iat,
             expiresAt: decoded.exp
@@ -226,7 +255,7 @@ export function createGoogleOAuthService({
             });
         }
 
-        const { state, expiresAt } = createStateToken(userId, { returnTo });
+        const { state, expiresAt } = createStateToken(userId, { returnTo, mode: "calendar" });
         const url = new URL(GOOGLE_AUTH_ENDPOINT);
 
         url.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
@@ -244,6 +273,187 @@ export function createGoogleOAuthService({
             stateExpiresAt: expiresAt,
             scopes
         };
+    }
+
+    function buildAuthAuthorizationUrl({ scopes = GOOGLE_AUTH_SCOPES, returnTo = null } = {}) {
+        assertOAuthConfigured(env);
+
+        const { state, expiresAt } = createStateToken(null, { returnTo, mode: "auth" });
+        const url = new URL(GOOGLE_AUTH_ENDPOINT);
+
+        url.searchParams.set("client_id", env.GOOGLE_CLIENT_ID);
+        url.searchParams.set("redirect_uri", env.GOOGLE_REDIRECT_URI);
+        url.searchParams.set("response_type", "code");
+        url.searchParams.set("scope", scopes.join(" "));
+        url.searchParams.set("access_type", "offline");
+        url.searchParams.set("prompt", "consent");
+        url.searchParams.set("include_granted_scopes", "true");
+        url.searchParams.set("state", state);
+
+        return {
+            authorizationUrl: url.toString(),
+            state,
+            stateExpiresAt: expiresAt,
+            scopes
+        };
+    }
+
+    async function fetchGoogleUserProfile({ accessToken }) {
+        if (typeof accessToken !== "string" || accessToken.trim().length === 0) {
+            throw new AppError("Google access token is required to verify identity", {
+                statusCode: 400,
+                code: "INVALID_ACCESS_TOKEN"
+            });
+        }
+
+        let response;
+        try {
+            response = await fetchImpl(GOOGLE_USERINFO_ENDPOINT, {
+                method: "GET",
+                headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    Accept: "application/json"
+                }
+            });
+        } catch {
+            throw new AppError("Network failure while retrieving Google account profile", {
+                statusCode: 502,
+                code: "GOOGLE_API_NETWORK_ERROR"
+            });
+        }
+
+        const data = await parseJsonSafe(response);
+
+        if (!response.ok) {
+            throw new AppError("Failed to verify Google account identity", {
+                statusCode: response.status >= 500 ? 502 : 401,
+                code: "GOOGLE_USERINFO_FAILED",
+                details: { status: response.status }
+            });
+        }
+
+        const sub = typeof data.sub === "string" ? data.sub.trim() : "";
+        const email = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+        const emailVerified = data.email_verified === true || data.email_verified === "true";
+
+        if (!sub || !email) {
+            throw new AppError("Google did not return an account identifier and email address", {
+                statusCode: 502,
+                code: "GOOGLE_USERINFO_INCOMPLETE"
+            });
+        }
+
+        if (!emailVerified) {
+            throw new AppError(
+                "Your Google account email address must be verified before signing in.",
+                {
+                    statusCode: 400,
+                    code: "GOOGLE_EMAIL_UNVERIFIED"
+                }
+            );
+        }
+
+        return {
+            sub,
+            email,
+            emailVerified: true,
+            name: typeof data.name === "string" && data.name.trim() ? data.name.trim() : null
+        };
+    }
+
+    function createAuthHandoffCode(payload) {
+        const now = nowFn();
+        pruneExpiredNonces(now);
+
+        const code = crypto.randomBytes(24).toString("base64url");
+        pendingAuthCodes.set(code, {
+            payload,
+            expiresAt: now + DEFAULT_AUTH_HANDOFF_TTL_MS
+        });
+        return code;
+    }
+
+    function consumeAuthHandoffCode(code) {
+        const now = nowFn();
+        pruneExpiredNonces(now);
+
+        if (typeof code !== "string" || !pendingAuthCodes.has(code)) {
+            throw new AppError("Google sign-in code is invalid or has expired. Please try again.", {
+                statusCode: 401,
+                code: "INVALID_AUTH_CODE"
+            });
+        }
+
+        const entry = pendingAuthCodes.get(code);
+        pendingAuthCodes.delete(code);
+
+        if (entry.expiresAt <= now) {
+            throw new AppError("Google sign-in code has expired. Please try again.", {
+                statusCode: 401,
+                code: "EXPIRED_AUTH_CODE"
+            });
+        }
+
+        return entry.payload;
+    }
+
+    function createPendingLinkToken(payload) {
+        const now = nowFn();
+        pruneExpiredNonces(now);
+
+        const token = crypto.randomBytes(24).toString("base64url");
+        pendingLinks.set(token, {
+            payload,
+            attempts: 0,
+            expiresAt: now + DEFAULT_PENDING_LINK_TTL_MS
+        });
+        return token;
+    }
+
+    function peekPendingLinkToken(token) {
+        const now = nowFn();
+        pruneExpiredNonces(now);
+
+        if (typeof token !== "string" || !pendingLinks.has(token)) {
+            throw new AppError(
+                "Account linking session has expired or is invalid. Please click Continue with Google again.",
+                {
+                    statusCode: 401,
+                    code: "INVALID_LINK_TOKEN"
+                }
+            );
+        }
+
+        const entry = pendingLinks.get(token);
+        if (entry.expiresAt <= now) {
+            pendingLinks.delete(token);
+            throw new AppError(
+                "Account linking session has expired. Please click Continue with Google again.",
+                {
+                    statusCode: 401,
+                    code: "EXPIRED_LINK_TOKEN"
+                }
+            );
+        }
+
+        return entry.payload;
+    }
+
+    function recordFailedLinkAttempt(token) {
+        const entry = pendingLinks.get(token);
+        if (!entry) {
+            return;
+        }
+        entry.attempts += 1;
+        if (entry.attempts >= MAX_LINK_PASSWORD_ATTEMPTS) {
+            pendingLinks.delete(token);
+        }
+    }
+
+    function consumePendingLinkToken(token) {
+        const payload = peekPendingLinkToken(token);
+        pendingLinks.delete(token);
+        return payload;
     }
 
     async function postTokenRequest(params, { mode }) {
@@ -377,8 +587,16 @@ export function createGoogleOAuthService({
 
     return {
         buildAuthorizationUrl,
+        buildAuthAuthorizationUrl,
         verifyAndConsumeStateToken,
         exchangeCodeForTokens,
-        refreshAccessToken
+        refreshAccessToken,
+        fetchGoogleUserProfile,
+        createAuthHandoffCode,
+        consumeAuthHandoffCode,
+        createPendingLinkToken,
+        peekPendingLinkToken,
+        recordFailedLinkAttempt,
+        consumePendingLinkToken
     };
 }

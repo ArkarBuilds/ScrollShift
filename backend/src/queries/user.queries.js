@@ -9,7 +9,13 @@ const USER_PROFILE_COLUMNS = `
     preferred_task_types, preferred_task_duration_sec, wake_up_time, timezone,
     stamina_baseline_sec, current_shaping_week, progression_started_at, selected_calendar_ids,
     preferred_workspace_uri, onboarding_completed, last_task_generation_at,
-    last_task_generation_error, created_at, updated_at
+    last_task_generation_error, google_sub, (password_hash IS NOT NULL) AS has_password,
+    created_at, updated_at
+`;
+
+const USER_AUTH_COLUMNS = `
+    ${USER_PROFILE_COLUMNS},
+    password_hash
 `;
 
 function resolveNowDate(now) {
@@ -85,10 +91,98 @@ export async function getUserProfileByEmail(db, email, options = {}) {
     return syncUserShapingWeek(db, result.rows[0] || null, options);
 }
 
+/**
+ * Internal-only auth lookups that include `password_hash` for credential verification.
+ * Never pass the returned row directly to HTTP responses; always format via `formatUserProfile`.
+ */
+export async function getUserAuthRecordByEmail(db, email, options = {}) {
+    const result = await db.query(
+        `SELECT ${USER_AUTH_COLUMNS}
+         FROM users
+         WHERE LOWER(email) = LOWER($1)`,
+        [email.trim()]
+    );
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
+}
+
+export async function getUserAuthRecordById(db, userId, options = {}) {
+    const result = await db.query(
+        `SELECT ${USER_AUTH_COLUMNS}
+         FROM users
+         WHERE user_id = $1`,
+        [userId]
+    );
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
+}
+
+export async function getUserAuthRecordByGoogleSub(db, googleSub, options = {}) {
+    const result = await db.query(
+        `SELECT ${USER_AUTH_COLUMNS}
+         FROM users
+         WHERE google_sub = $1`,
+        [String(googleSub).trim()]
+    );
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
+}
+
+export async function createEmailPasswordUser(
+    db,
+    { email, passwordHash, displayName = null, timezone = "Asia/Kuala_Lumpur" },
+    options = {}
+) {
+    const progressionStartedAtIso = options.now ? resolveNowDate(options.now).toISOString() : null;
+    const result = await db.query(
+        `INSERT INTO users (
+            email, password_hash, display_name, timezone,
+            current_shaping_week, stamina_baseline_sec,
+            progression_started_at, onboarding_completed
+        ) VALUES ($1, $2, $3, $4, 1, 0, COALESCE($5::timestamptz, NOW()), FALSE)
+        RETURNING ${USER_PROFILE_COLUMNS}`,
+        [email.trim(), passwordHash, displayName ?? null, timezone ?? "Asia/Kuala_Lumpur", progressionStartedAtIso]
+    );
+    return result.rows[0];
+}
+
+export async function createGoogleUser(
+    db,
+    { email, displayName = null, googleSub, timezone = "Asia/Kuala_Lumpur" },
+    options = {}
+) {
+    const progressionStartedAtIso = options.now ? resolveNowDate(options.now).toISOString() : null;
+    const result = await db.query(
+        `INSERT INTO users (
+            email, password_hash, display_name, google_sub, timezone,
+            current_shaping_week, stamina_baseline_sec,
+            progression_started_at, onboarding_completed
+        ) VALUES ($1, NULL, $2, $3, $4, 1, 0, COALESCE($5::timestamptz, NOW()), FALSE)
+        RETURNING ${USER_PROFILE_COLUMNS}`,
+        [email.trim(), displayName ?? null, String(googleSub).trim(), timezone ?? "Asia/Kuala_Lumpur", progressionStartedAtIso]
+    );
+    return result.rows[0];
+}
+
+export async function linkGoogleAccountToUser(
+    db,
+    { userId, googleSub, displayName = null },
+    options = {}
+) {
+    const result = await db.query(
+        `UPDATE users
+         SET google_sub = $2,
+             display_name = COALESCE(display_name, $3),
+             updated_at = NOW()
+         WHERE user_id = $1
+         RETURNING ${USER_PROFILE_COLUMNS}`,
+        [userId, String(googleSub).trim(), displayName ?? null]
+    );
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
+}
+
 export async function upsertOnboardedUser(
     db,
     {
         email,
+        passwordHash = null,
         displayName,
         targetDomain,
         skillLevel,
@@ -119,6 +213,7 @@ export async function upsertOnboardedUser(
                  current_shaping_week = COALESCE($10, current_shaping_week),
                  stamina_baseline_sec = COALESCE($11, stamina_baseline_sec),
                  preferred_workspace_uri = COALESCE($12, preferred_workspace_uri),
+                 password_hash = COALESCE($13, password_hash),
                  progression_started_at = COALESCE(progression_started_at, created_at, NOW()),
                  onboarding_completed = TRUE,
                  updated_at = NOW()
@@ -136,7 +231,8 @@ export async function upsertOnboardedUser(
                 timezone ?? null,
                 currentShapingWeek ?? null,
                 staminaBaselineSec ?? null,
-                preferredWorkspaceUri ?? null
+                preferredWorkspaceUri ?? null,
+                passwordHash ?? null
             ]
         );
         const syncedUser = await syncUserShapingWeek(db, result.rows[0], options);
@@ -147,14 +243,15 @@ export async function upsertOnboardedUser(
 
     const result = await db.query(
         `INSERT INTO users (
-            email, display_name, target_domain, skill_level, learning_objective,
+            email, password_hash, display_name, target_domain, skill_level, learning_objective,
             preferred_task_types, preferred_task_duration_sec, wake_up_time, timezone,
             current_shaping_week, stamina_baseline_sec, preferred_workspace_uri,
             progression_started_at, onboarding_completed
-        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, NOW()), TRUE)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, COALESCE($14::timestamptz, NOW()), TRUE)
         RETURNING ${USER_PROFILE_COLUMNS}`,
         [
             email.trim(),
+            passwordHash ?? null,
             displayName ?? null,
             targetDomain ?? null,
             skillLevel ?? null,

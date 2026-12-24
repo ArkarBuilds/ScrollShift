@@ -140,6 +140,7 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         // Day 1: Onboard new user -> starts at Week 1
         const onboardRes = await request(app).post("/api/users/onboard").send({
             email: "progress@sunway.edu.my",
+            password: "Password123!",
             displayName: "Progress Student",
             targetDomain: "JavaScript",
             skillLevel: "beginner",
@@ -170,14 +171,14 @@ describe("Automatic progression stage persistence across backend APIs", () => {
         );
         expect(dbAfterWeek2.rows[0].current_shaping_week).toBe(2);
 
-        // Day 15 (14 days elapsed): automatically advances to Week 3 via email lookup (login)
+        // Day 15 (14 days elapsed): automatically advances to Week 3 via email+password login
         currentNowMs = Date.parse("2026-01-15T08:00:00.000Z");
-        const day15Lookup = await request(app)
-            .get("/api/users/lookup")
-            .query({ email: "progress@sunway.edu.my" });
-        expect(day15Lookup.status).toBe(200);
-        expect(day15Lookup.body.user.currentShapingWeek).toBe(3);
-        expect(day15Lookup.body.user.shapingWeekProfile.label).toBe("Stronger Intentionality");
+        const day15Login = await request(app)
+            .post("/api/users/login")
+            .send({ email: "progress@sunway.edu.my", password: "Password123!" });
+        expect(day15Login.status).toBe(200);
+        expect(day15Login.body.user.currentShapingWeek).toBe(3);
+        expect(day15Login.body.user.shapingWeekProfile.label).toBe("Stronger Intentionality");
 
         const dbAfterWeek3 = await db.query(
             `SELECT current_shaping_week FROM users WHERE user_id = $1`,

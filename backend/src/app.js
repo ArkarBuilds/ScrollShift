@@ -10,6 +10,7 @@ import { createGeminiService } from "./services/gemini.service.js";
 import { createTaskGenerationService } from "./services/task-generation.service.js";
 import { createAnswerEvaluationService } from "./services/answer-evaluation.service.js";
 import { createAnalyticsService } from "./services/analytics.service.js";
+import { createCompanionPairingService } from "./services/companion-pairing.service.js";
 import { AppError } from "./utils/app-error.js";
 
 function buildCorsOptions(corsOrigins = []) {
@@ -136,6 +137,12 @@ export function createApp({
             nowFn: nowFn ? () => new Date(nowFn()) : undefined
         });
 
+    const companionPairingService =
+        services.companionPairingService ||
+        createCompanionPairingService({
+            nowFn
+        });
+
     const app = express();
     const corsMiddleware = cors(buildCorsOptions(resolvedCorsOrigins));
 
@@ -154,6 +161,7 @@ export function createApp({
             taskGenerationService,
             answerEvaluationService,
             analyticsService,
+            companionPairingService,
             nowFn
         })
     );

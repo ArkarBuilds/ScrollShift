@@ -17,8 +17,11 @@ export default function App({ api = defaultApi } = {}) {
     const [activeView, setActiveView] = useState("overview");
     const [taskRefreshSignal, setTaskRefreshSignal] = useState(0);
     const [banner, setBanner] = useState("");
+    const [pendingGoogleLink, setPendingGoogleLink] = useState(null);
+    const [authErrorNotice, setAuthErrorNotice] = useState("");
 
     useEffect(() => {
+        let googleAuthCode = null;
         if (typeof window !== "undefined") {
             const params = new URLSearchParams(window.location.search);
             if (params.get("googleConnected") === "true") {
@@ -27,7 +30,48 @@ export default function App({ api = defaultApi } = {}) {
                 );
                 setActiveView("schedule");
                 window.history.replaceState({}, "", window.location.pathname);
+            } else if (params.get("googleAuthCode")) {
+                googleAuthCode = params.get("googleAuthCode");
+                window.history.replaceState({}, "", window.location.pathname);
+            } else if (params.get("googleAuthError")) {
+                setAuthErrorNotice(
+                    "Google Sign-In was cancelled or could not be completed. Please try again."
+                );
+                window.history.replaceState({}, "", window.location.pathname);
             }
+        }
+
+        if (googleAuthCode && typeof api.exchangeGoogleAuthCode === "function") {
+            api.exchangeGoogleAuthCode(googleAuthCode)
+                .then((res) => {
+                    if (res?.status === "link_required" && res?.linkToken) {
+                        setPendingGoogleLink({
+                            email: res.email,
+                            linkToken: res.linkToken
+                        });
+                        return;
+                    }
+                    if (res?.user?.userId) {
+                        if (typeof localStorage !== "undefined") {
+                            localStorage.setItem(USER_ID_STORAGE_KEY, res.user.userId);
+                        }
+                        if (res.user.onboardingCompleted && res.googleConnected) {
+                            setBanner(
+                                res.linkedExistingAccount
+                                    ? "Signed in with Google and linked your Google Calendar."
+                                    : "Signed in with Google. Your Google Calendar is connected."
+                            );
+                        }
+                        setUser(res.user);
+                    }
+                })
+                .catch((err) => {
+                    setAuthErrorNotice(
+                        err?.message || "Could not complete Google Sign-In. Please try again."
+                    );
+                })
+                .finally(() => setLoadingProfile(false));
+            return;
         }
 
         const storedUserId =
@@ -54,10 +98,21 @@ export default function App({ api = defaultApi } = {}) {
         if (typeof localStorage !== "undefined") {
             localStorage.setItem(USER_ID_STORAGE_KEY, profile.userId);
         }
+        setPendingGoogleLink(null);
+        setAuthErrorNotice("");
         if (welcomeMessage) {
             setBanner(welcomeMessage);
         }
         setActiveView("overview");
+        setUser(profile);
+    };
+
+    const handlePendingUser = (profile) => {
+        if (profile?.userId && typeof localStorage !== "undefined") {
+            localStorage.setItem(USER_ID_STORAGE_KEY, profile.userId);
+        }
+        setPendingGoogleLink(null);
+        setAuthErrorNotice("");
         setUser(profile);
     };
 
@@ -156,7 +211,18 @@ export default function App({ api = defaultApi } = {}) {
     }
 
     if (!user || !user.onboardingCompleted) {
-        return <OnboardingView api={api} onAuthenticated={handleAuthenticated} />;
+        return (
+            <OnboardingView
+                api={api}
+                initialUser={user && !user.onboardingCompleted ? user : null}
+                pendingGoogleLink={pendingGoogleLink}
+                authNotice={authErrorNotice}
+                onPendingUser={handlePendingUser}
+                onAuthenticated={handleAuthenticated}
+                onClearPendingGoogleLink={() => setPendingGoogleLink(null)}
+                onSwitchAccount={handleSignOut}
+            />
+        );
     }
 
     return (

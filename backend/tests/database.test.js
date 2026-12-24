@@ -82,7 +82,8 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "005_task_completion_router.sql",
             "006_scroll_reflection_events.sql",
             "007_workspace_launch_events.sql",
-            "008_progression_started_at.sql"
+            "008_progression_started_at.sql",
+            "009_user_password_and_google_auth.sql"
         ]);
         expect(firstRun.skipped).toEqual([]);
 
@@ -96,7 +97,8 @@ describe("Database migrations, schema constraints, and relational integrity", ()
             "005_task_completion_router.sql",
             "006_scroll_reflection_events.sql",
             "007_workspace_launch_events.sql",
-            "008_progression_started_at.sql"
+            "008_progression_started_at.sql",
+            "009_user_password_and_google_auth.sql"
         ]);
 
         const tablesResult = await db.query(
@@ -131,6 +133,8 @@ describe("Database migrations, schema constraints, and relational integrity", ()
         expect(user.stamina_baseline_sec).toBe(0);
         expect(user.current_shaping_week).toBe(1);
         expect(user.progression_started_at).toBeTruthy();
+        expect(user.password_hash).toBeNull();
+        expect(user.google_sub).toBeNull();
 
         // Exact duplicate email fails
         await expect(

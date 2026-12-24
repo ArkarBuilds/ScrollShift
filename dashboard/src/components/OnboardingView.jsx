@@ -9,38 +9,94 @@ import { BrandPanel } from "./onboarding/BrandPanel.jsx";
 import { StepProgress } from "./onboarding/StepProgress.jsx";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MIN_PASSWORD_LENGTH = 8;
 
 const INPUT_BASE_CLASS =
     "w-full rounded-lg border bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none focus:outline-none focus:ring-0";
 const INPUT_NORMAL_CLASS =
     "border-slate-300 hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40";
+const SELECT_NORMAL_CLASS =
+    "border-slate-300 hover:border-slate-400 focus:border-forest-500 focus:bg-white";
 const INPUT_ERROR_CLASS =
     "border-red-500 focus:border-red-600";
 
-export function OnboardingView({ api, onAuthenticated }) {
-    const [view, setView] = useState("signup"); // "signup" | "login"
-    const [step, setStep] = useState(1); // 1 | 2 | 3
+function GoogleIcon() {
+    return (
+        <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
+            <path
+                fill="#4285F4"
+                d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87Z"
+            />
+            <path
+                fill="#34A853"
+                d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.09A12 12 0 0 0 12 24Z"
+            />
+            <path
+                fill="#FBBC05"
+                d="M5.28 14.29a7.2 7.2 0 0 1 0-4.58V6.62H1.29a12 12 0 0 0 0 10.76l3.99-3.09Z"
+            />
+            <path
+                fill="#EA4335"
+                d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.29 6.62l3.99 3.09c.95-2.85 3.6-4.96 6.72-4.96Z"
+            />
+        </svg>
+    );
+}
 
-    // Step 1 — Account details
-    const [email, setEmail] = useState("");
-    const [displayName, setDisplayName] = useState("");
+export function OnboardingView({
+    api,
+    onAuthenticated,
+    initialUser = null,
+    pendingGoogleLink = null,
+    authNotice = "",
+    onPendingUser = null,
+    onClearPendingGoogleLink = null,
+    onSwitchAccount = null
+}) {
+    const [registeredUser, setRegisteredUser] = useState(initialUser);
+    const [view, setView] = useState("signup"); // "signup" | "login"
+    const [step, setStep] = useState(initialUser ? 2 : 1); // 1 | 2 | 3
+
+    // Step 1 & Login — Account details
+    const [email, setEmail] = useState(initialUser?.email || "");
+    const [password, setPassword] = useState("");
+    const [displayName, setDisplayName] = useState(initialUser?.displayName || "");
+    const [linkPassword, setLinkPassword] = useState("");
 
     // Step 2 — Technical learning goals
-    const [targetDomain, setTargetDomain] = useState("JavaScript");
+    const [targetDomain, setTargetDomain] = useState(initialUser?.targetDomain || "JavaScript");
     const [customDomain, setCustomDomain] = useState("");
-    const [skillLevel, setSkillLevel] = useState("beginner");
-    const [learningObjective, setLearningObjective] = useState("");
+    const [skillLevel, setSkillLevel] = useState(initialUser?.skillLevel || "beginner");
+    const [learningObjective, setLearningObjective] = useState(initialUser?.learningObjective || "");
 
     // Step 3 — Preferred micro-task types
-    const [preferredTaskTypes, setPreferredTaskTypes] = useState([
-        "concept_recall",
-        "code_reading"
-    ]);
+    const [preferredTaskTypes, setPreferredTaskTypes] = useState(
+        initialUser?.preferredTaskTypes?.length
+            ? initialUser.preferredTaskTypes
+            : ["concept_recall", "code_reading"]
+    );
 
     // Validation & submission state
     const [fieldErrors, setFieldErrors] = useState({});
-    const [formError, setFormError] = useState("");
+    const [formError, setFormError] = useState(authNotice || "");
     const [submitting, setSubmitting] = useState(false);
+    const [googleLoading, setGoogleLoading] = useState(false);
+
+    React.useEffect(() => {
+        if (initialUser && initialUser.userId !== registeredUser?.userId) {
+            setRegisteredUser(initialUser);
+            setEmail(initialUser.email || "");
+            setDisplayName(initialUser.displayName || "");
+            setView("signup");
+            setStep(2);
+        }
+    }, [initialUser, registeredUser?.userId]);
+
+    React.useEffect(() => {
+        if (authNotice) {
+            setFormError(authNotice);
+        }
+    }, [authNotice]);
 
     const clearFieldError = (field) => {
         setFieldErrors((prev) => {
@@ -60,6 +116,14 @@ export function OnboardingView({ api, onAuthenticated }) {
             errors.email = "Enter your email address to continue.";
         } else if (!EMAIL_PATTERN.test(trimmedEmail)) {
             errors.email = "Enter a valid email address.";
+        }
+
+        if (!password) {
+            errors.password = "Create a password to secure your account.";
+        } else if (password.length < MIN_PASSWORD_LENGTH) {
+            errors.password = `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`;
+        } else if (password.length > 128) {
+            errors.password = "Password must be 128 characters or fewer.";
         }
 
         if (trimmedName.length > 120) {
@@ -116,16 +180,90 @@ export function OnboardingView({ api, onAuthenticated }) {
 
         setSubmitting(true);
         try {
-            await api.lookupUserByEmail(email.trim());
-            setFieldErrors({
-                email: "This email is already associated with an account. Please log in instead."
+            const detectedTimeZone = detectBrowserTimeZone();
+            const res = await api.registerUser({
+                email: email.trim(),
+                password,
+                displayName: displayName.trim() || undefined,
+                timezone: detectedTimeZone
             });
-        } catch (err) {
-            if (err?.status === 404 || err?.code === "USER_NOT_FOUND") {
-                setStep(2);
-            } else {
-                setFormError(err?.message || "Could not verify email availability. Please try again.");
+            setRegisteredUser(res.user);
+            if (typeof onPendingUser === "function") {
+                onPendingUser(res.user);
             }
+            setStep(2);
+        } catch (err) {
+            if (err?.status === 409 || err?.code === "EMAIL_ALREADY_EXISTS") {
+                setFieldErrors({
+                    email: "This email is already associated with an account. Please log in instead."
+                });
+            } else {
+                setFormError(err?.message || "Could not create your account. Please try again.");
+            }
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const handleContinueWithGoogle = async () => {
+        setFormError("");
+        setFieldErrors({});
+        setGoogleLoading(true);
+        try {
+            const returnTo =
+                typeof window !== "undefined"
+                    ? `${window.location.origin}${window.location.pathname}`
+                    : undefined;
+            const res = await api.getGoogleSignInUrl(returnTo);
+            if (res?.authorizationUrl && typeof window !== "undefined") {
+                window.location.assign(res.authorizationUrl);
+                return;
+            }
+            setFormError("Could not start Google Sign-In. Please try again.");
+        } catch (err) {
+            setFormError(
+                err?.message || "Google Sign-In is not available right now. Please try again."
+            );
+        } finally {
+            setGoogleLoading(false);
+        }
+    };
+
+    const handleConfirmGoogleLink = async (event) => {
+        event.preventDefault();
+        setFormError("");
+        if (!linkPassword) {
+            setFieldErrors({
+                linkPassword: "Enter your existing ScrollShift password to verify ownership."
+            });
+            return;
+        }
+
+        setFieldErrors({});
+        setSubmitting(true);
+        try {
+            const res = await api.confirmGoogleAccountLink({
+                linkToken: pendingGoogleLink.linkToken,
+                password: linkPassword
+            });
+            setLinkPassword("");
+            if (res?.user?.onboardingCompleted) {
+                onAuthenticated(res.user, {
+                    welcomeMessage:
+                        "Account ownership verified. Your Google account and Calendar are now linked."
+                });
+            } else if (res?.user) {
+                setRegisteredUser(res.user);
+                if (typeof onPendingUser === "function") {
+                    onPendingUser(res.user);
+                }
+                setView("signup");
+                setStep(2);
+            }
+        } catch (err) {
+            setFormError(
+                err?.message || "Could not verify password. Please try again."
+            );
         } finally {
             setSubmitting(false);
         }
@@ -143,6 +281,15 @@ export function OnboardingView({ api, onAuthenticated }) {
     const handleBack = () => {
         setFieldErrors({});
         setFormError("");
+        if (step === 2 && registeredUser) {
+            setRegisteredUser(null);
+            setPassword("");
+            if (typeof onSwitchAccount === "function") {
+                onSwitchAccount();
+            }
+            setStep(1);
+            return;
+        }
         setStep((current) => Math.max(1, current - 1));
     };
 
@@ -169,20 +316,37 @@ export function OnboardingView({ api, onAuthenticated }) {
         const detectedTimeZone = detectBrowserTimeZone();
 
         try {
-            const res = await api.onboardUser({
-                email: email.trim(),
-                displayName: displayName.trim() || undefined,
-                targetDomain: resolvedDomain,
-                skillLevel,
-                learningObjective: learningObjective.trim(),
-                preferredTaskTypes,
-                currentShapingWeek: 1,
-                timezone: detectedTimeZone
-            });
+            let completedUser;
+            if (registeredUser?.userId) {
+                const res = await api.updateMyProfile(registeredUser.userId, {
+                    displayName: displayName.trim() || undefined,
+                    targetDomain: resolvedDomain,
+                    skillLevel,
+                    learningObjective: learningObjective.trim(),
+                    preferredTaskTypes,
+                    timezone: detectedTimeZone,
+                    onboardingCompleted: true
+                });
+                completedUser = res.user;
+            } else {
+                const res = await api.onboardUser({
+                    email: email.trim(),
+                    password: password || undefined,
+                    displayName: displayName.trim() || undefined,
+                    targetDomain: resolvedDomain,
+                    skillLevel,
+                    learningObjective: learningObjective.trim(),
+                    preferredTaskTypes,
+                    currentShapingWeek: 1,
+                    timezone: detectedTimeZone
+                });
+                completedUser = res.user;
+            }
 
-            onAuthenticated(res.user, {
-                welcomeMessage:
-                    "Setup complete. Your learning profile is saved — connect Google Calendar below to calculate your learning windows."
+            onAuthenticated(completedUser, {
+                welcomeMessage: completedUser?.googleLinked
+                    ? "Setup complete. Your learning profile and Google Calendar are ready."
+                    : "Setup complete. Your learning profile is saved — connect Google Calendar below to calculate your learning windows."
             });
         } catch (err) {
             setFormError(err.message || "Could not complete onboarding. Please try again.");
@@ -195,13 +359,19 @@ export function OnboardingView({ api, onAuthenticated }) {
         event.preventDefault();
         setFormError("");
 
+        const errors = {};
         const trimmedEmail = email.trim();
         if (!trimmedEmail) {
-            setFieldErrors({ email: "Enter the email address for your profile." });
-            return;
+            errors.email = "Enter the email address for your profile.";
+        } else if (!EMAIL_PATTERN.test(trimmedEmail)) {
+            errors.email = "Enter a valid email address.";
         }
-        if (!EMAIL_PATTERN.test(trimmedEmail)) {
-            setFieldErrors({ email: "Enter a valid email address." });
+        if (!password) {
+            errors.password = "Enter your password.";
+        }
+
+        if (Object.keys(errors).length > 0) {
+            setFieldErrors(errors);
             return;
         }
 
@@ -209,10 +379,22 @@ export function OnboardingView({ api, onAuthenticated }) {
         setSubmitting(true);
 
         try {
-            const res = await api.lookupUserByEmail(trimmedEmail);
-            onAuthenticated(res.user);
+            const res = await api.loginUser({
+                email: trimmedEmail,
+                password
+            });
+            if (res?.user?.onboardingCompleted) {
+                onAuthenticated(res.user);
+            } else if (res?.user) {
+                setRegisteredUser(res.user);
+                if (typeof onPendingUser === "function") {
+                    onPendingUser(res.user);
+                }
+                setView("signup");
+                setStep(2);
+            }
         } catch (err) {
-            setFormError(err.message || "No profile was found for that email address.");
+            setFormError(err.message || "Invalid email or password.");
         } finally {
             setSubmitting(false);
         }
@@ -220,6 +402,7 @@ export function OnboardingView({ api, onAuthenticated }) {
 
     const switchToLogin = () => {
         setView("login");
+        setPassword("");
         setFieldErrors({});
         setFormError("");
     };
@@ -227,11 +410,123 @@ export function OnboardingView({ api, onAuthenticated }) {
     const switchToSignup = () => {
         setView("signup");
         setStep(1);
+        setPassword("");
         setFieldErrors({});
         setFormError("");
     };
 
-    // Returning-user profile lookup screen
+    // Ownership verification screen when Google Sign-In matches an existing email/password account
+    if (pendingGoogleLink) {
+        return (
+            <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 sm:p-8">
+                <div className="w-full max-w-4xl rounded-2xl border border-slate-200 bg-white shadow-sm p-3 grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    <main className="flex flex-col justify-center px-6 py-8 sm:px-10 sm:py-12">
+                        <div className="w-full max-w-sm mx-auto">
+                            <p className="text-center text-2xl font-semibold tracking-tight text-forest-600">
+                                ScrollShift
+                            </p>
+
+                            <h1 className="mt-6 text-xl sm:text-[20px] font-semibold tracking-tight text-slate-900">
+                                Verify account ownership
+                            </h1>
+                            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                                An account already exists for{" "}
+                                <span className="font-medium text-slate-900">
+                                    {pendingGoogleLink.email}
+                                </span>
+                                . Enter your ScrollShift password once to link your Google account
+                                and Calendar.
+                            </p>
+
+                            {formError && (
+                                <div
+                                    role="alert"
+                                    className="mt-5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700"
+                                >
+                                    {formError}
+                                </div>
+                            )}
+
+                            <form
+                                onSubmit={handleConfirmGoogleLink}
+                                noValidate
+                                className="mt-6 space-y-5"
+                            >
+                                <div>
+                                    <label
+                                        htmlFor="link-password"
+                                        className="block text-sm font-medium text-slate-800 mb-1.5"
+                                    >
+                                        ScrollShift Password
+                                    </label>
+                                    <input
+                                        id="link-password"
+                                        type="password"
+                                        autoComplete="current-password"
+                                        value={linkPassword}
+                                        onChange={(e) => {
+                                            setLinkPassword(e.target.value);
+                                            clearFieldError("linkPassword");
+                                        }}
+                                        aria-invalid={Boolean(fieldErrors.linkPassword)}
+                                        aria-describedby={
+                                            fieldErrors.linkPassword
+                                                ? "link-password-error"
+                                                : undefined
+                                        }
+                                        placeholder="Enter your existing password"
+                                        className={`${INPUT_BASE_CLASS} ${
+                                            fieldErrors.linkPassword
+                                                ? INPUT_ERROR_CLASS
+                                                : INPUT_NORMAL_CLASS
+                                        }`}
+                                    />
+                                    {fieldErrors.linkPassword && (
+                                        <p
+                                            id="link-password-error"
+                                            role="alert"
+                                            className="mt-1.5 text-xs text-red-600"
+                                        >
+                                            {fieldErrors.linkPassword}
+                                        </p>
+                                    )}
+                                </div>
+
+                                <div className="space-y-2.5">
+                                    <button
+                                        type="submit"
+                                        disabled={submitting}
+                                        className="w-full rounded-lg bg-forest-800 px-5 py-2.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-forest-900 active:bg-forest-1000 disabled:opacity-50 disabled:cursor-not-allowed"
+                                    >
+                                        {submitting ? "Verifying..." : "Verify & link account"}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={submitting}
+                                        onClick={() => {
+                                            setLinkPassword("");
+                                            setFormError("");
+                                            setFieldErrors({});
+                                            if (typeof onClearPendingGoogleLink === "function") {
+                                                onClearPendingGoogleLink();
+                                            }
+                                        }}
+                                        className="w-full rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-700 transition-colors duration-150 hover:bg-slate-50 disabled:opacity-50"
+                                    >
+                                        Cancel
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </main>
+
+                    <BrandPanel />
+                </div>
+            </div>
+        );
+    }
+
+    // Returning-user login screen
     if (view === "login") {
         return (
             <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 sm:p-8">
@@ -246,7 +541,7 @@ export function OnboardingView({ api, onAuthenticated }) {
                             Welcome back!
                         </h1>
                         <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                            Enter the email address associated with your ScrollShift profile
+                            Sign in with your email and password, or continue with Google
                         </p>
 
                         {formError && (
@@ -258,7 +553,7 @@ export function OnboardingView({ api, onAuthenticated }) {
                             </div>
                         )}
 
-                        <form onSubmit={handleLoginSubmit} noValidate className="mt-8 space-y-5">
+                        <form onSubmit={handleLoginSubmit} noValidate className="mt-6 space-y-4">
                             <div>
                                 <label
                                     htmlFor="login-email"
@@ -295,14 +590,68 @@ export function OnboardingView({ api, onAuthenticated }) {
                                 )}
                             </div>
 
+                            <div>
+                                <label
+                                    htmlFor="login-password"
+                                    className="block text-sm font-medium text-slate-800 mb-1.5"
+                                >
+                                    Password
+                                </label>
+                                <input
+                                    id="login-password"
+                                    type="password"
+                                    autoComplete="current-password"
+                                    value={password}
+                                    onChange={(e) => {
+                                        setPassword(e.target.value);
+                                        clearFieldError("password");
+                                    }}
+                                    aria-invalid={Boolean(fieldErrors.password)}
+                                    aria-describedby={
+                                        fieldErrors.password ? "login-password-error" : undefined
+                                    }
+                                    placeholder="Enter your password"
+                                    className={`${INPUT_BASE_CLASS} ${
+                                        fieldErrors.password
+                                            ? INPUT_ERROR_CLASS
+                                            : INPUT_NORMAL_CLASS
+                                    }`}
+                                />
+                                {fieldErrors.password && (
+                                    <p
+                                        id="login-password-error"
+                                        role="alert"
+                                        className="mt-1.5 text-xs text-red-600"
+                                    >
+                                        {fieldErrors.password}
+                                    </p>
+                                )}
+                            </div>
+
                             <button
                                 type="submit"
-                                disabled={submitting}
+                                disabled={submitting || googleLoading}
                                 className="w-full rounded-lg bg-forest-800 px-5 py-2.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-forest-900 active:bg-forest-1000 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
-                                {submitting ? "Loading profile..." : "Log in"}
+                                {submitting ? "Signing in..." : "Log in"}
                             </button>
                         </form>
+
+                        <div className="my-5 flex items-center gap-3">
+                            <div className="h-px flex-1 bg-slate-200" />
+                            <span className="text-xs font-medium text-slate-400">or</span>
+                            <div className="h-px flex-1 bg-slate-200" />
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={handleContinueWithGoogle}
+                            disabled={submitting || googleLoading}
+                            className="w-full inline-flex items-center justify-center gap-2.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors duration-150 hover:bg-slate-50 hover:border-slate-400 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                            <GoogleIcon />
+                            <span>{googleLoading ? "Connecting to Google..." : "Continue with Google"}</span>
+                        </button>
 
                         <p className="mt-6 text-center text-sm text-slate-600">
                             New to ScrollShift?{" "}
@@ -352,7 +701,7 @@ export function OnboardingView({ api, onAuthenticated }) {
                             </div>
                         )}
 
-                        <form onSubmit={handleStep1Continue} noValidate className="mt-8 space-y-5">
+                        <form onSubmit={handleStep1Continue} noValidate className="mt-6 space-y-4">
                             <div>
                                 <label
                                     htmlFor="signup-email"
@@ -385,6 +734,44 @@ export function OnboardingView({ api, onAuthenticated }) {
                                         className="mt-1.5 text-xs text-red-600"
                                     >
                                         {fieldErrors.email}
+                                    </p>
+                                )}
+                            </div>
+
+                            <div>
+                                <label
+                                    htmlFor="signup-password"
+                                    className="block text-sm font-medium text-slate-800 mb-1.5"
+                                >
+                                    Password
+                                </label>
+                                <input
+                                    id="signup-password"
+                                    type="password"
+                                    autoComplete="new-password"
+                                    value={password}
+                                    onChange={(e) => {
+                                        setPassword(e.target.value);
+                                        clearFieldError("password");
+                                    }}
+                                    aria-invalid={Boolean(fieldErrors.password)}
+                                    aria-describedby={
+                                        fieldErrors.password ? "signup-password-error" : undefined
+                                    }
+                                    placeholder="At least 8 characters"
+                                    className={`${INPUT_BASE_CLASS} ${
+                                        fieldErrors.password
+                                            ? INPUT_ERROR_CLASS
+                                            : INPUT_NORMAL_CLASS
+                                    }`}
+                                />
+                                {fieldErrors.password && (
+                                    <p
+                                        id="signup-password-error"
+                                        role="alert"
+                                        className="mt-1.5 text-xs text-red-600"
+                                    >
+                                        {fieldErrors.password}
                                     </p>
                                 )}
                             </div>
@@ -432,12 +819,28 @@ export function OnboardingView({ api, onAuthenticated }) {
 
                             <button
                                 type="submit"
-                                disabled={submitting}
+                                disabled={submitting || googleLoading}
                                 className="w-full rounded-lg bg-forest-800 px-5 py-2.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-forest-900 active:bg-forest-1000 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
-                                {submitting ? "Checking..." : "Continue"}
+                                {submitting ? "Creating account..." : "Continue"}
                             </button>
                         </form>
+
+                        <div className="my-5 flex items-center gap-3">
+                            <div className="h-px flex-1 bg-slate-200" />
+                            <span className="text-xs font-medium text-slate-400">or</span>
+                            <div className="h-px flex-1 bg-slate-200" />
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={handleContinueWithGoogle}
+                            disabled={submitting || googleLoading}
+                            className="w-full inline-flex items-center justify-center gap-2.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors duration-150 hover:bg-slate-50 hover:border-slate-400 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                            <GoogleIcon />
+                            <span>{googleLoading ? "Connecting to Google..." : "Continue with Google"}</span>
+                        </button>
 
                         <p className="mt-6 text-center text-sm text-slate-600">
                             Already a user?{" "}
@@ -485,7 +888,7 @@ export function OnboardingView({ api, onAuthenticated }) {
                                         setTargetDomain(e.target.value);
                                         clearFieldError("customDomain");
                                     }}
-                                    className={`${INPUT_BASE_CLASS} ${INPUT_NORMAL_CLASS}`}
+                                    className={`${INPUT_BASE_CLASS} ${SELECT_NORMAL_CLASS}`}
                                 >
                                     {PROGRAMMING_DOMAINS.map((domain) => (
                                         <option key={domain} value={domain}>

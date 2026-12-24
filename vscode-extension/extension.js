@@ -124,33 +124,106 @@ async function activate(context) {
         }
     });
 
+    const connectWithPairingCode = async (rawCode) => {
+        const backendUrl = getBackendUrl();
+        const res = await fetch(`${backendUrl}/api/users/companion-exchange`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ code: rawCode.trim() })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.user?.userId) {
+            throw new Error(
+                data?.error?.message || "Pairing code is invalid or expired. Generate a new code from your ScrollShift Profile page."
+            );
+        }
+        await context.globalState.update(USER_ID_STATE_KEY, data.user.userId);
+        updateStatusBar();
+        vscode.window.showInformationMessage(
+            `ScrollShift T3 tracking linked to ${data.user.email}.`
+        );
+    };
+
+    const connectWithEmailPassword = async () => {
+        const email = await vscode.window.showInputBox({
+            prompt: "Enter your ScrollShift account email",
+            placeHolder: "student@example.com",
+            ignoreFocusOut: true
+        });
+        if (!email || !email.trim()) {
+            return;
+        }
+        const password = await vscode.window.showInputBox({
+            prompt: "Enter your ScrollShift account password",
+            password: true,
+            ignoreFocusOut: true
+        });
+        if (!password) {
+            return;
+        }
+
+        const backendUrl = getBackendUrl();
+        const res = await fetch(`${backendUrl}/api/users/login`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                email: email.trim(),
+                password
+            })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.user?.userId) {
+            throw new Error(data?.error?.message || "Invalid email or password.");
+        }
+        await context.globalState.update(USER_ID_STATE_KEY, data.user.userId);
+        updateStatusBar();
+        vscode.window.showInformationMessage(
+            `ScrollShift T3 tracking linked to ${data.user.email}.`
+        );
+    };
+
     context.subscriptions.push(
         vscode.commands.registerCommand("scrollshift.connectAccount", async () => {
-            const email = await vscode.window.showInputBox({
-                prompt: "Enter your ScrollShift account email",
-                placeHolder: "student@example.com",
-                ignoreFocusOut: true
-            });
-            if (!email || !email.trim()) {
+            const choice = await vscode.window.showQuickPick(
+                [
+                    {
+                        label: "$(key) Connect with pairing code (recommended)",
+                        description: "Works for Google Sign-In and email accounts",
+                        method: "pairing_code"
+                    },
+                    {
+                        label: "$(mail) Sign in with email & password",
+                        description: "For accounts with a ScrollShift password",
+                        method: "email_password"
+                    }
+                ],
+                {
+                    placeHolder: "Choose how to authenticate your ScrollShift account",
+                    ignoreFocusOut: true
+                }
+            );
+            if (!choice) {
                 return;
             }
-            const backendUrl = getBackendUrl();
+
             try {
-                const res = await fetch(
-                    `${backendUrl}/api/users/lookup?email=${encodeURIComponent(email.trim())}`
-                );
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok || !data?.user?.userId) {
-                    vscode.window.showErrorMessage(
-                        data?.error?.message || "Could not find a ScrollShift account for that email."
-                    );
-                    return;
+                if (choice.method === "pairing_code") {
+                    const code = await vscode.window.showInputBox({
+                        prompt: "Enter the single-use pairing code from your ScrollShift Profile page",
+                        placeHolder: "ABCD-EFGH",
+                        ignoreFocusOut: true
+                    });
+                    if (!code || !code.trim()) {
+                        return;
+                    }
+                    await connectWithPairingCode(code);
+                } else {
+                    await connectWithEmailPassword();
                 }
-                await context.globalState.update(USER_ID_STATE_KEY, data.user.userId);
-                updateStatusBar();
-                vscode.window.showInformationMessage(
-                    `ScrollShift T3 tracking linked to ${data.user.email}.`
-                );
             } catch (err) {
                 vscode.window.showErrorMessage(`ScrollShift connection failed: ${err.message}`);
             }
@@ -168,11 +241,15 @@ async function activate(context) {
             async handleUri(uri) {
                 if (uri.path === "/connect") {
                     const params = new URLSearchParams(uri.query);
-                    const userId = params.get("userId");
-                    if (userId) {
-                        await context.globalState.update(USER_ID_STATE_KEY, userId.trim());
-                        updateStatusBar();
-                        vscode.window.showInformationMessage("ScrollShift T3 tracking connected.");
+                    const code = params.get("code");
+                    if (code && code.trim()) {
+                        try {
+                            await connectWithPairingCode(code);
+                        } catch (err) {
+                            vscode.window.showErrorMessage(
+                                `ScrollShift pairing failed: ${err.message}`
+                            );
+                        }
                     }
                 }
             }
