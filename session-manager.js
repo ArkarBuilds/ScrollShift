@@ -15,7 +15,7 @@
 
 const SESSION_CONFIG = Object.freeze({
     // A new session starts if the user has been away from ALL targeted feeds longer than this.
-    INACTIVITY_LIMIT_MS: 10 * 60 * 1000,
+    INACTIVITY_LIMIT_MS: 1 * 60 * 1000,
     // A new session starts on the next feed entry once the session is this old (measured from startedAt).
     MAX_SESSION_DURATION_MS: 60 * 60 * 1000,
     // How often a visible feed tab reports that it is still active.

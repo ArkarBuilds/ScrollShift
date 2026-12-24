@@ -13,7 +13,7 @@ export function BrandPanel() {
                 <filter id="scrollshift-brand-grain">
                     <feTurbulence
                         type="fractalNoise"
-                        baseFrequency="0.85"
+                        baseFrequency="0.85"    
                         numOctaves="4"
                         stitchTiles="stitch"
                     />
