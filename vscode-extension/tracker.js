@@ -35,7 +35,7 @@ function createT3ActivityTracker({
         }
         if (sessionStartedAt === null) {
             sessionStartedAt = now;
-        }
+        } 
         lastActivityAt = now;
         lastTickAt = now;
         return getState();

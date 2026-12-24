@@ -59,15 +59,20 @@ const postTaskActionBodySchema = z.object({
     justificationText: z.string().trim().max(1000).nullable().optional()
 });
 
-export function createTaskRoutes({ db, taskGenerationService, answerEvaluationService = null }) {
+export function createTaskRoutes({
+    db,
+    taskGenerationService,
+    answerEvaluationService = null,
+    nowFn
+}) {
     const router = Router();
     const controller = createTaskController({
         db,
         taskGenerationService,
         answerEvaluationService
     });
-    const requireUserForRead = createUserContextMiddleware({ db, allowQuery: true });
-    const requireUserForWrite = createUserContextMiddleware({ db, allowBody: true });
+    const requireUserForRead = createUserContextMiddleware({ db, allowQuery: true, nowFn });
+    const requireUserForWrite = createUserContextMiddleware({ db, allowBody: true, nowFn });
 
     router.post(
         "/generate",

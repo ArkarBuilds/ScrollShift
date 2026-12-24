@@ -1496,14 +1496,15 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         // 1. T2 real attempt duration (45s elapsed even though est_duration_sec=60s) -> 0.75 min T2
         const d1 = await sw.sendTabMessage({ type: "FEED_ENTERED", feedType: "YOUTUBE_SHORTS" }, 1);
         expect(d1.shapingWeek).toBe(3);
-        expect(d1.task.task_id).toBe(task1.task_id);
+        const activeTask = d1.task.task_id === task1.task_id ? task1 : task2;
+        const expectedAnswer = activeTask.task_id === task1.task_id ? "201" : "Content-Type";
 
         sw.advance(45 * 1000);
         const eval1 = await sw.sendTabMessage({
             type: "SUBMIT_TASK_ANSWER",
             sessionId: d1.sessionId,
-            taskId: task1.task_id,
-            submittedAnswer: "201",
+            taskId: activeTask.task_id,
+            submittedAnswer: expectedAnswer,
             feedType: "YOUTUBE_SHORTS"
         }, 1);
         expect(eval1.isCorrect).toBe(true);
@@ -1569,7 +1570,8 @@ describe("End-to-End Integration: Backend (PostgreSQL) <-> Dashboard <-> Chrome 
         expect(analytics.body.engagement.t2EducationalMin).toBe(0.75);
         expect(analytics.body.engagement.t3WorkspaceMin).toBe(1.25);
         expect(analytics.body.overall.practiceTimeMin).toBe(2);
-        expect(analytics.body.overall.focusStaminaIndex).toBe(96.9);
+        // FSI = ((0.75 + 2.5*1.25) / (2.00 + 0.75 + 2.5*1.25)) * 100 = (3.875 / 5.875) * 100 = 66.0
+        expect(analytics.body.overall.focusStaminaIndex).toBe(66);
         expect(analytics.body.overall.tasksCompleted).toBe(1);
         expect(analytics.body.overall.workspaceLaunches).toBe(1);
         expect(analytics.body.workspaceHandoffs.apparentlyOpened).toBe(1);

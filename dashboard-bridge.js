@@ -35,7 +35,7 @@
         });
     }
 
-    window.addEventListener("message", (event) => {
+    function handleDashboardMessage(event) {
         if (event.source !== window || event.origin !== window.location.origin) {
             return;
         }
@@ -47,137 +47,96 @@
 
         const requestId = msg.requestId || null;
 
-        if (msg.type === "EXTENSION_PING") {
-            chrome.runtime.sendMessage({ type: "GET_EXTENSION_STATUS" }, (response) => {
-                if (chrome.runtime.lastError) {
+        function sendToExtension(message, fallbackResponse) {
+            if (!chrome.runtime?.id) {
+                window.removeEventListener("message", handleDashboardMessage);
+                if (requestId) {
                     postToDashboard({
                         type: "EXTENSION_RESPONSE",
                         requestId,
                         ok: false,
-                        error: chrome.runtime.lastError.message
+                        error: "Extension context invalidated."
                     });
-                    return;
                 }
-                postToDashboard({
-                    type: "EXTENSION_RESPONSE",
-                    requestId,
-                    ...(response || { ok: true, connected: false })
+                return;
+            }
+
+            try {
+                chrome.runtime.sendMessage(message, (response) => {
+                    if (chrome.runtime.lastError) {
+                        postToDashboard({
+                            type: "EXTENSION_RESPONSE",
+                            requestId,
+                            ok: false,
+                            error: chrome.runtime.lastError.message
+                        });
+                        return;
+                    }
+                    postToDashboard({
+                        type: "EXTENSION_RESPONSE",
+                        requestId,
+                        ...(response || fallbackResponse)
+                    });
                 });
-            });
+            } catch (error) {
+                window.removeEventListener("message", handleDashboardMessage);
+                if (requestId) {
+                    postToDashboard({
+                        type: "EXTENSION_RESPONSE",
+                        requestId,
+                        ok: false,
+                        error: error?.message || "Extension context invalidated."
+                    });
+                }
+            }
+        }
+
+        if (msg.type === "EXTENSION_PING") {
+            sendToExtension({ type: "GET_EXTENSION_STATUS" }, { ok: true, connected: false });
             return;
         }
 
         if (msg.type === "EXTENSION_CONNECT" || msg.type === "EXTENSION_SYNC_USER") {
-            chrome.runtime.sendMessage(
+            sendToExtension(
                 {
                     type: "CONFIGURE_SYNC",
                     backendUrl: msg.backendUrl,
                     userId: msg.userId
                 },
-                (response) => {
-                    if (chrome.runtime.lastError) {
-                        postToDashboard({
-                            type: "EXTENSION_RESPONSE",
-                            requestId,
-                            ok: false,
-                            error: chrome.runtime.lastError.message
-                        });
-                        return;
-                    }
-                    postToDashboard({
-                        type: "EXTENSION_RESPONSE",
-                        requestId,
-                        ...(response || { ok: false, error: "No response from extension." })
-                    });
-                }
+                { ok: false, error: "No response from extension." }
             );
             return;
         }
 
         if (msg.type === "EXTENSION_DISCONNECT") {
-            chrome.runtime.sendMessage({ type: "DISCONNECT_SYNC" }, (response) => {
-                if (chrome.runtime.lastError) {
-                    postToDashboard({
-                        type: "EXTENSION_RESPONSE",
-                        requestId,
-                        ok: false,
-                        error: chrome.runtime.lastError.message
-                    });
-                    return;
-                }
-                postToDashboard({
-                    type: "EXTENSION_RESPONSE",
-                    requestId,
-                    ...(response || { ok: true, connected: false })
-                });
-            });
+            sendToExtension({ type: "DISCONNECT_SYNC" }, { ok: true, connected: false });
             return;
         }
 
         if (msg.type === "EXTENSION_TASK_STATUS_UPDATED") {
-            chrome.runtime.sendMessage(
+            sendToExtension(
                 {
                     type: "TASK_STATUS_UPDATED",
                     taskId: msg.taskId,
                     status: msg.status
                 },
-                (response) => {
-                    if (chrome.runtime.lastError) {
-                        postToDashboard({
-                            type: "EXTENSION_RESPONSE",
-                            requestId,
-                            ok: false,
-                            error: chrome.runtime.lastError.message
-                        });
-                        return;
-                    }
-                    postToDashboard({
-                        type: "EXTENSION_RESPONSE",
-                        requestId,
-                        ...(response || { ok: true })
-                    });
-                }
+                { ok: true }
             );
             return;
         }
 
         if (msg.type === "EXTENSION_SCHEDULE_UPDATED") {
-            chrome.runtime.sendMessage({ type: "SYNC_SCHEDULE_NOW" }, (response) => {
-                if (chrome.runtime.lastError) {
-                    postToDashboard({
-                        type: "EXTENSION_RESPONSE",
-                        requestId,
-                        ok: false,
-                        error: chrome.runtime.lastError.message
-                    });
-                    return;
-                }
-                postToDashboard({
-                    type: "EXTENSION_RESPONSE",
-                    requestId,
-                    ...(response || { ok: true })
-                });
-            });
+            sendToExtension({ type: "SYNC_SCHEDULE_NOW" }, { ok: true });
             return;
         }
 
         if (msg.type === "EXTENSION_SYNC_NOW") {
-            chrome.runtime.sendMessage({ type: "SYNC_TASKS_NOW" }, (response) => {
-                if (chrome.runtime.lastError) {
-                    postToDashboard({
-                        type: "EXTENSION_RESPONSE",
-                        requestId,
-                        ok: false,
-                        error: chrome.runtime.lastError.message
-                    });
-                    return;
-                }
-                postToDashboard({
-                    type: "EXTENSION_RESPONSE",
-                    requestId,
-                    ...(response || { ok: false, error: "No response from extension." })
-                });
-            });
+            sendToExtension(
+                { type: "SYNC_TASKS_NOW" },
+                { ok: false, error: "No response from extension." }
+            );
         }
-    });
+    }
+
+    window.addEventListener("message", handleDashboardMessage);
 })();

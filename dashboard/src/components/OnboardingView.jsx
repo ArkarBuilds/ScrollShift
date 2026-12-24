@@ -11,11 +11,11 @@ import { StepProgress } from "./onboarding/StepProgress.jsx";
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const INPUT_BASE_CLASS =
-    "w-full rounded-lg border bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 focus:outline-none focus:ring-2";
+    "w-full rounded-lg border bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none focus:outline-none focus:ring-0";
 const INPUT_NORMAL_CLASS =
-    "border-slate-300 focus:border-forest-500 focus:ring-forest-500/10";
+    "border-slate-300 hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40";
 const INPUT_ERROR_CLASS =
-    "border-red-500 focus:border-red-500 focus:ring-red-500/10";
+    "border-red-500 focus:border-red-600";
 
 export function OnboardingView({ api, onAuthenticated }) {
     const [view, setView] = useState("signup"); // "signup" | "login"

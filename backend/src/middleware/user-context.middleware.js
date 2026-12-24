@@ -14,7 +14,14 @@ const uuidSchema = z.string().uuid();
  *   where allowed for browser redirect flows) and verifies the UUID exists in `users`.
  * - Never treats a Google account as a replacement for an application `user_id`.
  */
-export function createUserContextMiddleware({ db, allowQuery = false, allowBody = false }) {
+export function createUserContextMiddleware({
+    db,
+    allowQuery = false,
+    allowBody = false,
+    nowFn
+}) {
+    const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
+
     return async (req, res, next) => {
         try {
             const candidateUserId =
@@ -45,7 +52,7 @@ export function createUserContextMiddleware({ db, allowQuery = false, allowBody 
                 );
             }
 
-            const user = await findUserById(db, parsed.data);
+            const user = await findUserById(db, parsed.data, { now: getNow() });
             if (!user) {
                 return next(
                     new AppError("Application user not found", {

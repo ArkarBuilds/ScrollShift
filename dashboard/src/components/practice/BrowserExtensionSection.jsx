@@ -370,7 +370,7 @@ export function BrowserExtensionSection({ user, onSynced }) {
                                 value={manualId}
                                 onChange={(e) => setManualId(e.target.value)}
                                 placeholder="Optional: paste Extension ID from chrome://extensions"
-                                className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 hover:border-slate-400 focus:border-forest-600 focus:outline-none"
+                                className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40 focus:outline-none focus:ring-0"
                             />
                             <button
                                 type="submit"

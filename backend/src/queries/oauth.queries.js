@@ -1,15 +1,17 @@
+import { syncUserShapingWeek } from "./user.queries.js";
+
 /**
  * Database queries for application user lookup and encrypted OAuth credentials.
  */
 
-export async function findUserById(db, userId) {
+export async function findUserById(db, userId, options = {}) {
     const result = await db.query(
-        `SELECT user_id, email, stamina_baseline_sec, current_shaping_week, created_at
+        `SELECT user_id, email, stamina_baseline_sec, current_shaping_week, progression_started_at, created_at
          FROM users
          WHERE user_id = $1`,
         [userId]
     );
-    return result.rows[0] || null;
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
 }
 
 export async function getOAuthCredentialsByUserId(db, userId) {

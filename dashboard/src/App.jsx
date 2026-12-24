@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { api as defaultApi, getApiBaseUrl } from "./api/client.js";
 import { OnboardingView } from "./components/OnboardingView.jsx";
 import { TopNav } from "./components/TopNav.jsx";
@@ -122,6 +122,31 @@ export default function App({ api = defaultApi } = {}) {
         return () => clearTimeout(timer);
     }, [banner]);
 
+    const handleUserProgressionSynced = useCallback((statusRes) => {
+        const nextWeek = Number(statusRes?.shapingWeek);
+        if (!Number.isFinite(nextWeek)) {
+            return;
+        }
+        const normalizedWeek = Math.min(4, Math.max(1, Math.trunc(nextWeek)));
+        setUser((prev) => {
+            if (!prev) {
+                return prev;
+            }
+            const nextProfile = statusRes?.shapingWeekProfile || prev.shapingWeekProfile;
+            if (
+                prev.currentShapingWeek === normalizedWeek &&
+                prev.shapingWeekProfile?.label === nextProfile?.label
+            ) {
+                return prev;
+            }
+            return {
+                ...prev,
+                currentShapingWeek: normalizedWeek,
+                shapingWeekProfile: nextProfile
+            };
+        });
+    }, []);
+
     if (loadingProfile) {
         return (
             <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
@@ -181,6 +206,7 @@ export default function App({ api = defaultApi } = {}) {
                         user={user}
                         refreshSignal={taskRefreshSignal}
                         onNavigate={setActiveView}
+                        onUserProgressionSynced={handleUserProgressionSynced}
                     />
                 )}
 

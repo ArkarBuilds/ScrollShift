@@ -5,6 +5,26 @@ import { StatusMessage } from "./StatusMessage.jsx";
 
 const TARGET_EXERCISE_BUFFER = 6;
 
+const SHAPING_WEEK_LABELS = {
+    1: "Low-Friction Introduction",
+    2: "Increased Engagement",
+    3: "Stronger Intentionality",
+    4: "Productive Workspace Transition"
+};
+
+function resolveProgressionStage(status, user) {
+    const rawWeek = Number(status?.shapingWeek ?? user?.currentShapingWeek);
+    const week = Number.isFinite(rawWeek) ? Math.min(4, Math.max(1, Math.trunc(rawWeek))) : 1;
+    const label =
+        status?.shapingWeekLabel ||
+        status?.shapingWeekProfile?.label ||
+        (Number(user?.shapingWeekProfile?.week) === week ? user?.shapingWeekProfile?.label : null) ||
+        SHAPING_WEEK_LABELS[week] ||
+        SHAPING_WEEK_LABELS[1];
+
+    return { week, label };
+}
+
 function formatPracticeTime(totalMin) {
     const rounded = Math.round((Number(totalMin) || 0) * 10) / 10;
     if (rounded <= 0) return "0 min";
@@ -16,7 +36,7 @@ function formatPracticeTime(totalMin) {
     return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} min`;
 }
 
-export function TaskStatusPanel({ api, user, refreshSignal }) {
+export function TaskStatusPanel({ api, user, refreshSignal, onUserProgressionSynced }) {
     const [status, setStatus] = useState(null);
     const [tasks, setTasks] = useState([]);
     const [analytics, setAnalytics] = useState(null);
@@ -87,6 +107,9 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
                 setStatus(refreshed.statusRes);
                 setTasks(refreshed.collection);
                 setAnalytics(refreshed.analyticsRes);
+                if (typeof onUserProgressionSynced === "function" && refreshed.statusRes?.shapingWeek) {
+                    onUserProgressionSynced(refreshed.statusRes);
+                }
 
                 const availableAfter = Number(refreshed.statusRes?.counts?.available) || 0;
                 if (res?.generatedCount > 0 || (res?.status === "already_in_progress" && availableAfter > 0)) {
@@ -122,6 +145,9 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
                 setStatus(statusRes);
                 setTasks(collection);
                 setAnalytics(analyticsRes);
+                if (typeof onUserProgressionSynced === "function" && statusRes?.shapingWeek) {
+                    onUserProgressionSynced(statusRes);
+                }
                 setLoading(false);
 
                 const availableCount = Number(statusRes?.counts?.available) || 0;
@@ -250,7 +276,7 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
     const practiceMinutes =
         (Number(analytics?.engagement?.t2EducationalMin) || 0) +
         (Number(analytics?.engagement?.t3WorkspaceMin) || 0);
-    const currentWeek = Number(status?.shapingWeek || user.currentShapingWeek) || 1;
+    const { week: currentWeek, label: currentWeekLabel } = resolveProgressionStage(status, user);
 
     if (loading) {
         return (
@@ -339,8 +365,11 @@ export function TaskStatusPanel({ api, user, refreshSignal }) {
                     <p className="mt-2 text-2xl font-semibold text-slate-900 tabular-nums">
                         Week {currentWeek}
                     </p>
-                    <p className="mt-1 text-xs text-slate-500 truncate">
-                        {status?.shapingWeekLabel || "Low-Friction Introduction"}
+                    <p
+                        className="mt-1 text-xs text-slate-500 truncate"
+                        title={currentWeekLabel}
+                    >
+                        {currentWeekLabel}
                     </p>
                 </div>
             </section>

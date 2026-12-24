@@ -93,9 +93,12 @@ function getLocalDayKey(timestamp, timeZone) {
 }
 
 function computeFsi(t1, t2, t3) {
-    const total = t1 + t2 + t3;
-    if (total <= 0) return null;
-    return Number((((1.0 * t2 + 2.5 * t3) / total) * 100).toFixed(1));
+    const weightedFocus = t2 + 2.5 * t3;
+    const denominator = t1 + weightedFocus;
+    if (denominator <= 0) return null;
+    const raw = (weightedFocus / denominator) * 100;
+    const clamped = Math.min(100, Math.max(0, raw));
+    return Number(clamped.toFixed(1));
 }
 
 function computeRate(numerator, denominator) {
@@ -185,8 +188,8 @@ function buildBuckets({ range, todayKey, earliestActivityKey }) {
  * Computes real behavioural analytics from PostgreSQL telemetry & task data.
  * Never invents metrics: returns `hasData: false` and `null` ratios when insufficient data exists.
  *
- * Focus Stamina Index (CP1 Section 3.8.2):
- *   FSI = ((1.0 * T2 + 2.5 * T3) / (T1 + T2 + T3)) * 100
+ * Focus Stamina Index:
+ *   FSI = ((T2 + 2.5 * T3) / (T1 + T2 + 2.5 * T3)) * 100
  */
 export function createAnalyticsService({
     nowFn = () => new Date(),

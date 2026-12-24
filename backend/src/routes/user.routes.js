@@ -42,11 +42,11 @@ const lookupQuerySchema = z.object({
     email: z.string().trim().email("Valid email query parameter is required")
 });
 
-export function createUserRoutes({ db, taskGenerationService = null }) {
+export function createUserRoutes({ db, taskGenerationService = null, nowFn }) {
     const router = Router();
-    const controller = createUserController({ db, taskGenerationService });
-    const requireUserForGet = createUserContextMiddleware({ db, allowQuery: true });
-    const requireUserForUpdate = createUserContextMiddleware({ db, allowBody: true });
+    const controller = createUserController({ db, taskGenerationService, nowFn });
+    const requireUserForGet = createUserContextMiddleware({ db, allowQuery: true, nowFn });
+    const requireUserForUpdate = createUserContextMiddleware({ db, allowBody: true, nowFn });
 
     router.post("/onboard", validateRequest({ body: onboardBodySchema }), controller.onboardUser);
     router.get("/lookup", validateRequest({ query: lookupQuerySchema }), controller.lookupUserByEmail);

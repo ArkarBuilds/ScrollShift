@@ -1,3 +1,5 @@
+import { normalizeShapingWeek, resolveAutomaticShapingWeek } from "../config/shaping-weeks.js";
+
 /**
  * Database queries for user onboarding, profile retrieval, and learning goal updates.
  */
@@ -5,29 +7,82 @@
 const USER_PROFILE_COLUMNS = `
     user_id, email, display_name, target_domain, skill_level, learning_objective,
     preferred_task_types, preferred_task_duration_sec, wake_up_time, timezone,
-    stamina_baseline_sec, current_shaping_week, selected_calendar_ids,
+    stamina_baseline_sec, current_shaping_week, progression_started_at, selected_calendar_ids,
     preferred_workspace_uri, onboarding_completed, last_task_generation_at,
     last_task_generation_error, created_at, updated_at
 `;
 
-export async function getUserProfileById(db, userId) {
+function resolveNowDate(now) {
+    if (now instanceof Date) {
+        return now;
+    }
+    if (typeof now === "number" || typeof now === "string") {
+        const parsed = new Date(now);
+        if (!Number.isNaN(parsed.getTime())) {
+            return parsed;
+        }
+    }
+    return new Date();
+}
+
+/**
+ * Evaluates time-based progression from `progression_started_at` (falling back to `created_at`)
+ * and atomically persists forward-only advancement to PostgreSQL when a higher week is reached.
+ * Week 4 is permanent and never advances further or resets.
+ */
+export async function syncUserShapingWeek(db, userRow, { now } = {}) {
+    if (!userRow) {
+        return null;
+    }
+
+    const storedWeek = normalizeShapingWeek(userRow.current_shaping_week ?? 1);
+    const targetWeek = resolveAutomaticShapingWeek({
+        currentShapingWeek: storedWeek,
+        progressionStartedAt: userRow.progression_started_at,
+        createdAt: userRow.created_at,
+        now: resolveNowDate(now)
+    });
+
+    if (targetWeek <= storedWeek) {
+        return userRow;
+    }
+
+    const updated = await db.query(
+        `UPDATE users
+         SET current_shaping_week = GREATEST(current_shaping_week, $2),
+             updated_at = NOW()
+         WHERE user_id = $1
+           AND current_shaping_week < $2
+         RETURNING current_shaping_week, updated_at`,
+        [userRow.user_id, targetWeek]
+    );
+
+    const persisted = updated.rows[0];
+    return {
+        ...userRow,
+        current_shaping_week: persisted?.current_shaping_week ?? Math.max(storedWeek, targetWeek),
+        updated_at: persisted?.updated_at ?? userRow.updated_at
+    };
+}
+
+export async function getUserProfileById(db, userId, options = {}) {
     const result = await db.query(
         `SELECT ${USER_PROFILE_COLUMNS}
          FROM users
          WHERE user_id = $1`,
         [userId]
     );
-    return result.rows[0] || null;
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
 }
 
-export async function getUserProfileByEmail(db, email) {
+export async function getUserProfileByEmail(db, email, options = {}) {
     const result = await db.query(
         `SELECT ${USER_PROFILE_COLUMNS}
          FROM users
          WHERE LOWER(email) = LOWER($1)`,
         [email.trim()]
     );
-    return result.rows[0] || null;
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
 }
 
 export async function upsertOnboardedUser(
@@ -45,9 +100,10 @@ export async function upsertOnboardedUser(
         currentShapingWeek,
         staminaBaselineSec,
         preferredWorkspaceUri = null
-    }
+    },
+    options = {}
 ) {
-    const existing = await getUserProfileByEmail(db, email);
+    const existing = await getUserProfileByEmail(db, email, options);
 
     if (existing) {
         const result = await db.query(
@@ -63,6 +119,7 @@ export async function upsertOnboardedUser(
                  current_shaping_week = COALESCE($10, current_shaping_week),
                  stamina_baseline_sec = COALESCE($11, stamina_baseline_sec),
                  preferred_workspace_uri = COALESCE($12, preferred_workspace_uri),
+                 progression_started_at = COALESCE(progression_started_at, created_at, NOW()),
                  onboarding_completed = TRUE,
                  updated_at = NOW()
              WHERE user_id = $1
@@ -82,15 +139,19 @@ export async function upsertOnboardedUser(
                 preferredWorkspaceUri ?? null
             ]
         );
-        return { user: result.rows[0], isNewUser: false };
+        const syncedUser = await syncUserShapingWeek(db, result.rows[0], options);
+        return { user: syncedUser, isNewUser: false };
     }
+
+    const progressionStartedAtIso = options.now ? resolveNowDate(options.now).toISOString() : null;
 
     const result = await db.query(
         `INSERT INTO users (
             email, display_name, target_domain, skill_level, learning_objective,
             preferred_task_types, preferred_task_duration_sec, wake_up_time, timezone,
-            current_shaping_week, stamina_baseline_sec, preferred_workspace_uri, onboarding_completed
-        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, TRUE)
+            current_shaping_week, stamina_baseline_sec, preferred_workspace_uri,
+            progression_started_at, onboarding_completed
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, NOW()), TRUE)
         RETURNING ${USER_PROFILE_COLUMNS}`,
         [
             email.trim(),
@@ -104,7 +165,8 @@ export async function upsertOnboardedUser(
             timezone ?? "Asia/Kuala_Lumpur",
             currentShapingWeek ?? 1,
             staminaBaselineSec ?? 0,
-            preferredWorkspaceUri ?? null
+            preferredWorkspaceUri ?? null,
+            progressionStartedAtIso
         ]
     );
 
@@ -127,7 +189,8 @@ export async function updateUserProfile(
         staminaBaselineSec,
         preferredWorkspaceUri,
         onboardingCompleted
-    }
+    },
+    options = {}
 ) {
     const sets = [];
     const params = [userId];
@@ -159,7 +222,7 @@ export async function updateUserProfile(
     addField("onboarding_completed", onboardingCompleted);
 
     if (sets.length === 0) {
-        return getUserProfileById(db, userId);
+        return getUserProfileById(db, userId, options);
     }
 
     sets.push("updated_at = NOW()");
@@ -172,7 +235,7 @@ export async function updateUserProfile(
         params
     );
 
-    return result.rows[0] || null;
+    return syncUserShapingWeek(db, result.rows[0] || null, options);
 }
 
 export async function recordTaskGenerationRun(db, { userId, errorMessage = null, generatedAt = null }) {

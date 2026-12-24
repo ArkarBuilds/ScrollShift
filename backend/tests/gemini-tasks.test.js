@@ -546,8 +546,8 @@ describe("WP2 E + F Backend APIs — Onboarding, Task Management, Isolation, Syn
         const analytics = await request(app).get("/api/telemetry/analytics").set("x-user-id", userAId);
         expect(analytics.status).toBe(200);
         expect(analytics.body.hasData).toBe(true);
-        // FSI = ((1.0*10 + 2.5*10) / (10+10+10)) * 100 = 116.7
-        expect(analytics.body.focusStaminaIndex).toBe(116.7);
+        // FSI = ((10 + 2.5*10) / (10 + 10 + 2.5*10)) * 100 = 77.8
+        expect(analytics.body.focusStaminaIndex).toBe(77.8);
         expect(analytics.body.taskCompletionRate).toBe(100);
         expect(analytics.body.workspaceLaunchRate).toBe(100);
 

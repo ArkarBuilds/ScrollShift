@@ -27,6 +27,11 @@ export function formatUserProfile(row) {
         preferredWorkspaceUri: row.preferred_workspace_uri ?? null,
         currentShapingWeek: getShapingWeekProfile(row.current_shaping_week ?? 1).week,
         shapingWeekProfile: toClientProgressionProfile(row.current_shaping_week ?? 1),
+        progressionStartedAt: row.progression_started_at
+            ? new Date(row.progression_started_at).toISOString()
+            : row.created_at
+              ? new Date(row.created_at).toISOString()
+              : null,
         selectedCalendarIds: Array.isArray(row.selected_calendar_ids)
             ? row.selected_calendar_ids
             : null,
@@ -40,11 +45,14 @@ export function formatUserProfile(row) {
     };
 }
 
-export function createUserController({ db, taskGenerationService = null }) {
+export function createUserController({ db, taskGenerationService = null, nowFn }) {
+    const getNow = () => (typeof nowFn === "function" ? new Date(nowFn()) : undefined);
+
     return {
         async onboardUser(req, res, next) {
             try {
-                const existing = await getUserProfileByEmail(db, req.body.email);
+                const now = getNow();
+                const existing = await getUserProfileByEmail(db, req.body.email, { now });
                 if (existing) {
                     return next(
                         new AppError(
@@ -57,7 +65,7 @@ export function createUserController({ db, taskGenerationService = null }) {
                     );
                 }
 
-                const { user, isNewUser } = await upsertOnboardedUser(db, req.body);
+                const { user, isNewUser } = await upsertOnboardedUser(db, req.body, { now });
 
                 // Asynchronously prepare initial exercises after onboarding completes.
                 taskGenerationService?.triggerReplenishmentAsync(db, {
@@ -76,7 +84,7 @@ export function createUserController({ db, taskGenerationService = null }) {
 
         async lookupUserByEmail(req, res, next) {
             try {
-                const user = await getUserProfileByEmail(db, req.query.email);
+                const user = await getUserProfileByEmail(db, req.query.email, { now: getNow() });
                 if (!user) {
                     return next(
                         new AppError("No account found for that email address", {
@@ -93,7 +101,7 @@ export function createUserController({ db, taskGenerationService = null }) {
 
         async getMyProfile(req, res, next) {
             try {
-                const user = await getUserProfileById(db, req.user.userId);
+                const user = await getUserProfileById(db, req.user.userId, { now: getNow() });
                 if (!user) {
                     return next(
                         new AppError("Application user not found", {
@@ -110,7 +118,8 @@ export function createUserController({ db, taskGenerationService = null }) {
 
         async updateMyProfile(req, res, next) {
             try {
-                const previousProfile = await getUserProfileById(db, req.user.userId);
+                const now = getNow();
+                const previousProfile = await getUserProfileById(db, req.user.userId, { now });
                 if (!previousProfile) {
                     return next(
                         new AppError("Application user not found", {
@@ -120,7 +129,7 @@ export function createUserController({ db, taskGenerationService = null }) {
                     );
                 }
 
-                const updated = await updateUserProfile(db, req.user.userId, req.body);
+                const updated = await updateUserProfile(db, req.user.userId, req.body, { now });
 
                 // Invalidate stale unattempted tasks if domain changed (preserving completed history)
                 // and asynchronously replenish exercises matching the updated learning profile.

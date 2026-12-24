@@ -78,11 +78,11 @@ const workspaceLaunchBodySchema = z.object({
     returnedAt: z.string().datetime({ offset: true }).nullable().optional()
 });
 
-export function createTelemetryRoutes({ db, analyticsService }) {
+export function createTelemetryRoutes({ db, analyticsService, nowFn }) {
     const router = Router();
     const controller = createTelemetryController({ db, analyticsService });
-    const requireUserForRead = createUserContextMiddleware({ db, allowQuery: true });
-    const requireUserForWrite = createUserContextMiddleware({ db, allowBody: true });
+    const requireUserForRead = createUserContextMiddleware({ db, allowQuery: true, nowFn });
+    const requireUserForWrite = createUserContextMiddleware({ db, allowBody: true, nowFn });
 
     router.post(
         "/events",

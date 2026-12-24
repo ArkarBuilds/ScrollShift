@@ -249,7 +249,7 @@ export function ExerciseCard({ task, onSubmitAnswer }) {
                                             ? "Write the corrected code or fix..."
                                             : "Enter the expected output..."
                                     }
-                                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 placeholder:text-slate-400 placeholder:font-sans transition-colors duration-150 focus:border-forest-600 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600 resize-y disabled:bg-slate-50 disabled:text-slate-500"
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 placeholder:text-slate-400 placeholder:font-sans transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40 focus:outline-none focus:ring-0 resize-y disabled:bg-slate-50 disabled:text-slate-500"
                                 />
                             ) : (
                                 <input
@@ -262,7 +262,7 @@ export function ExerciseCard({ task, onSubmitAnswer }) {
                                     }}
                                     disabled={submitting}
                                     placeholder="Type your answer..."
-                                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 focus:border-forest-600 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600 disabled:bg-slate-50 disabled:text-slate-500"
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40 focus:outline-none focus:ring-0 disabled:bg-slate-50 disabled:text-slate-500"
                                 />
                             )}
                         </div>

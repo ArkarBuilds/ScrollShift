@@ -555,6 +555,11 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
             color: #0f172a;
             font-size: 14px;
             font-family: inherit;
+            transition: border-color 150ms ease, background-color 150ms ease;
+        }
+
+        .answer-input:hover {
+            border-color: #94a3b8;
         }
 
         .answer-input.code-input {
@@ -569,9 +574,10 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
         }
 
         .answer-input:focus {
-            outline: 2px solid #1c3b2a;
-            outline-offset: 1px;
-            border-color: #1c3b2a;
+            outline: none;
+            border-color: #278653;
+            background: rgba(241, 250, 243, 0.5);
+            box-shadow: none;
         }
 
         .feedback {

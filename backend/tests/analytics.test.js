@@ -260,8 +260,8 @@ describe("Phase 4 Behavioural Analytics API", () => {
         expect(resA.body.overall.workspaceLaunchRate).toBe(50);
 
         // Overall FSI: T1=30, T2=20, T3=10 => ((1.0*20 + 2.5*10)/60)*100 = 75.0
-        expect(resA.body.overall.focusStaminaIndex).toBe(75);
-        expect(resA.body.focusStaminaIndex).toBe(75);
+        expect(resA.body.overall.focusStaminaIndex).toBe(60);
+        expect(resA.body.focusStaminaIndex).toBe(60);
 
         // Interventions: 3 raw events, 1 deduplicated completed intervention exercise
         expect(resA.body.overall.interventions).toBe(3);
@@ -276,7 +276,7 @@ describe("Phase 4 Behavioural Analytics API", () => {
         });
         expect(resA.body.behaviouralTrend[1]).toMatchObject({
             startDate: "2026-12-23",
-            focusStaminaIndex: 116.7,
+            focusStaminaIndex: 77.8,
             workspaceLaunchRate: 100
         });
 

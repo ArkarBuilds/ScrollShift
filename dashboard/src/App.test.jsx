@@ -1227,4 +1227,89 @@ describe("ScrollShift React Dashboard", () => {
         expect(await screen.findByText("What is the time complexity of binary search?", {}, { timeout: 5000 })).toBeInTheDocument();
         expect(screen.getByText("Your next exercises are ready.")).toBeInTheDocument();
     }, 10000);
+
+    it("displays the backend progression stage week and matching description on the Practice page and syncs it to Profile", async () => {
+        const user = userEvent.setup();
+        const userId = "cf2399a8-dc31-4a89-acc9-fe2091d8df47";
+        localStorage.setItem("scrollshift_user_id", userId);
+
+        const api = createMockApi({
+            getMyProfile: vi.fn(async () => ({
+                user: {
+                    userId,
+                    email: "arkar@sunway.edu.my",
+                    displayName: "Arkar Kyaw",
+                    targetDomain: "JavaScript",
+                    skillLevel: "intermediate",
+                    learningObjective: "Master async patterns and closures",
+                    preferredTaskTypes: ["multiple_choice", "code_reading"],
+                    preferredTaskDurationSec: 30,
+                    wakeUpTime: "08:00",
+                    timezone: "Asia/Kuala_Lumpur",
+                    currentShapingWeek: 1,
+                    onboardingCompleted: true
+                }
+            })),
+            getTaskStatus: vi.fn(async () => ({
+                userId,
+                geminiConfigured: true,
+                geminiModel: "gemini-3.5-flash-lite",
+                generationActive: true,
+                shapingWeek: 4,
+                shapingWeekLabel: "Productive Workspace Transition",
+                shapingWeekProfile: {
+                    week: 4,
+                    label: "Productive Workspace Transition"
+                },
+                counts: { available: 4, consumed: 0, completed: 10, dismissed: 0, total: 14 },
+                maxAvailableBuffer: 12,
+                upcomingLearningWindows: 2,
+                lastGenerationAt: "2026-12-22T12:00:00.000Z",
+                lastGenerationError: null,
+                recentTasks: []
+            }))
+        });
+
+        render(<App api={api} />);
+        expect(await screen.findByRole("heading", { name: /Your learning, at a glance\./i })).toBeInTheDocument();
+
+        const desktopNav = screen.getByRole("navigation", { name: /Primary navigation/i });
+        await user.click(within(desktopNav).getByRole("button", { name: "Practice" }));
+
+        expect(await screen.findByRole("heading", { name: /^Your practice$/i })).toBeInTheDocument();
+        expect(screen.getByText("Progression stage")).toBeInTheDocument();
+        expect(screen.getByText("Week 4")).toBeInTheDocument();
+        expect(screen.getByText("Productive Workspace Transition")).toBeInTheDocument();
+
+        // Also verify Profile reflects the synced Week 4 progression stage
+        await user.click(screen.getByRole("button", { name: /Open profile menu/i }));
+        await user.click(screen.getByRole("menuitem", { name: /Profile/i }));
+        expect(await screen.findByText(/Week 4 · Current/i)).toBeInTheDocument();
+    });
+
+    it("falls back to the week-specific description rather than Week 1 if shapingWeekLabel is omitted", async () => {
+        const api = createMockApi({
+            getTaskStatus: vi.fn(async () => ({
+                userId: "u-week-3",
+                generationActive: true,
+                counts: { available: 2, completed: 5, dismissed: 0 },
+                upcomingLearningWindows: 1,
+                shapingWeek: 3,
+                recentTasks: []
+            })),
+            getTaskHistory: vi.fn(async () => ({ tasks: [] }))
+        });
+
+        render(
+            <TaskStatusPanel
+                api={api}
+                user={{ userId: "u-week-3", currentShapingWeek: 3 }}
+                refreshSignal={0}
+            />
+        );
+
+        expect(await screen.findByText("Week 3")).toBeInTheDocument();
+        expect(screen.getByText("Stronger Intentionality")).toBeInTheDocument();
+        expect(screen.queryByText("Low-Friction Introduction")).not.toBeInTheDocument();
+    });
 });

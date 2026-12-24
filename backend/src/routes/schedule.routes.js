@@ -44,12 +44,12 @@ const saveCalendarsBodySchema = z.object({
     calendarIds: z.array(z.string().trim().min(1)).min(1).max(25)
 });
 
-export function createScheduleRoutes({ db, scheduleSyncService }) {
+export function createScheduleRoutes({ db, scheduleSyncService, nowFn }) {
     const router = Router();
     const controller = createScheduleController({ db, scheduleSyncService });
-    const requireUserForSync = createUserContextMiddleware({ db, allowBody: true });
-    const requireUserForGet = createUserContextMiddleware({ db, allowQuery: true });
-    const requireUserForCalendarsWrite = createUserContextMiddleware({ db, allowBody: true });
+    const requireUserForSync = createUserContextMiddleware({ db, allowBody: true, nowFn });
+    const requireUserForGet = createUserContextMiddleware({ db, allowQuery: true, nowFn });
+    const requireUserForCalendarsWrite = createUserContextMiddleware({ db, allowBody: true, nowFn });
 
     router.get(
         "/calendars",

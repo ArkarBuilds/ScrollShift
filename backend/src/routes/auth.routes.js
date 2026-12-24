@@ -16,11 +16,11 @@ const callbackQuerySchema = z.object({
     error: z.string().min(1).optional()
 });
 
-export function createAuthRoutes({ db, googleOAuthService, tokenService }) {
+export function createAuthRoutes({ db, googleOAuthService, tokenService, nowFn }) {
     const router = Router();
     const controller = createAuthController({ db, googleOAuthService, tokenService });
-    const requireUserForInitiate = createUserContextMiddleware({ db, allowQuery: true });
-    const requireUserForStatus = createUserContextMiddleware({ db, allowQuery: true });
+    const requireUserForInitiate = createUserContextMiddleware({ db, allowQuery: true, nowFn });
+    const requireUserForStatus = createUserContextMiddleware({ db, allowQuery: true, nowFn });
 
     router.get(
         "/google",

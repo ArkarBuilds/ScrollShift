@@ -140,12 +140,61 @@ export const SHAPING_WEEK_PROFILES = Object.freeze({
     })
 });
 
+export const MIN_SHAPING_WEEK = 1;
+export const MAX_SHAPING_WEEK = 4;
+export const DAYS_PER_SHAPING_WEEK = 7;
+export const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
 export function normalizeShapingWeek(week = 1) {
     const numeric = Number(week);
     if (!Number.isFinite(numeric)) {
-        return 1;
+        return MIN_SHAPING_WEEK;
     }
-    return Math.min(4, Math.max(1, Math.trunc(numeric)));
+    return Math.min(MAX_SHAPING_WEEK, Math.max(MIN_SHAPING_WEEK, Math.trunc(numeric)));
+}
+
+/**
+ * Computes the expected behavioural-shaping week (1..4) from a progression start timestamp:
+ * - Days 1–7  (0 <= elapsedDays < 7):  Week 1
+ * - Days 8–14 (7 <= elapsedDays < 14): Week 2
+ * - Days 15–21 (14 <= elapsedDays < 21): Week 3
+ * - Day 22+   (elapsedDays >= 21):     Week 4 (permanent maximum; never advances past 4 or resets)
+ */
+export function computeShapingWeekFromStartDate(progressionStartedAt, now = new Date()) {
+    if (!progressionStartedAt) {
+        return MIN_SHAPING_WEEK;
+    }
+
+    const startMs =
+        progressionStartedAt instanceof Date
+            ? progressionStartedAt.getTime()
+            : Date.parse(progressionStartedAt);
+    const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
+
+    if (!Number.isFinite(startMs) || !Number.isFinite(nowMs)) {
+        return MIN_SHAPING_WEEK;
+    }
+
+    const elapsedMs = Math.max(0, nowMs - startMs);
+    const elapsedDays = Math.floor(elapsedMs / MS_PER_DAY);
+    const computedWeek = Math.floor(elapsedDays / DAYS_PER_SHAPING_WEEK) + 1;
+
+    return Math.min(MAX_SHAPING_WEEK, Math.max(MIN_SHAPING_WEEK, computedWeek));
+}
+
+/**
+ * Resolves the user's current shaping week using forward-only automatic advancement.
+ * Never downgrades a user who is already at a higher stage and permanently caps at Week 4.
+ */
+export function resolveAutomaticShapingWeek({
+    currentShapingWeek = MIN_SHAPING_WEEK,
+    progressionStartedAt = null,
+    createdAt = null,
+    now = new Date()
+} = {}) {
+    const storedWeek = normalizeShapingWeek(currentShapingWeek);
+    const computedWeek = computeShapingWeekFromStartDate(progressionStartedAt ?? createdAt, now);
+    return Math.min(MAX_SHAPING_WEEK, Math.max(storedWeek, computedWeek));
 }
 
 export function getShapingWeekProfile(week = 1) {

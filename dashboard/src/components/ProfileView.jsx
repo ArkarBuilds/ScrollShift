@@ -34,10 +34,13 @@ const PROGRESSION_STAGES = [
 ];
 
 const INPUT_CLASS =
-    "w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-600 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-forest-600";
+    "w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40 focus:outline-none focus:ring-0";
+
+const SELECT_CLASS =
+    "w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-white focus:outline-none focus:ring-0";
 
 const INPUT_ERROR_CLASS =
-    "w-full rounded-lg border border-red-500 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-red-600 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-red-600";
+    "w-full rounded-lg border border-red-500 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none focus:border-red-600 focus:outline-none focus:ring-0";
 
 function resolveDomainFields(domain) {
     const trimmed = (domain || "").trim();
@@ -323,7 +326,7 @@ export function ProfileView({ api, user, onUserUpdated }) {
                                         setSuccessMessage("");
                                         clearFieldError("customDomain");
                                     }}
-                                    className={INPUT_CLASS}
+                                    className={SELECT_CLASS}
                                 >
                                     {PROGRAMMING_DOMAINS.map((domain) => (
                                         <option key={domain} value={domain}>
@@ -378,7 +381,7 @@ export function ProfileView({ api, user, onUserUpdated }) {
                                         setPreferredDuration(e.target.value);
                                         setSuccessMessage("");
                                     }}
-                                    className={INPUT_CLASS}
+                                    className={SELECT_CLASS}
                                 >
                                     <option value="auto">Automatic (recommended)</option>
                                     {durationChoices.map((sec) => (
@@ -594,9 +597,6 @@ export function ProfileView({ api, user, onUserUpdated }) {
                                 Managed automatically as you build consistent learning habits across four weeks.
                             </p>
                         </div>
-                        <span className="text-sm font-medium text-forest-700 tabular-nums">
-                            Week {currentWeek} of 4 · {currentStage.stage}
-                        </span>
                     </div>
 
                     {/* 4-step visual progress bar */}

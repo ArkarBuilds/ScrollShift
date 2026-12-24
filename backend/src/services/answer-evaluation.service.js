@@ -241,7 +241,8 @@ export function createAnswerEvaluationService({
     geminiService,
     taskGenerationService = null,
     analyticsService = null,
-    confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD
+    confidenceThreshold = DEFAULT_CONFIDENCE_THRESHOLD,
+    nowFn = () => new Date()
 } = {}) {
     const resolvedThreshold =
         Number.isFinite(Number(confidenceThreshold)) &&
@@ -669,7 +670,7 @@ export function createAnswerEvaluationService({
         const [evaluation, attemptCount, user] = await Promise.all([
             evaluateTaskAnswer(task, submittedAnswer),
             incrementMicroTaskAttemptCount(db, { userId, taskId }),
-            getUserProfileById(db, userId)
+            getUserProfileById(db, userId, { now: nowFn() })
         ]);
         const weekProfile = getShapingWeekProfile(user?.current_shaping_week || 1);
 
@@ -761,7 +762,7 @@ export function createAnswerEvaluationService({
     ) {
         const [task, user] = await Promise.all([
             getMicroTaskByIdForUser(db, { userId, taskId }),
-            getUserProfileById(db, userId)
+            getUserProfileById(db, userId, { now: nowFn() })
         ]);
 
         if (!task) {

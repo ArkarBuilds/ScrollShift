@@ -24,30 +24,31 @@ export function createApiRouter({
     scheduleSyncService,
     taskGenerationService,
     answerEvaluationService,
-    analyticsService
+    analyticsService,
+    nowFn
 }) {
     const router = Router();
 
     router.use("/health", createHealthRoutes({ db }));
-    router.use("/users", createUserRoutes({ db, taskGenerationService }));
+    router.use("/users", createUserRoutes({ db, taskGenerationService, nowFn }));
 
     if (googleOAuthService && tokenService) {
-        router.use("/auth", createAuthRoutes({ db, googleOAuthService, tokenService }));
+        router.use("/auth", createAuthRoutes({ db, googleOAuthService, tokenService, nowFn }));
     }
 
     if (scheduleSyncService) {
-        router.use("/schedule", createScheduleRoutes({ db, scheduleSyncService }));
+        router.use("/schedule", createScheduleRoutes({ db, scheduleSyncService, nowFn }));
     }
 
     if (taskGenerationService) {
         router.use(
             "/tasks",
-            createTaskRoutes({ db, taskGenerationService, answerEvaluationService })
+            createTaskRoutes({ db, taskGenerationService, answerEvaluationService, nowFn })
         );
     }
 
     if (analyticsService) {
-        router.use("/telemetry", createTelemetryRoutes({ db, analyticsService }));
+        router.use("/telemetry", createTelemetryRoutes({ db, analyticsService, nowFn }));
     }
 
     return router;

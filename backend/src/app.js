@@ -132,7 +132,8 @@ export function createApp({
             geminiService,
             taskGenerationService,
             analyticsService,
-            confidenceThreshold: env.EVALUATION_CONFIDENCE_THRESHOLD
+            confidenceThreshold: env.EVALUATION_CONFIDENCE_THRESHOLD,
+            nowFn: nowFn ? () => new Date(nowFn()) : undefined
         });
 
     const app = express();
@@ -152,7 +153,8 @@ export function createApp({
             scheduleSyncService,
             taskGenerationService,
             answerEvaluationService,
-            analyticsService
+            analyticsService,
+            nowFn
         })
     );
 

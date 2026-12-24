@@ -50,7 +50,7 @@ export function createTaskGenerationService({
     const failureStateByUser = new Map();
 
     async function runGenerationLocked(db, { userId, count, taskType, force = false } = {}) {
-        const user = await getUserProfileById(db, userId);
+        const user = await getUserProfileById(db, userId, { now: nowFn() });
         if (!user) {
             throw new AppError("Application user not found", {
                 statusCode: 404,
@@ -367,13 +367,14 @@ const neededToFillBuffer = Math.max(0, targetBufferSize - counts.available);
     }
 
     async function getTaskStatus(db, { userId }) {
+        const now = nowFn();
         const [user, counts, recentRows, upcomingWindows] = await Promise.all([
-            getUserProfileById(db, userId),
+            getUserProfileById(db, userId, { now }),
             getTaskCountsForUser(db, userId),
             getTaskHistoryForUser(db, { userId, limit: 10 }),
             getCalendarBlocksForUser(db, {
                 userId,
-                from: nowFn().toISOString(),
+                from: now.toISOString(),
                 slotType: "Unallocated"
             })
         ]);
@@ -442,8 +443,9 @@ const neededToFillBuffer = Math.max(0, targetBufferSize - counts.available);
     }
 
     async function syncTasksForExtension(db, { userId, limit = 10 }) {
+        const now = nowFn();
         const [user, rows, availableTaskIds, resolvedRows] = await Promise.all([
-            getUserProfileById(db, userId),
+            getUserProfileById(db, userId, { now }),
             getAvailableTasksForUser(db, { userId, limit }),
             getAvailableTaskIdsForUser(db, userId),
             getResolvedTaskStatusesForUser(db, { userId, limit: 100 })

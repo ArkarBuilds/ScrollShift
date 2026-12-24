@@ -102,7 +102,7 @@ export function LearningGoalsPanel({ api, user, onUserUpdated }) {
                             value={targetDomain}
                             onChange={(e) => setTargetDomain(e.target.value)}
                             required
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40 focus:outline-none focus:ring-0"
                         />
                         <datalist id="domain-suggestions">
                             {PROGRAMMING_DOMAINS.map((d) => (
@@ -180,7 +180,7 @@ export function LearningGoalsPanel({ api, user, onUserUpdated }) {
                             max={60}
                             value={preferredTaskDurationSec}
                             onChange={(e) => setPreferredTaskDurationSec(e.target.value)}
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40 focus:outline-none focus:ring-0"
                         />
                     </div>
                     <div>
@@ -209,7 +209,7 @@ export function LearningGoalsPanel({ api, user, onUserUpdated }) {
                             type="time"
                             value={wakeUpTime}
                             onChange={(e) => setWakeUpTime(e.target.value)}
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 motion-reduce:transition-none hover:border-slate-400 focus:border-forest-500 focus:bg-forest-50/40 focus:outline-none focus:ring-0"
                         />
                     </div>
                 </div>
