@@ -92,6 +92,27 @@ function isValidMicroTask(task) {
     );
 }
 
+function attachOverlayKeyboardGuard(shadowRoot) {
+    if (!shadowRoot || typeof shadowRoot.addEventListener !== "function") {
+        return;
+    }
+
+    const isolateKeyboardEvent = (event) => {
+        // Prevent composed keyboard events from bubbling out of the Shadow DOM to
+        // host-page global shortcut handlers (e.g. YouTube/Reddit/Instagram/TikTok),
+        // where event.target is retargeted to the <div> overlay host instead of the
+        // focused <input>/<textarea>, causing site hotkeys (such as 'b', 'k', 'm', 'f')
+        // to call preventDefault() and block normal typing.
+        if (typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+        }
+    };
+
+    shadowRoot.addEventListener("keydown", isolateKeyboardEvent);
+    shadowRoot.addEventListener("keypress", isolateKeyboardEvent);
+    shadowRoot.addEventListener("keyup", isolateKeyboardEvent);
+}
+
 function isHardBlockOverlayActive() {
     const existingHost = document.getElementById(OVERLAY_HOST_ID);
     return Boolean(existingHost && existingHost.dataset.overlayMode === "hard_block");
@@ -132,6 +153,7 @@ function showHardBlockOverlay(feedType, commitment = null) {
     `;
 
     const shadowRoot = host.attachShadow({ mode: "open" });
+    attachOverlayKeyboardGuard(shadowRoot);
     const style = document.createElement("style");
 
     style.textContent = `
@@ -400,6 +422,7 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
 
     // Attach Shadow DOM
     const shadowRoot = host.attachShadow({ mode: "open" });
+    attachOverlayKeyboardGuard(shadowRoot);
 
     // Create isolated styles
     const style = document.createElement("style");
@@ -1357,6 +1380,9 @@ function showInterventionOverlay(feedType, microTask = null, overlayOptions = {}
         if (answerInput) {
             const isTextarea = answerInput.tagName === "TEXTAREA";
             answerInput.addEventListener("keydown", (event) => {
+                if (event.isComposing) {
+                    return;
+                }
                 if (isTextarea) {
                     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
                         event.preventDefault();
@@ -1477,6 +1503,7 @@ function showReflectionOverlay(feedType, reflectionDecision) {
     `;
 
     const shadowRoot = host.attachShadow({ mode: "open" });
+    attachOverlayKeyboardGuard(shadowRoot);
     const style = document.createElement("style");
     style.textContent = `
         *, *::before, *::after { box-sizing: border-box; }

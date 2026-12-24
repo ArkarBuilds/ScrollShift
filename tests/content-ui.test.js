@@ -309,3 +309,89 @@ test("hard-block overlay renders BrandPanel grain texture, simplified hierarchy,
     assert.ok(allNodes.some((n) => n.tagName === "FETURBULENCE"));
     assert.ok(sentMessages.some((m) => m.type === "HARD_BLOCK_DISPLAYED"));
 });
+
+test("overlay isolates keyboard events from host-page shortcuts so typing 'b' and other keys works while keeping Enter submit", () => {
+    const { sandbox, docEl, sentMessages } = loadContentScript({
+        onMessage: (msg) => {
+            if (msg.type === "SUBMIT_TASK_ANSWER") {
+                return { ok: true, isCorrect: true, outcome: "correct", feedback: "Nice!" };
+            }
+            return { accepted: true };
+        }
+    });
+
+    sandbox.showInterventionOverlay(
+        "YOUTUBE_SHORTS",
+        {
+            task_id: "task-kbd-1",
+            target_domain: "JavaScript",
+            task_type: "concept_recall",
+            estimated_duration_sec: 20,
+            prompt: "What keyword declares a block-scoped variable?"
+        },
+        { sessionId: "sess-kbd-1", shapingWeek: 1 }
+    );
+
+    const host = findAll(docEl, (n) => n.id === "unified-self-control-overlay")[0];
+    assert.ok(host && host.shadowRoot);
+    const answerInput = findAll(docEl, (n) => n.id === "dsc-answer-input")[0];
+    assert.ok(answerInput);
+
+    // Simulate typing 'b' inside the answer input: default action must NOT be prevented,
+    // and propagation out of the Shadow DOM to host-page shortcut listeners must be stopped.
+    for (const type of ["keydown", "keypress", "keyup"]) {
+        let prevented = false;
+        let stopped = false;
+        const event = {
+            type,
+            key: "b",
+            ctrlKey: false,
+            metaKey: false,
+            isComposing: false,
+            preventDefault() {
+                prevented = true;
+            },
+            stopPropagation() {
+                stopped = true;
+            }
+        };
+
+        for (const fn of answerInput.listeners[type] || []) {
+            fn(event);
+        }
+        for (const fn of host.shadowRoot.listeners[type] || []) {
+            fn(event);
+        }
+
+        assert.equal(prevented, false, `'b' ${type} must not call preventDefault`);
+        assert.equal(stopped, true, `'b' ${type} must stopPropagation at shadowRoot`);
+    }
+
+    // Pressing Enter inside single-line answer input still submits the answer
+    answerInput.value = "boolean";
+    let enterPrevented = false;
+    let enterStopped = false;
+    const enterEvent = {
+        type: "keydown",
+        key: "Enter",
+        ctrlKey: false,
+        metaKey: false,
+        isComposing: false,
+        preventDefault() {
+            enterPrevented = true;
+        },
+        stopPropagation() {
+            enterStopped = true;
+        }
+    };
+    for (const fn of answerInput.listeners.keydown || []) {
+        fn(enterEvent);
+    }
+    for (const fn of host.shadowRoot.listeners.keydown || []) {
+        fn(enterEvent);
+    }
+
+    assert.equal(enterPrevented, true);
+    assert.equal(enterStopped, true);
+    assert.ok(sentMessages.some((m) => m.type === "SUBMIT_TASK_ANSWER" && m.submittedAnswer === "boolean"));
+});
