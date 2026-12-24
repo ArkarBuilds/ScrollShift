@@ -68,8 +68,9 @@ export function TopNav({ user, activeView, onNavigate, onLogout }) {
                         <button
                             type="button"
                             onClick={() => onNavigate("overview")}
-                            className="text-base font-semibold tracking-tight text-forest-700 hover:text-forest-800 transition-colors duration-150 motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-forest-600 rounded shrink-0"
+                            className="inline-flex items-center gap-2 text-base font-semibold tracking-tight text-forest-700 hover:text-forest-800 transition-colors duration-150 motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-forest-600 rounded shrink-0"
                         >
+                            <img src="/scrollshift-logo.png" alt="" aria-hidden="true" className="h-7 w-7 rounded-md" />
                             ScrollShift
                         </button>
 

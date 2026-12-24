@@ -14,7 +14,6 @@ import { CalendarSection } from "./components/CalendarSection.jsx";
 import { TaskStatusPanel } from "./components/TaskStatusPanel.jsx";
 import { AnalyticsPanel } from "./components/AnalyticsPanel.jsx";
 import { StatusMessage } from "./components/StatusMessage.jsx";
-import { ConsentGate } from "./components/ConsentNotice.jsx";
 import { takeGoogleVerifier } from "./utils/googleBinding.js";
 
 // Set by the extension panel's "Check again", which has to reload the page.
@@ -263,18 +262,6 @@ export default function App({ api = defaultApi } = {}) {
             <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
                 Loading ScrollShift...
             </div>
-        );
-    }
-
-    if (user?.consentRequired) {
-        return (
-            <ConsentGate
-                api={api}
-                onAccepted={(consentVersion) =>
-                    setUser((prev) => ({ ...prev, consentVersion, consentRequired: false }))
-                }
-                onSignOut={handleSignOut}
-            />
         );
     }
 

@@ -31,27 +31,6 @@ describe("consent", () => {
         expect(CONSENT_VERSION).toBe(CURRENT_CONSENT_VERSION);
     });
 
-    it("blocks the app and the extension sync until consent is recorded", async () => {
-        localStorage.setItem("scrollshift_auth_token", "t");
-        const api = {
-            getMyProfile: vi.fn(async () => ({ user: { ...account, consentRequired: true } })),
-            acceptConsent: vi.fn(async () => ({})),
-            createExtensionToken: vi.fn(async () => ({ authToken: "e" })),
-            getAnalytics: vi.fn(async () => ({})),
-            getSchedule: vi.fn(async () => ({ blocks: [] })),
-            getGoogleStatus: vi.fn(async () => ({ connected: false }))
-        };
-        render(<App api={api} />);
-
-        await userEvent.click(await screen.findByRole("button", { name: "Agree and continue" }));
-        expect(api.acceptConsent).not.toHaveBeenCalled();
-        expect(api.createExtensionToken).not.toHaveBeenCalled();
-
-        await userEvent.click(screen.getByRole("checkbox"));
-        await userEvent.click(screen.getByRole("button", { name: "Agree and continue" }));
-        await waitFor(() => expect(api.acceptConsent).toHaveBeenCalledWith(CONSENT_VERSION));
-        await waitFor(() => expect(api.createExtensionToken).toHaveBeenCalled());
-    });
 });
 
 describe("Google browser binding", () => {

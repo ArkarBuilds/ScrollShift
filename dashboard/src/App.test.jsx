@@ -545,10 +545,10 @@ describe("ScrollShift React Dashboard", () => {
         expect(screen.getByText("30 min")).toBeInTheDocument();
         expect(screen.getByText("116.7")).toBeInTheDocument();
         expect(screen.getByText("4 completed")).toBeInTheDocument();
-        // Connected on Wednesday (2026-12-23) -> Weekly chart runs Wed -> Tue
+        // Weekly chart is the Monday-to-Sunday calendar week, regardless of when Google Calendar was connected
         const chart = screen.getByRole("img", { name: /Weekly activity bar chart/i });
         const dayLabels = Array.from(chart.querySelectorAll("span.text-xs")).map((el) => el.textContent);
-        expect(dayLabels).toEqual(["Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Tue"]);
+        expect(dayLabels).toEqual(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
         expect(screen.getByText(/Completed a code-reading exercise in JavaScript/i)).toBeInTheDocument();
         expect(screen.getByText(/Dismissed an exercise/i)).toBeInTheDocument();
         expect(screen.getByRole("button", { name: /View full schedule/i })).toBeInTheDocument();

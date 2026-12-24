@@ -437,7 +437,8 @@ export function OnboardingView({
                 <div className="w-full max-w-4xl rounded-2xl border border-slate-200 bg-white shadow-sm p-3 grid grid-cols-1 lg:grid-cols-2 gap-3">
                     <main className="flex flex-col justify-center px-6 py-8 sm:px-10 sm:py-12">
                         <div className="w-full max-w-sm mx-auto">
-                            <p className="text-center text-2xl font-semibold tracking-tight text-forest-600">
+                            <p className="flex items-center justify-center gap-2.5 text-2xl font-semibold tracking-tight text-forest-600">
+<img src="/scrollshift-logo.png" alt="" aria-hidden="true" className="h-9 w-9 rounded-lg" />
                                 ScrollShift
                             </p>
 
@@ -548,7 +549,8 @@ export function OnboardingView({
                 <div className="w-full max-w-4xl rounded-2xl border border-slate-200 bg-white shadow-sm p-3 grid grid-cols-1 lg:grid-cols-2 gap-3">
                     <main className="flex flex-col justify-center px-6 py-8 sm:px-10 sm:py-12">
                         <div className="w-full max-w-sm mx-auto">
-                        <p className="text-center text-2xl font-semibold tracking-tight text-forest-600">
+                        <p className="flex items-center justify-center gap-2.5 text-2xl font-semibold tracking-tight text-forest-600">
+<img src="/scrollshift-logo.png" alt="" aria-hidden="true" className="h-9 w-9 rounded-lg" />
                             ScrollShift
                         </p>
 
@@ -695,7 +697,8 @@ export function OnboardingView({
                 <div className="w-full max-w-4xl rounded-2xl border border-slate-200 bg-white shadow-sm p-3 grid grid-cols-1 lg:grid-cols-2 gap-3">
                     <main className="flex flex-col justify-center px-6 py-8 sm:px-10 sm:py-12">
                         <div className="w-full max-w-sm mx-auto">
-                        <p className="text-center text-2xl font-semibold tracking-tight text-forest-600">
+                        <p className="flex items-center justify-center gap-2.5 text-2xl font-semibold tracking-tight text-forest-600">
+<img src="/scrollshift-logo.png" alt="" aria-hidden="true" className="h-9 w-9 rounded-lg" />
                             ScrollShift
                         </p>
 

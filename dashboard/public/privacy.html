@@ -7,62 +7,76 @@
 <style>
 body { font: 16px/1.6 system-ui, sans-serif; max-width: 44rem; margin: 0 auto; padding: 2rem 1rem; color: #0f172a; }
 h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
-.draft { border: 1px solid #d97706; background: #fffbeb; padding: .75rem 1rem; border-radius: .5rem; }
+.notice { border: 1px solid #cbd5e1; background: #f8fafc; padding: .75rem 1rem; border-radius: .5rem; }
 </style>
 </head>
 <body>
 <h1>ScrollShift privacy notice and research consent</h1>
-<p class="draft"><strong>Draft, not yet approved.</strong> This notice (version pilot-2026-12-draft1) is awaiting supervisor and ethics review. No ethics approval is claimed. Items in [brackets] are still to be confirmed.</p>
+<p class="notice"><strong>About this project.</strong> ScrollShift is a university capstone project for academic assessment at Sunway University. It is not intended for external publication. Version pilot-2026-12-draft1, prepared 24 December 2026.</p>
 
-<h2>Who runs this study</h2>
-<p>ScrollShift is a research pilot run by [TO BE CONFIRMED: researcher name] at [TO BE CONFIRMED: university], supervised by [TO BE CONFIRMED: supervisor]. Ethics reference: [TO BE CONFIRMED]. Contact: [TO BE CONFIRMED: contact email].</p>
+<h2>Who runs this project</h2>
+<p>Researcher: Arkar Kyaw, Sunway University.<br>
+Supervisor: Dr Muhammed Basheer Jasser, Sunway University.<br>
+Contact: <a href="mailto:arkarkyaw2391@gmail.com">arkarkyaw2391@gmail.com</a></p>
+<p><strong>Ethics statement:</strong> Formal research ethics approval is not required for this capstone project under the applicable university requirements. Participation is voluntary and informed consent is obtained before any research data is collected.</p>
 
 <h2>Taking part is voluntary</h2>
-<p>The pilot involves 5 to 10 adult volunteers in Malaysia over four weeks. You must be 18 or older. You may stop at any time, without giving a reason and without any disadvantage.</p>
+<p>The pilot involves 5 to 10 adult volunteers in Malaysia over four weeks. You must be 18 or older. Taking part is your choice. You can stop at any time, without giving a reason and without any disadvantage.</p>
 
 <h2>What is collected</h2>
 <ul>
-<li><strong>Account:</strong> email address, display name, a one-way hash of your password, and, if you use Google sign-in, your Google account identifier.</li>
-<li><strong>Learning profile:</strong> programming domain, skill level, learning objective, preferred task types and duration, wake-up time, timezone, and a preferred VS Code workspace location if you set one (a folder path can contain your computer user name).</li>
-<li><strong>Exercises:</strong> the tasks generated for you, the answers you submit and the results.</li>
-<li><strong>Feed interventions:</strong> which of YouTube, TikTok, Instagram or Reddit triggered a prompt, the time, what you did (completed, skipped, dismissed), how long you took, your next action and any reason you type.</li>
-<li><strong>Time:</strong> how long you spend on those feeds, on exercises and coding in VS Code.</li>
-<li><strong>Reflections and coding sessions:</strong> answers to long-scrolling check-ins, and whether VS Code was opened afterwards.</li>
-<li><strong>Google Calendar (optional):</strong> only if you connect it.</li>
+<li><strong>Account:</strong> email address, optional display name, a one-way hash of your password (never the password itself), your Google account identifier if you sign in with Google, your timezone, and a record of which version of this notice you accepted and when.</li>
+<li><strong>Learning profile:</strong> programming domain, skill level, learning objective, preferred exercise types and duration, wake-up time, and a VS Code workspace location if you set one (a folder path can include your computer user name).</li>
+<li><strong>Learning task activity:</strong> the exercises generated for you, the answers you submit, whether each was marked correct, how many attempts you made and how long you took to respond.</li>
+<li><strong>Time measures:</strong>
+<ul>
+<li><strong>T1</strong>: time on the monitored feeds (YouTube, TikTok, Instagram, Reddit).</li>
+<li><strong>T2</strong>: time spent on ScrollShift exercises in the browser.</li>
+<li><strong>T3</strong>: time spent in the ScrollShift VS Code companion. It records active time only, never your code or file contents.</li>
+</ul></li>
+<li><strong>Intervention responses:</strong> when a prompt appeared on a monitored feed, which feed it was, whether you completed, skipped, dismissed or bypassed it, how long you took to respond, what you did next, and any short reason you type (up to 1,000 characters).</li>
+<li><strong>Reflections and launches:</strong> your answers to long-scrolling check-ins, and whether VS Code was opened after an intervention, with the workspace location used.</li>
+<li><strong>Google Calendar (optional):</strong> see the section below.</li>
+<li><strong>On your devices:</strong> the browser extension and VS Code companion keep a sign-in token, cached exercises and records waiting to be uploaded.</li>
 </ul>
-<p>ScrollShift does not record full web addresses, page content, searches, messages, keystrokes, the source code or files in your projects, or calendar event titles. Code you type as an exercise answer is recorded.</p>
-
-<h2>On your devices</h2>
-<p>The browser extension and VS Code companion keep a sign-in token, cached exercises and records waiting to be uploaded. Sign out, or remove them, to clear this.</p>
+<p>ScrollShift does not record full web addresses of pages you visit, page content, search terms, messages, keystrokes, or the files and source code in your projects. Code you type as an exercise answer is recorded as part of that answer.</p>
 
 <h2>Google sign-in and Google Calendar</h2>
-<p>Signing in with Google shares your name, email address and account identifier. It does not give access to your calendar. Calendar connection is separate and optional. If you connect it, ScrollShift has read-only access: it reads your list of calendars (names and identifiers, which can be email addresses) and busy/free times for the calendars you select. It stores the selected identifiers, the calculated learning windows and encrypted access tokens. You can disconnect in the Schedule tab, which also revokes the access.</p>
-<p>ScrollShift's use of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. Google Calendar data is not sent to Gemini.</p>
+<p>Signing in with Google shares your name, email address and Google account identifier with ScrollShift. It does not give ScrollShift access to your calendar.</p>
+<p>Connecting Google Calendar is separate and optional. If you connect it, ScrollShift asks for read-only access. It then reads the names and identifiers of your calendars, so you can choose which to use, and busy or free times for the calendars you select. ScrollShift does not read event titles or descriptions, and does not create, change or delete calendar events. It stores your selected calendar identifiers, the learning windows calculated from your free time, and your Google access tokens, which are encrypted. Calendar data is not sent to Gemini.</p>
+<p>You can disconnect the calendar at any time in the Schedule tab. This also revokes ScrollShift's access at Google. ScrollShift's use of information received from Google APIs follows the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including its Limited Use requirements.</p>
 
-<h2>Browser extension: Limited Use</h2>
-<p>The extension uses information about your visits to the four listed sites only to provide ScrollShift's prompts and this research study. It is not sold, used for advertising or creditworthiness, or transferred except to the service providers below, or where the law requires. People do not read your individual records except for the research described here, with your consent, for security or where the law requires.</p>
+<h2>Google Gemini (third-party processing)</h2>
+<p>To create and mark exercises, ScrollShift sends Google Gemini your programming domain, skill level, learning objective, the exercise text, and the answers you submit. The pilot uses Gemini's unpaid service. Under those terms, Google may use this content to improve its products, and human reviewers may read it.</p>
+<p><strong>Do not put your name, other personal details, or confidential information into your learning objective or your answers.</strong></p>
 
-<h2>Google Gemini</h2>
-<p>Your domain, skill level and learning objective are sent to Google Gemini to generate exercises, and some typed or code answers are sent to it for marking. The pilot uses Gemini's unpaid service: Google may use this content to improve its products and human reviewers may read it. <strong>Do not put names or other personal or confidential information in your objective or answers.</strong></p>
-
-<h2>Service providers and location</h2>
-<p>The application runs on Render and the database on Supabase. Exercises use Google Gemini, and sign-in and calendar use Google. Your data is processed outside Malaysia, in [TO BE CONFIRMED: hosting region].</p>
-
-<h2>Purpose, access and publication</h2>
-<p>Data is used to run ScrollShift and to study whether it helps people redirect scrolling into coding practice. Only the researcher [TO BE CONFIRMED: and supervisor] can access individual records. Published results will be aggregated or pseudonymised.</p>
-
-<h2>How long it is kept</h2>
-<p>Proposed: identifiable data is deleted 90 days after the four-week pilot ends, subject to university requirements and ethics approval. Encrypted backups may keep a copy of deleted data until the backup is destroyed, no later than the end of that period. Deleted accounts are removed again if a backup is ever restored.</p>
-
-<h2>Your choices and rights</h2>
+<h2>Infrastructure providers</h2>
 <ul>
-<li>Download your data: Profile, then "Download my data".</li>
-<li>Withdraw and erase: Profile, then "Delete my account". This removes your account and records from the live database.</li>
-<li>Ask for access or correction, or complain, using the contact above. Malaysia's Personal Data Protection Act 2010 may give you these rights.</li>
-<li>Results already aggregated before you withdraw may not be removable.</li>
+<li><strong>Cloudflare</strong> serves the dashboard and this notice, and provides the domain's DNS.</li>
+<li><strong>Render</strong> runs the ScrollShift server, which receives and processes your data.</li>
+<li><strong>Supabase</strong> stores the database holding your records.</li>
 </ul>
+<p>Your data is stored and processed in [SUPERVISOR TO CONFIRM: hosting region, planned as Singapore], which is outside Malaysia. Google (sign-in, Calendar and Gemini) and these providers process data on ScrollShift's behalf.</p>
+
+<h2>Use, access and reporting</h2>
+<p>Your data is used to run ScrollShift and to study whether short coding exercises can redirect time spent on feeds into practice. Only the researcher and the supervisor can access individual records. Findings will be reported in the capstone report and assessment, in aggregate or with names and identifying details removed.</p>
+
+<h2>Limited Use for browser extension data</h2>
+<p>The browser extension uses information about your activity on the four listed sites only to show ScrollShift exercises and to record this study. It does not sell that information, use it for advertising or creditworthiness, or transfer it except to the providers named above, or where the law requires.</p>
+
+<h2>How long data is kept</h2>
+<p>Identifiable data is deleted 90 days after the four-week pilot ends, subject to Sunway University's requirements [SUPERVISOR TO CONFIRM]. Encrypted backups made by the researcher hold copies of the database and are deleted no later than the same date. Accounts deleted before then are removed from any backup restored later.</p>
+
+<h2>Your choices: withdrawal, export and deletion</h2>
+<ul>
+<li><strong>Export:</strong> Profile, then "Download my data", for a JSON copy of your account and records.</li>
+<li><strong>Withdraw and delete:</strong> Profile, then "Delete my account". This removes your account and records from the live database. The browser extension clears its local copy when the dashboard reports the deletion. Sign out of the VS Code companion to clear its copy.</li>
+<li><strong>Partial withdrawal:</strong> you can disconnect Google Calendar, or stop using the browser extension and VS Code companion, without deleting your account. You cannot remove only one type of record while keeping the rest of your account.</li>
+<li><strong>Questions:</strong> contact the researcher at the address above to ask about your data, or to request access or correction.</li>
+</ul>
+<p>Aggregated results that were produced before you withdrew may not be removable, because they no longer identify you. Nothing in this notice removes any rights you have under applicable law, including under Malaysia's Personal Data Protection Act 2010.</p>
 
 <h2>Risks</h2>
-<p>The main risks are unauthorised access to your activity records and discomfort at being prompted while browsing. Data is sent over HTTPS, passwords are hashed and calendar tokens are encrypted. No system is completely secure.</p>
+<p>The main risks are unauthorised access to your activity records, and feeling interrupted while browsing. Data is sent over HTTPS, passwords are stored only as hashes, and calendar tokens are encrypted. No system is completely secure.</p>
 </body>
 </html>

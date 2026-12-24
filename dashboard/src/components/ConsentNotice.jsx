@@ -1,47 +1,29 @@
 import React, { useState } from "react";
 import { CONSENT_VERSION, PRIVACY_NOTICE_PATH } from "../constants/consent.js";
 
-/** Prominent in-product disclosure shown before any consent is recorded. */
+/** Consent checkbox only. The full notice is linked from the declaration itself. */
 export function ConsentDisclosure({ checked, onChange, error }) {
     return (
-        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2.5 text-xs leading-relaxed text-slate-600">
-            <p className="font-semibold text-slate-800">What ScrollShift records</p>
-            <ul className="list-disc list-inside space-y-1">
-                <li>
-                    When you open a feed on YouTube, TikTok, Instagram or Reddit: which site, when,
-                    how long you stayed and what you did with the exercise. Full web addresses are not recorded.
-                </li>
-                <li>How long you practise and code. VS Code tracking records time only, never your code.</li>
-                <li>
-                    Your profile and answers. Exercise requests and some answers are processed by
-                    Google Gemini, which may use and review them to improve Google products. Do not
-                    enter personal information in them.
-                </li>
-                <li>Google Calendar busy times, only if you choose to connect it. Signing in with Google does not.</li>
-            </ul>
-            <p>
-                This is a voluntary research pilot. You can withdraw, download your data or delete your
-                account at any time.{" "}
-                <a
-                    href={PRIVACY_NOTICE_PATH}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="font-medium text-forest-700 underline underline-offset-4"
-                >
-                    Read the full privacy notice
-                </a>
-                .
-            </p>
+        <div className="space-y-2 text-xs leading-relaxed text-slate-600">
             <label className="flex items-start gap-2 text-slate-800">
                 <input
                     type="checkbox"
                     checked={checked}
                     onChange={(e) => onChange(e.target.checked)}
-                    className="mt-0.5"
+                    className="mt-0.5 shrink-0"
                 />
                 <span>
-                    I am 18 or older, I have read the privacy notice, and I agree to take part and to this
-                    data being collected.
+                    I am 18 or older, I have read the{" "}
+                    <a
+                        href={PRIVACY_NOTICE_PATH}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="font-medium text-forest-700 underline underline-offset-4 hover:text-forest-800"
+                    >
+                        privacy notice
+                    </a>
+                    , and I agree to take part and to this data being collected.
                 </span>
             </label>
             {error && (

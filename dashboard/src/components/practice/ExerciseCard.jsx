@@ -190,7 +190,7 @@ export function ExerciseCard({ task, onSubmitAnswer }) {
                                     return (
                                         <label
                                             key={`${task.task_id}-opt-${idx}`}
-                                            className={`flex items-center gap-2.5 rounded-lg border px-3.5 py-2.5 min-h-[44px] text-sm cursor-pointer transition-colors duration-150 motion-reduce:transition-none focus-within:outline focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-forest-600 ${
+                                            className={`flex items-center gap-2.5 rounded-lg border px-3.5 py-2.5 min-h-[44px] text-sm cursor-pointer transition-colors duration-150 motion-reduce:transition-none focus-within:border-forest-500 ${
                                                 isSelected
                                                     ? "border-forest-500 bg-forest-50/70 text-slate-900"
                                                     : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"

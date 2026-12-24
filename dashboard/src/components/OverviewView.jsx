@@ -115,7 +115,12 @@ function parseDayKeyToUtcNoon(dayKey) {
     return Date.UTC(year, month - 1, day, 12, 0, 0);
 }
 
-function buildWeeklyBars(dailyProgress, timeZone, googleStatus) {
+/**
+ * Completed exercises for the current Monday-to-Sunday calendar week, in the user's timezone.
+ * Uses the same week boundary as the backend (getWeekStartDayKey), so Progress and Overview agree.
+ * Google Calendar state is deliberately not an input: connecting or re-syncing never moves the range.
+ */
+export function buildWeeklyBars(dailyProgress, timeZone, now = new Date()) {
     const byDay = new Map();
     for (const entry of dailyProgress || []) {
         if (entry?.day) {
@@ -123,33 +128,13 @@ function buildWeeklyBars(dailyProgress, timeZone, googleStatus) {
         }
     }
 
-    const todayKey = formatDayKey(new Date(), timeZone);
-    const todayNoon = parseDayKeyToUtcNoon(todayKey);
-
-    let startNoon;
-    const connectedMs =
-        googleStatus?.connected && googleStatus?.connectedAt
-            ? Date.parse(googleStatus.connectedAt)
-            : NaN;
-
-    if (Number.isFinite(connectedMs)) {
-        // Anchor the current 7-day week to the day the user connected Google Calendar (e.g. Wed -> Tue)
-        const connectedKey = formatDayKey(new Date(connectedMs), timeZone);
-        const connectedNoon = parseDayKeyToUtcNoon(connectedKey);
-        const diffDays = Math.floor((todayNoon - connectedNoon) / MS_PER_DAY);
-        const weeksElapsed = diffDays >= 0 ? Math.floor(diffDays / 7) : 0;
-        startNoon = connectedNoon + weeksElapsed * 7 * MS_PER_DAY;
-    } else {
-        // Default before connecting Google Calendar: Monday through Sunday of the current week
-        const todayDow = new Date(todayNoon).getUTCDay(); // 0 = Sun, 1 = Mon, ...
-        const daysSinceMonday = (todayDow + 6) % 7;
-        startNoon = todayNoon - daysSinceMonday * MS_PER_DAY;
-    }
+    const todayNoon = parseDayKeyToUtcNoon(formatDayKey(now, timeZone));
+    const daysSinceMonday = (new Date(todayNoon).getUTCDay() + 6) % 7; // 0 = Mon ... 6 = Sun
+    const mondayNoon = todayNoon - daysSinceMonday * MS_PER_DAY;
 
     const days = [];
     for (let offset = 0; offset < 7; offset += 1) {
-        const d = new Date(startNoon + offset * MS_PER_DAY);
-        const key = d.toISOString().slice(0, 10);
+        const key = new Date(mondayNoon + offset * MS_PER_DAY).toISOString().slice(0, 10);
         days.push({
             dayKey: key,
             label: formatWeekdayShort(key),
@@ -234,8 +219,8 @@ export function OverviewView({ api, user, onNavigate }) {
     }, [api, user.userId]);
 
     const weeklyBars = useMemo(
-        () => buildWeeklyBars(analytics?.dailyProgress, timeZone, googleStatus),
-        [analytics?.dailyProgress, timeZone, googleStatus]
+        () => buildWeeklyBars(analytics?.dailyProgress, timeZone),
+        [analytics?.dailyProgress, timeZone]
     );
 
     const maxWeeklyCompleted = useMemo(
@@ -408,7 +393,7 @@ export function OverviewView({ api, user, onNavigate }) {
                     <div
                         className="mt-6 flex-1 min-h-[144px] grid grid-cols-7 gap-2 sm:gap-3 items-end pt-4"
                         role="img"
-                        aria-label={`Weekly activity bar chart: ${totalWeeklyCompleted} completed exercises over 7 days`}
+                        aria-label={`Weekly activity bar chart: ${totalWeeklyCompleted} completed exercises this week (Mon–Sun)`}
                     >
                         {weeklyBars.map((bar) => {
                             const heightPct =
